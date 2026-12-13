@@ -1,0 +1,57 @@
+name: smoke_generic_ohos
+description: Generic HarmonyOS portable smoke regression suite (adapter-agnostic)
+build_tag: generic-ohos-smoke
+forensic_on_failure: true
+forensic_window_sec: 60
+
+steps:
+  - name: Wait until target device reaches HMOS_ONLINE
+    action: wait_substate
+    target_substate: HMOS_ONLINE
+    timeout_ms: 15000
+
+  - name: Tap launcher application icon
+    action: tap
+    x: 540
+    y: 1200
+    display_id: 0
+
+  - name: Swipe horizontally across workspace
+    action: swipe
+    x1: 900
+    y1: 1200
+    x2: 180
+    y2: 1200
+    duration_ms: 280
+    display_id: 0
+
+  - name: Send Home keycode
+    action: key
+    keycode: 102
+    modifiers: 0
+
+  - name: Input multilingual UTF-8 search string
+    action: utf8_text
+    text: "设置 Settings"
+
+  - name: Verify kernel platform via sentinel shell
+    action: shell
+    command: "uname -s"
+    timeout_ms: 10000
+
+  - name: Assert sentinel shell exit code and stdout
+    action: assert_shell_exit
+    expected_exit_code: 0
+    stdout_contains: "Linux"
+    stderr_empty: true
+
+  - name: Assert no visual anomaly on active primary display
+    action: assert_no_visual_anomaly
+    display_id: 0
+
+  - name: Assert zero new crashes relative to pre-run snapshot
+    action: assert_crash_delta_zero
+
+  - name: Assert SELinux AVC delta remains zero
+    action: assert_avc_delta
+    max_delta: 0

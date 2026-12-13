@@ -1,0 +1,7 @@
+packages:
+  - "ui-web"
+  - "desktop-tauri"
+
+allowBuilds:
+  esbuild: true
+  "@tauri-apps/cli": true

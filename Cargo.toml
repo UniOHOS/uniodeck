@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uniodeck-proto",
+    "crates/uniodeck-transport",
+    "crates/uniodeck-media",
+    "crates/uniodeck-core",
+    "crates/uniodeck-adapters",
+    "adapters/generic-ohos",
+    "crates/uniodeck-hil",
+    "crates/uniodeck-daemon",
+    "crates/uniodeck-mcp",
+    "crates/uniodeck-cli",
+    "tests/adversarial",
+]
+exclude = ["desktop-tauri/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json"] }
+base64 = "0.22"
+blake2 = "0.10"
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+notify = "8"
+parking_lot = "0.12"
+pbkdf2 = { version = "0.12", features = ["hmac", "simple"] }
+prost = "0.13"
+prost-build = "0.13"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snow = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+toml = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+uniodeck-proto = { path = "crates/uniodeck-proto" }
+uniodeck-transport = { path = "crates/uniodeck-transport" }
+uniodeck-media = { path = "crates/uniodeck-media" }
+uniodeck-core = { path = "crates/uniodeck-core" }
+uniodeck-adapters = { path = "crates/uniodeck-adapters" }
+uniodeck-adapter-generic = { path = "adapters/generic-ohos" }
+uniodeck-hil = { path = "crates/uniodeck-hil" }
+uniodeck-daemon = { path = "crates/uniodeck-daemon" }
+uniodeck-mcp = { path = "crates/uniodeck-mcp" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "allow"

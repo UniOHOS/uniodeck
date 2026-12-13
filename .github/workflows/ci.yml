@@ -1,0 +1,27 @@
+name: UnioDeck Hygiene & Rust Workspace CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    uses: UniOHOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
+
+  rust-check:
+    name: Rust Workspace Check (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install Protobuf compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo check --workspace
+        run: cargo check --workspace

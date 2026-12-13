@@ -1,0 +1,25 @@
+# Build artifacts & caches
+/target/
+/desktop-tauri/src-tauri/target/
+/node_modules/
+**/node_modules/
+/ui-web/dist/
+/desktop-tauri/dist/
+/device-agent/build/
+/device-agent/out/
+/.build_tmp/
+**/__pycache__/
+**/.pytest_cache/
+**/.venv/
+*.pyc
+*.pyo
+
+# Runtime state, secrets & forensic outputs
+*.key
+*.pem
+daemon.json
+baselines.db*
+/forensic_out/
+/raw_private/
+*.tmp
+.DS_Store

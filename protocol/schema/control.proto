@@ -1,0 +1,197 @@
+syntax = "proto3";
+
+package uniodeck.proto.v1;
+
+enum DeviceTier {
+  TIER_UNSPECIFIED = 0;
+  TIER_PORTABLE_2A = 1;
+  TIER_PORTABLE_2B = 2;
+  TIER_DEV_NATIVE_1 = 3;
+}
+
+enum DeviceSubstate {
+  SUBSTATE_UNKNOWN = 0;
+  SUBSTATE_OFFLINE = 1;
+  SUBSTATE_OFFLINE_CHARGING = 2;
+  SUBSTATE_FASTBOOT_BOOTLOADER = 3;
+  SUBSTATE_FASTBOOTD = 4;
+  SUBSTATE_STAGE1_ACM = 5;
+  SUBSTATE_RECOVERY = 6;
+  SUBSTATE_REBOOTING_WAIT = 7;
+  SUBSTATE_HMOS_UNAUTHORIZED = 8;
+  SUBSTATE_HMOS_DEPLOYING = 9;
+  SUBSTATE_HMOS_ONLINE = 10;
+  SUBSTATE_HMOS_USB_ABSENT_WIFI_ONLY = 11;
+  SUBSTATE_ERROR = 12;
+}
+
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264_ANNEXB = 1;
+  VIDEO_CODEC_H265_ANNEXB = 2;
+  VIDEO_CODEC_MJPEG = 3;
+}
+
+enum AudioCodec {
+  AUDIO_CODEC_UNSPECIFIED = 0;
+  AUDIO_CODEC_PCM_S16LE_48K = 1;
+}
+
+enum AvcMode {
+  AVC_MODE_UNSPECIFIED = 0;
+  AVC_MODE_PHASE1_LEDGER = 1;
+  AVC_MODE_PHASE2_ENFORCING = 2;
+}
+
+// Direction: Bidirectional (Host -> Device starts or resumes session; Device -> Host confirms)
+message Hello {
+  uint32 protocol_version = 1;
+  string session_id = 2;
+  string agent_version = 3;
+  string device_serial = 4;
+  DeviceTier tier = 5;
+  DeviceSubstate substate = 6;
+  bool is_resume = 7;
+  uint64 conn_epoch = 8;
+  uint64 resume_from_pts_us = 9;
+}
+
+message CapabilityItem {
+  string name = 1;
+  bool available = 2;
+  string reason = 3;
+}
+
+// Direction: Device -> Host
+message CapabilityManifest {
+  DeviceTier tier = 1;
+  bool display_primary = 2;
+  bool display_secondary = 3;
+  uint32 max_fps = 4;
+  uint32 primary_width = 5;
+  uint32 primary_height = 6;
+  uint32 secondary_width = 7;
+  uint32 secondary_height = 8;
+  bool audio_loopback = 9;
+  bool input_uinput = 10;
+  bool utf8_ime = 11;
+  bool clipboard_bidi = 12;
+  bool atomic_privacy_blank = 13;
+  bool kmsg_pstore = 14;
+  AvcMode avc_mode = 15;
+  repeated CapabilityItem details = 16;
+}
+
+// Direction: Host -> Device (over USB Unix socket), Device -> Host (reply)
+message PairUsbTofu {
+  bytes host_static_pubkey = 1;
+  bytes device_static_pubkey = 2;
+  string wlan_ip = 3;
+  uint32 wlan_port = 4;
+  bool paired_ok = 5;
+}
+
+// Direction: Device -> Host (pushed whenever wlan0 IP/port changes)
+message NetworkEndpointsUpdate {
+  string wlan_ipv4 = 1;
+  string wlan_ipv6 = 2;
+  uint32 wlan_port = 3;
+}
+
+// Direction: Host -> Device
+message HeartbeatPing {
+  uint64 seq = 1;
+  uint64 host_ts_us = 2;
+}
+
+// Direction: Device -> Host
+message HeartbeatPong {
+  uint64 seq = 1;
+  uint64 host_ts_us = 2;
+  uint64 device_pts_us = 3;
+}
+
+// Direction: Host -> Device (all fields optional so partial updates never disable active streams)
+message StreamControl {
+  optional bool enable_video_primary = 1;
+  optional bool enable_video_secondary = 2;
+  optional bool enable_audio = 3;
+  optional uint32 target_fps_primary = 4;
+  optional uint32 max_bitrate_kbps_primary = 5;
+  optional uint32 target_fps_secondary = 6;
+  optional uint32 max_bitrate_kbps_secondary = 7;
+  optional VideoCodec preferred_video_codec = 8;
+  optional AudioCodec preferred_audio_codec = 9;
+  optional bool allow_human_lockscreen_preview = 10;
+}
+
+// Direction: Host -> Device (dedicated keyframe trigger, zero risk of modifying stream flags)
+message RequestIdr {
+  uint32 display_id = 1;
+}
+
+// Direction: Device -> Host (cross-channel privacy barrier)
+message PrivacyState {
+  bool blanked = 1;
+  bool flag_secure = 2;
+  bool lockscreen_active = 3;
+  bool password_input_focused = 4;
+  string reason = 5;
+}
+
+// Direction: Host -> Device (request), Device -> Host (reply)
+message Utf8TextCommit {
+  string text = 1;
+  bool preserve_clipboard = 2;
+  bool ok = 3;
+  string error = 4;
+}
+
+// Direction: Bidirectional
+message ClipboardSync {
+  bool is_set = 1;
+  string text = 2;
+  bool ok = 3;
+}
+
+// Direction: Host -> Device (is_request=true), Device -> Host (chunked response)
+message UiTreeChunk {
+  uint32 chunk_index = 1;
+  uint32 total_chunks = 2;
+  bool is_request = 3;
+  bytes json_chunk = 4;
+}
+
+// Direction: Host -> Device (graceful exit for atomic .new -> rename agent hot-upgrade)
+message ShutdownAgent {
+  bool for_upgrade = 1;
+  string reason = 2;
+}
+
+// Direction: Bidirectional
+message ErrorReport {
+  string code = 1;
+  string message = 2;
+  bool fatal = 3;
+}
+
+// Authoritative envelope: single request_id lives solely here.
+message ControlEnvelope {
+  uint32 request_id = 1;
+  oneof payload {
+    Hello hello = 2;
+    CapabilityManifest capabilities = 3;
+    PairUsbTofu pair_usb_tofu = 4;
+    NetworkEndpointsUpdate network_endpoints = 5;
+    HeartbeatPing ping = 6;
+    HeartbeatPong pong = 7;
+    StreamControl stream_control = 8;
+    RequestIdr request_idr = 9;
+    PrivacyState privacy_state = 10;
+    Utf8TextCommit utf8_text_commit = 11;
+    ClipboardSync clipboard_sync = 12;
+    UiTreeChunk ui_tree_chunk = 13;
+    ShutdownAgent shutdown_agent = 14;
+    ErrorReport error_report = 15;
+  }
+}

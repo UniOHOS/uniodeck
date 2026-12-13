@@ -1,0 +1,24 @@
+{
+  "command": "node",
+  "args": ["launch.mjs"],
+  "env": {
+    "UNIODECK_SIDECAR": "1"
+  },
+  "restart_policy": "always",
+  "display_name": "UnioDeck",
+  "description": "UnioDeck HarmonyOS full-lifecycle live mirroring, dual-screen control, multi-source logs, 60s forensic capture, and LeaseGate takeover workbench.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "UnioDeck",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "UnioDeck"
+      }
+    ]
+  }
+}

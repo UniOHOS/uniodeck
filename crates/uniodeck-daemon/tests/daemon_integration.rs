@@ -1,0 +1,2037 @@
+//! End-to-end integration tests for `uniodeck-daemon` (`uniodeckd`).
+//!
+//! Launches real ephemeral loopback Axum servers and exercises REST + WebSocket contracts with
+//! `reqwest` and `tokio-tungstenite`. Zero vendor-specific identifiers, zero `/tmp` or `/dev/shm`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::StatusCode;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use uniodeck_adapters::DeviceIdentity;
+use uniodeck_core::verify_sha256sums;
+use uniodeck_daemon::{DaemonLaunchConfig, start_daemon};
+use uniodeck_proto::{ChannelId, DisplayId, FrameFlags, InputEvent, InputEventKind, MuxFrame};
+
+fn test_workdir(tag: &str) -> tempfile::TempDir {
+    let base = std::env::var_os("UNIODECK_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(".build_tmp")
+                .join("test-app-state")
+        });
+    fs::create_dir_all(&base).expect("create test base dir");
+    tempfile::Builder::new()
+        .prefix(&format!("{tag}_"))
+        .tempdir_in(&base)
+        .expect("create temp test dir")
+}
+
+fn loopback_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("build reqwest client")
+}
+
+async fn launch_test_daemon(
+    state_dir: PathBuf,
+    registry_path: Option<PathBuf>,
+    sidecar_ports: Vec<u16>,
+    ui_dist_dir: Option<PathBuf>,
+) -> uniodeck_daemon::DaemonHandle {
+    let cfg = DaemonLaunchConfig {
+        state_dir,
+        registry_path: None,
+        sidecar_ports,
+        ui_dist_dir,
+        ..DaemonLaunchConfig::default()
+    };
+    let handle = match registry_path {
+        Some(path) => {
+            uniodeck_daemon::start_offline_with_lease(
+                cfg,
+                std::sync::Arc::new(uniodeck_core::FileRegistryLeaseProvider::new(path)),
+            )
+            .await
+        }
+        None => start_daemon(cfg).await,
+    }
+    .expect("start uniodeckd");
+    handle
+        .state
+        .devices
+        .register_offline_model(DeviceIdentity {
+            device_id: "ohos-sim-01".to_owned(),
+            serial: "SIM-OHOS-0001".to_owned(),
+            alias: Some("Sim OHOS Workbench".to_owned()),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register test device");
+    handle
+}
+
+#[tokio::test]
+async fn rest_auth_401_403_423_origin_forensic_baseline_and_hil() {
+    let work = test_workdir("daemon_rest_e2e");
+    let state_dir = work.path().join("state");
+    let ui_dist = work.path().join("ui-dist");
+    fs::create_dir_all(&ui_dist).expect("create ui dist");
+    fs::write(
+        ui_dist.join("index.html"),
+        "<!doctype html><title>UnioDeck</title>",
+    )
+    .expect("write index.html");
+
+    let reg_path = work.path().join("SESSION-REGISTRY.md");
+    let reg_unlocked = "# Registry\n\n## 独占资源租约\n\n| 字段 | 值 |\n| :--- | :--- |\n| 锁状态 | IDLE |\n| 持有会话 | - |\n";
+    fs::write(&reg_path, reg_unlocked).expect("write unlocked registry");
+
+    let daemon = launch_test_daemon(
+        state_dir,
+        Some(reg_path.clone()),
+        vec![48777],
+        Some(ui_dist),
+    )
+    .await;
+    let client = loopback_http_client();
+    let base = daemon.base_url();
+    let human = daemon.runtime_info.human_token.clone();
+    let agent = daemon.runtime_info.agent_token.clone();
+
+    // 1. Unauthenticated health & static frontend hosting.
+    let health_resp = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .expect("health request");
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_json: serde_json::Value = health_resp.json().await.expect("health json");
+    assert_eq!(health_json["ok"], serde_json::Value::Bool(true));
+
+    let ui_resp = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .expect("ui root");
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_html = ui_resp.text().await.expect("ui html");
+    assert!(ui_html.contains("UnioDeck"));
+
+    // 2. 401 Unauthorized on missing or invalid Bearer token.
+    let no_auth = client
+        .get(format!("{base}/api/v1/devices"))
+        .send()
+        .await
+        .expect("no auth");
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+    let no_auth_body: serde_json::Value = no_auth.json().await.expect("401 json");
+    assert_eq!(no_auth_body["code"], "ERR_UNAUTHORIZED");
+
+    let bad_auth = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth("deadbeef_invalid_token")
+        .send()
+        .await
+        .expect("bad auth");
+    assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Disallowed cross-port Origin rejected with 403; allowed sidecar Origin accepted.
+    let bad_origin = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&human)
+        .header("Origin", "http://127.0.0.1:59999")
+        .send()
+        .await
+        .expect("bad origin");
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+    let bad_origin_json: serde_json::Value = bad_origin.json().await.expect("bad origin json");
+    assert_eq!(bad_origin_json["code"], "ERR_ORIGIN_FORBIDDEN");
+
+    let good_sidecar_origin = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&human)
+        .header("Origin", "http://127.0.0.1:48777")
+        .send()
+        .await
+        .expect("good sidecar origin");
+    assert_eq!(good_sidecar_origin.status(), StatusCode::OK);
+
+    // 4. 403 Forbidden: agent_token attempting human-only takeover/handback/force-unlock.
+    for ep in ["takeover", "handback", "force-unlock"] {
+        let resp = client
+            .post(format!("{base}/api/v1/devices/ohos-sim-01/{ep}"))
+            .bearer_auth(&agent)
+            .header("X-UnioDeck-Caller", "sess-ai-1")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("agent human-only request");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "endpoint {ep} must reject agent_token"
+        );
+        let body: serde_json::Value = resp.json().await.expect("403 json");
+        assert_eq!(body["code"], "ERR_FORBIDDEN_HUMAN_ONLY");
+    }
+
+    // 5. 403 Forbidden: agent mutation missing X-UnioDeck-Caller header.
+    let missing_caller = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/ui-act"))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({"action": "tap", "x": 100, "y": 200}))
+        .send()
+        .await
+        .expect("missing caller");
+    assert_eq!(missing_caller.status(), StatusCode::FORBIDDEN);
+    let mc_json: serde_json::Value = missing_caller.json().await.expect("mc json");
+    assert_eq!(mc_json["code"], "ERR_MISSING_CALLER_SESSION");
+
+    // 6. Agent mutation succeeds when unlocked + caller header set.
+    let ok_act = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({"action": "tap", "x": 120, "y": 340}))
+        .send()
+        .await
+        .expect("ok ui act");
+    assert_eq!(ok_act.status(), StatusCode::OK);
+
+    let ok_shell = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/shell"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({"command": "echo hello_uniodeck; exit 7", "timeout_ms": 5000}))
+        .send()
+        .await
+        .expect("shell exec");
+    assert_eq!(ok_shell.status(), StatusCode::OK);
+    let shell_json: serde_json::Value = ok_shell.json().await.expect("shell json");
+    assert_eq!(shell_json["exit_code"], 7);
+    assert!(
+        shell_json["stdout_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hello_uniodeck")
+    );
+
+    // 7. Human takeover -> 423 Locked for AI mutations -> handback resumes AI.
+    let takeover = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/takeover"))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("human takeover");
+    assert_eq!(takeover.status(), StatusCode::OK);
+    let tk_json: serde_json::Value = takeover.json().await.expect("takeover json");
+    assert_eq!(tk_json["gate_state"], "HUMAN_OWNED");
+
+    let locked = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({"action": "tap", "x": 10, "y": 10}))
+        .send()
+        .await
+        .expect("locked ai mutation");
+    assert_eq!(locked.status(), StatusCode::LOCKED);
+    let locked_json: serde_json::Value = locked.json().await.expect("423 json");
+    assert_eq!(locked_json["code"], "ERR_PAUSED_BY_HUMAN_TAKEOVER");
+    assert_eq!(locked_json["retryable"], true);
+
+    let handback = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/handback"))
+        .bearer_auth(&human)
+        .json(&serde_json::json!({"note": "Verified UI layout"}))
+        .send()
+        .await
+        .expect("handback");
+    assert_eq!(handback.status(), StatusCode::OK);
+    let hb_json: serde_json::Value = handback.json().await.expect("handback json");
+    assert_eq!(hb_json["device_id"], "ohos-sim-01");
+    assert_eq!(hb_json["human_note"], "Verified UI layout");
+
+    // 8. Forensic bundle endpoint produces verifiable dual-directory bundle.
+    let fb_resp = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/forensic-bundle"))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({"window_sec": 60, "reason": "integration_test"}))
+        .send()
+        .await
+        .expect("forensic bundle");
+    assert_eq!(fb_resp.status(), StatusCode::OK);
+    let fb_json: serde_json::Value = fb_resp.json().await.expect("fb json");
+    let bundle_dir = PathBuf::from(fb_json["bundle_dir"].as_str().expect("bundle_dir"));
+    let sha_path = PathBuf::from(fb_json["sha256sums_path"].as_str().expect("sha256sums"));
+    let verify = verify_sha256sums(&bundle_dir, &sha_path).expect("verify outer SHA256SUMS");
+    assert!(verify.ok);
+
+    // 9. Regression + Baseline diff endpoints.
+    let reg_base = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "build_tag": "build-v1",
+            "cold_boot_ms": 12000,
+            "crash_delta": 0,
+            "avc_delta": 0
+        }))
+        .send()
+        .await
+        .expect("reg base");
+    assert_eq!(reg_base.status(), StatusCode::OK);
+
+    let reg_cand = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "build_tag": "build-v2",
+            "cold_boot_ms": 15000,
+            "crash_delta": 1,
+            "avc_delta": 0
+        }))
+        .send()
+        .await
+        .expect("reg cand");
+    assert_eq!(reg_cand.status(), StatusCode::OK);
+
+    let diff_resp = client
+        .get(format!(
+            "{base}/api/v1/baselines/diff?device_id=ohos-sim-01&baseline_build=build-v1&candidate_build=build-v2"
+        ))
+        .bearer_auth(&agent)
+        .send()
+        .await
+        .expect("baseline diff");
+    assert_eq!(diff_resp.status(), StatusCode::OK);
+    let diff_json: serde_json::Value = diff_resp.json().await.expect("diff json");
+    assert_eq!(diff_json["verdict"], "INCONCLUSIVE");
+    assert_eq!(diff_json["overall_verdict"], "INCONCLUSIVE");
+    assert_eq!(diff_json["ok"], false);
+
+    // 10. HIL status & control endpoints.
+    let hil_st = client
+        .get(format!("{base}/api/v1/hil/status"))
+        .bearer_auth(&agent)
+        .send()
+        .await
+        .expect("hil status");
+    assert_eq!(hil_st.status(), StatusCode::OK);
+
+    let hil_route = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({"op": "set_usb_route", "route": "charger_only"}))
+        .send()
+        .await
+        .expect("hil route");
+    assert_eq!(hil_route.status(), StatusCode::OK);
+    let hr_json: serde_json::Value = hil_route.json().await.expect("hr json");
+    assert_eq!(hr_json["usb_route"], "charger_only");
+
+    let hil_pd = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({"op": "set_pd_profile", "profile": "9v_3a"}))
+        .send()
+        .await
+        .expect("hil pd");
+    assert_eq!(hil_pd.status(), StatusCode::OK);
+
+    let hil_pwr = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({"op": "read_power"}))
+        .send()
+        .await
+        .expect("hil power");
+    assert_eq!(hil_pwr.status(), StatusCode::OK);
+    let pwr_json: serde_json::Value = hil_pwr.json().await.expect("pwr json");
+    assert!(pwr_json["power_sample"]["vbus_mv"].as_u64().unwrap_or(0) >= 5000);
+
+    let hil_cut = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&human)
+        .json(&serde_json::json!({"op": "emergency_cutoff", "reason": "test_cutoff"}))
+        .send()
+        .await
+        .expect("hil cutoff");
+    assert_eq!(hil_cut.status(), StatusCode::OK);
+    let cut_json: serde_json::Value = hil_cut.json().await.expect("cut json");
+    assert_eq!(cut_json["usb_route"], "disconnected");
+    assert_eq!(cut_json["fault_state"], "test_cutoff");
+
+    // 11. External lease held by another session blocks AI mutations with 403 ERR_LEASE_HELD_BY_OTHER.
+    let reg_locked = "# Registry\n\n## 独占资源租约\n\n| 字段 | 值 |\n| :--- | :--- |\n| 锁状态 | LOCKED |\n| 持有会话 | other-session-99 |\n";
+    fs::write(&reg_path, reg_locked).expect("lock registry");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let held_resp = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({"action": "tap", "x": 5, "y": 5}))
+        .send()
+        .await
+        .expect("external lease blocked");
+    assert_eq!(held_resp.status(), StatusCode::FORBIDDEN);
+    let held_json: serde_json::Value = held_resp.json().await.expect("held json");
+    assert_eq!(held_json["code"], "ERR_LEASE_HELD_BY_OTHER");
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_origin_first_frame_auth_timeout_spectator_and_binary_mux() {
+    let work = test_workdir("daemon_ws_e2e");
+    let state_dir = work.path().join("state");
+    let daemon = launch_test_daemon(state_dir, None, vec![48888], None).await;
+    let ws_url = format!("{}/ws/v1/devices/ohos-sim-01", daemon.ws_base_url());
+    let allowed_origin = format!("http://127.0.0.1:{}", daemon.bind_addr.port());
+    let human = daemon.runtime_info.human_token.clone();
+
+    // 1. Cross-port loopback Origin MUST be rejected before upgrade with HTTP 403.
+    let mut bad_req = ws_url.clone().into_client_request().expect("ws req");
+    bad_req
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_static("http://127.0.0.1:61234"));
+    let bad_err = tokio_tungstenite::connect_async(bad_req)
+        .await
+        .expect_err("cross-port Origin must be rejected");
+    let err_str = bad_err.to_string();
+    assert!(
+        err_str.contains("403"),
+        "expected 403 rejection, got: {err_str}"
+    );
+
+    // 2. Wrong token in first frame -> auth_error and immediate close.
+    let mut req_bad_tok = ws_url.clone().into_client_request().expect("ws req");
+    req_bad_tok.headers_mut().insert(
+        "Origin",
+        HeaderValue::from_str(&allowed_origin).expect("origin header"),
+    );
+    let (mut ws_bad, _) = tokio_tungstenite::connect_async(req_bad_tok)
+        .await
+        .expect("connect ws");
+    ws_bad
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": "0000000000000000000000000000000000000000000000000000000000000000",
+                "role": "control",
+                "codecs": ["webcodecs-h264"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send bad auth");
+    let first = ws_bad
+        .next()
+        .await
+        .expect("receive auth_error")
+        .expect("ws frame");
+    let first_txt = first.into_text().expect("text frame");
+    let first_val: serde_json::Value = serde_json::from_str(&first_txt).expect("parse json");
+    assert_eq!(first_val["type"], "auth_error");
+    assert_eq!(first_val["code"], "ERR_UNAUTHORIZED");
+
+    // 3. No first frame -> 2-second timeout disconnects cleanly.
+    let mut req_timeout = ws_url.clone().into_client_request().expect("ws req");
+    req_timeout
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_static("http://127.0.0.1:48888"));
+    let started = Instant::now();
+    let (mut ws_to, _) = tokio_tungstenite::connect_async(req_timeout)
+        .await
+        .expect("connect ws timeout test");
+    let timeout_msg = ws_to
+        .next()
+        .await
+        .expect("timeout response")
+        .expect("ws msg");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1800) && elapsed <= Duration::from_secs(4),
+        "expected ~2s auth timeout, observed {elapsed:?}"
+    );
+    let to_txt = timeout_msg.into_text().expect("timeout json text");
+    let to_val: serde_json::Value = serde_json::from_str(&to_txt).expect("parse timeout json");
+    assert_eq!(to_val["code"], "ERR_AUTH_TIMEOUT");
+
+    // 4. Spectator role succeeds auth_ok, but binary CH_INPUT injection is strictly blocked.
+    let mut req_spec = ws_url.clone().into_client_request().expect("ws req");
+    req_spec
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+    let (mut ws_spec, _) = tokio_tungstenite::connect_async(req_spec)
+        .await
+        .expect("connect spectator ws");
+    ws_spec
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human,
+                "role": "spectator",
+                "codecs": ["mse-fmp4-h264", "mjpeg"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send spectator auth");
+    let ok_msg = ws_spec.next().await.expect("auth_ok").expect("ws frame");
+    let ok_val: serde_json::Value =
+        serde_json::from_str(&ok_msg.into_text().expect("txt")).expect("json");
+    assert_eq!(ok_val["type"], "auth_ok");
+    assert_eq!(ok_val["negotiated_video"], "fmp4-lowlatency");
+
+    let input_evt = InputEvent {
+        event_kind: InputEventKind::TouchDown,
+        display_id: DisplayId::Primary,
+        pointer_or_slot: 0,
+        x_or_keycode: 200,
+        y_or_scancode: 400,
+        pressure_or_delta_x: 100,
+        delta_y: 0,
+        modifiers: 0,
+    };
+    let input_frame = MuxFrame::new(
+        ChannelId::Input,
+        FrameFlags::NONE,
+        1_000_000,
+        input_evt.encode().expect("encode input").to_vec(),
+    )
+    .expect("build mux frame");
+    let input_wire = input_frame.encode().expect("encode mux frame");
+
+    ws_spec
+        .send(WsMessage::Binary(input_wire.clone().into()))
+        .await
+        .expect("send spectator input");
+    let spec_err = ws_spec
+        .next()
+        .await
+        .expect("spectator error")
+        .expect("ws frame");
+    let spec_val: serde_json::Value =
+        serde_json::from_str(&spec_err.into_text().expect("txt")).expect("json");
+    assert_eq!(spec_val["code"], "ERR_SPECTATOR_READONLY");
+
+    // 5. Control role with human_token can inject binary CH_INPUT and receives server binary broadcasts.
+    let mut req_ctrl = ws_url.into_client_request().expect("ws req");
+    req_ctrl.headers_mut().insert(
+        "Origin",
+        HeaderValue::from_str(&allowed_origin).expect("origin"),
+    );
+    let (mut ws_ctrl, _) = tokio_tungstenite::connect_async(req_ctrl)
+        .await
+        .expect("connect control ws");
+    ws_ctrl
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": daemon.runtime_info.human_token,
+                "role": "control",
+                "codecs": ["webcodecs-h264", "mse-fmp4-h264"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send control auth");
+    let ctrl_ok = ws_ctrl
+        .next()
+        .await
+        .expect("ctrl auth_ok")
+        .expect("ws frame");
+    let ctrl_val: serde_json::Value =
+        serde_json::from_str(&ctrl_ok.into_text().expect("txt")).expect("json");
+    assert_eq!(ctrl_val["type"], "auth_ok");
+
+    ws_ctrl
+        .send(WsMessage::Binary(input_wire.into()))
+        .await
+        .expect("send control input");
+    let ack_msg = ws_ctrl.next().await.expect("input_ack").expect("ws frame");
+    let ack_val: serde_json::Value =
+        serde_json::from_str(&ack_msg.into_text().expect("txt")).expect("json");
+    assert_eq!(ack_val["type"], "input_ack");
+    assert_eq!(ack_val["pts_us"], 1_000_000);
+
+    // Server broadcasts a binary CH_VIDEO_PRIMARY mux frame to control WS.
+    let dev = daemon
+        .state
+        .devices
+        .get_device("ohos-sim-01")
+        .expect("get device");
+    let video_frame = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        2_000_000,
+        vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42],
+    )
+    .expect("video mux frame");
+    let video_wire = video_frame.encode().expect("encode video mux");
+    dev.broadcast_mux_frame(video_wire.clone().into());
+
+    let rx_bin = ws_ctrl
+        .next()
+        .await
+        .expect("recv video bin")
+        .expect("ws bin");
+    assert_eq!(rx_bin.into_data().as_ref(), video_wire.as_slice());
+
+    // Verify auth_ok included real external_lease, CH_INPUT dispatched, and request_idr tracked.
+    assert!(
+        ctrl_val["external_lease"].is_object(),
+        "auth_ok MUST carry external_lease snapshot"
+    );
+    assert!(
+        dev.input_events_dispatched
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1
+    );
+
+    ws_ctrl
+        .send(WsMessage::Text(
+            serde_json::json!({ "type": "request_idr", "display_id": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send request_idr");
+    let idr_msg = ws_ctrl.next().await.expect("idr resp").expect("ws frame");
+    let idr_val: serde_json::Value =
+        serde_json::from_str(&idr_msg.into_text().expect("txt")).expect("json");
+    assert_eq!(idr_val["type"], "idr_queued");
+    assert_eq!(idr_val["idr_request_count"], 1);
+    assert_eq!(
+        dev.idr_requests.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    ws_ctrl
+        .send(WsMessage::Text(
+            serde_json::json!({ "type": "heartbeat" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send heartbeat");
+    let hb_msg = ws_ctrl.next().await.expect("hb pong").expect("ws frame");
+    let hb_val: serde_json::Value =
+        serde_json::from_str(&hb_msg.into_text().expect("txt")).expect("json");
+    assert_eq!(hb_val["type"], "pong");
+
+    // Verify takeover broadcast carries real external_lease snapshot.
+    let client = loopback_http_client();
+    let tk_resp = client
+        .post(format!(
+            "{}/api/v1/devices/ohos-sim-01/takeover",
+            daemon.base_url()
+        ))
+        .bearer_auth(&daemon.runtime_info.human_token)
+        .send()
+        .await
+        .expect("post takeover");
+    assert_eq!(tk_resp.status(), StatusCode::OK);
+    let tk_ws_msg = ws_ctrl
+        .next()
+        .await
+        .expect("takeover broadcast")
+        .expect("ws frame");
+    let tk_ws_val: serde_json::Value =
+        serde_json::from_str(&tk_ws_msg.into_text().expect("txt")).expect("json");
+    assert_eq!(tk_ws_val["type"], "takeover");
+    assert_eq!(tk_ws_val["gate_state"], "HUMAN_OWNED");
+    assert!(
+        tk_ws_val["external_lease"].is_object(),
+        "WS takeover broadcast MUST include external_lease"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave_b_cors_preflight_unknown_device_404_hil_global_423_wait_element_and_safe_suite_path()
+{
+    let work = test_workdir("daemon_wave_b");
+    let state_dir = work.path().join("state");
+    let daemon = launch_test_daemon(state_dir.clone(), None, vec![48912], None).await;
+    // Register a second simulated device to verify multi-device HIL bus gating.
+    daemon
+        .state
+        .devices
+        .register_simulated_device(DeviceIdentity {
+            device_id: "ohos-sim-02".to_owned(),
+            serial: "SIM-OHOS-0002".to_owned(),
+            alias: Some("Sim OHOS Secondary".to_owned()),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register second device");
+
+    let client = loopback_http_client();
+    let base = daemon.base_url();
+    let human = daemon.runtime_info.human_token.clone();
+    let agent = daemon.runtime_info.agent_token.clone();
+
+    // 1. CORS preflight OPTIONS without Authorization returns 204 with exact origin + Vary: Origin.
+    for allowed in [
+        format!("http://[::1]:{}", daemon.bind_addr.port()),
+        "http://[::1]:48912".to_owned(),
+        "https://tauri.localhost".to_owned(),
+    ] {
+        let opt = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/devices"))
+            .header("Origin", &allowed)
+            .send()
+            .await
+            .expect("cors options");
+        assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed.as_str())
+        );
+        assert_eq!(
+            opt.headers().get("vary").and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+        assert_eq!(
+            opt.headers()
+                .get("access-control-max-age")
+                .and_then(|v| v.to_str().ok()),
+            Some("600")
+        );
+    }
+
+    // Allowed Origin on non-OPTIONS 401 response STILL echoes exact ACAO + Vary: Origin.
+    let unauth_cors = client
+        .get(format!("{base}/api/v1/devices"))
+        .header("Origin", "https://tauri.localhost")
+        .send()
+        .await
+        .expect("unauth cors");
+    assert_eq!(unauth_cors.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_cors
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://tauri.localhost")
+    );
+    assert_eq!(
+        unauth_cors
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+
+    // Unknown Origin rejected with 403 ERR_ORIGIN_FORBIDDEN on BOTH OPTIONS and GET.
+    let bad_opt = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/devices"))
+        .header("Origin", "http://127.0.0.1:59998")
+        .send()
+        .await
+        .expect("bad options origin");
+    assert_eq!(bad_opt.status(), StatusCode::FORBIDDEN);
+    let bad_opt_json: serde_json::Value = bad_opt.json().await.expect("bad opt json");
+    assert_eq!(bad_opt_json["code"], "ERR_ORIGIN_FORBIDDEN");
+
+    // 2. Unregistered device_id returns 404 ERR_DEVICE_NOT_FOUND across takeover/handback/force-unlock/hil.
+    let unk_get = client
+        .get(format!("{base}/api/v1/devices/no-such-device/takeover"))
+        .bearer_auth(&human)
+        .header("X-UnioDeck-Caller", "scope:test-1")
+        .send()
+        .await
+        .expect("unk get takeover");
+    assert_eq!(unk_get.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unk_get.json::<serde_json::Value>().await.expect("json")["code"],
+        "ERR_DEVICE_NOT_FOUND"
+    );
+
+    for ep in ["takeover", "handback", "force-unlock"] {
+        let resp = client
+            .post(format!("{base}/api/v1/devices/no-such-device/{ep}"))
+            .bearer_auth(&human)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("unk post");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "ep {ep}");
+    }
+
+    let unk_hil = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "op": "set_usb_route",
+            "device_id": "no-such-device",
+            "params": { "route": "charger_only" }
+        }))
+        .send()
+        .await
+        .expect("unk hil");
+    assert_eq!(unk_hil.status(), StatusCode::NOT_FOUND);
+
+    // 3. HIL without device_id fails closed with 423 if ANY registered device is HUMAN_OWNED.
+    let tk2 = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-02/takeover"))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("takeover sim-02");
+    assert_eq!(tk2.status(), StatusCode::OK);
+
+    let hil_blocked = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "op": "set_usb_route",
+            "params": { "route": "charger_only" }
+        }))
+        .send()
+        .await
+        .expect("hil blocked");
+    assert_eq!(hil_blocked.status(), StatusCode::LOCKED);
+    assert_eq!(
+        hil_blocked.json::<serde_json::Value>().await.expect("json")["code"],
+        "ERR_PAUSED_BY_HUMAN_TAKEOVER"
+    );
+
+    // HIL status op still succeeds and returns cutoff_active / cutoff_reason / active_faults / fault_state.
+    let hil_st = client
+        .post(format!("{base}/api/v1/hil/control"))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "op": "status" }))
+        .send()
+        .await
+        .expect("hil status op");
+    assert_eq!(hil_st.status(), StatusCode::OK);
+    let hil_st_json: serde_json::Value = hil_st.json().await.expect("hil st json");
+    assert!(hil_st_json.get("cutoff_active").is_some());
+    assert!(hil_st_json.get("cutoff_reason").is_some());
+    assert!(hil_st_json.get("active_faults").is_some());
+    assert!(hil_st_json.get("fault_state").is_some());
+
+    // Handback sim-02 so subsequent tests can mutate.
+    let _ = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-02/handback"))
+        .bearer_auth(&human)
+        .json(&serde_json::json!({ "note": "done" }))
+        .send()
+        .await
+        .expect("handback sim-02");
+
+    // 4. DeviceStatusDto exposes crash_count / avc_count / selinux_mode and ForensicBundleResponseDto
+    //    exposes summary_markdown / redaction_timeline_path / redaction_timeline.
+    let dev1 = daemon
+        .state
+        .devices
+        .get_device("ohos-sim-01")
+        .expect("get sim-01");
+    let _ = dev1.logs.push_line(
+        10_000,
+        100,
+        uniodeck_proto::LogSource::Avc,
+        uniodeck_proto::LogLevel::Warn,
+        "avc: denied read".to_owned(),
+    );
+    let _ = dev1.logs.push_line(
+        20_000,
+        101,
+        uniodeck_proto::LogSource::Hilog,
+        uniodeck_proto::LogLevel::Fatal,
+        "CppCrash pid=1234 SIGSEGV".to_owned(),
+    );
+    let st_resp = client
+        .get(format!("{base}/api/v1/devices/ohos-sim-01/status"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "scope:test-1")
+        .send()
+        .await
+        .expect("device status");
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    let st_json: serde_json::Value = st_resp.json().await.expect("st json");
+    assert_eq!(st_json["avc_count"], 1);
+    assert_eq!(st_json["crash_count"], 1);
+    assert_eq!(st_json["selinux_mode"], "Permissive");
+
+    let fb_resp = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/forensic-bundle"))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "window_sec": 30, "reason": "dto_verify" }))
+        .send()
+        .await
+        .expect("forensic dto");
+    assert_eq!(fb_resp.status(), StatusCode::OK);
+    let fb_json: serde_json::Value = fb_resp.json().await.expect("fb json");
+    assert!(
+        !fb_json["summary_markdown"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert!(
+        PathBuf::from(
+            fb_json["redaction_timeline_path"]
+                .as_str()
+                .expect("timeline path")
+        )
+        .is_file()
+    );
+    assert!(fb_json["redaction_timeline"]["privacy_intervals"].is_array());
+    assert!(fb_json["redaction_timeline"]["clips"].is_array());
+    // Ensure clip_stage_* staging dir was cleaned up by RAII Drop guard.
+    let tmp_dir = state_dir.join("tmp");
+    if tmp_dir.is_dir() {
+        let leftover: Vec<_> = fs::read_dir(&tmp_dir)
+            .expect("read tmp")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("clip_stage_"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "leftover clip_stage dirs: {leftover:?}"
+        );
+    }
+
+    // 5. wait_element real 25ms polling: succeeds when element appears dynamically and times out cleanly.
+    let dev1_clone = std::sync::Arc::clone(&dev1);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        *dev1_clone.ui_tree.write() = serde_json::json!({
+            "bundle": "com.ohos.settings",
+            "nodes": [
+                { "id": "btn_confirm", "type": "Button", "text": "DynamicConfirmBtn" }
+            ]
+        });
+    });
+    let wait_ok = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "action": "wait_element",
+            "selector": "DynamicConfirmBtn",
+            "timeout_ms": 1000
+        }))
+        .send()
+        .await
+        .expect("wait_element hit");
+    assert_eq!(wait_ok.status(), StatusCode::OK);
+    let wait_ok_json: serde_json::Value = wait_ok.json().await.expect("wait ok json");
+    assert_eq!(wait_ok_json["ok"], true);
+    assert!(wait_ok_json["elapsed_ms"].as_u64().unwrap_or(0) >= 50);
+
+    let wait_miss = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "action": "wait_element",
+            "selector": "NeverAppearsElement",
+            "timeout_ms": 120
+        }))
+        .send()
+        .await
+        .expect("wait_element miss");
+    assert_eq!(wait_miss.status(), StatusCode::OK);
+    let wait_miss_json: serde_json::Value = wait_miss.json().await.expect("wait miss json");
+    assert_eq!(wait_miss_json["ok"], false);
+    assert_eq!(wait_miss_json["error_code"], "ERR_ELEMENT_NOT_FOUND");
+    assert!(wait_miss_json["elapsed_ms"].as_u64().unwrap_or(0) >= 100);
+
+    // 6. suite_path hardening: reject '..', symlinks, and > 1 MiB files without leaking file contents.
+    let trav = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "suite_path": "../secret.yaml",
+            "build_tag": "b-trav"
+        }))
+        .send()
+        .await
+        .expect("trav suite");
+    assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+
+    let secret_target = work.path().join("target_suite.yaml");
+    fs::write(&secret_target, "SECRET_SUITE_MARKER_XYZ\nsteps:\n  - a\n").expect("write target");
+    #[cfg(unix)]
+    {
+        let sym_suite = work.path().join("sym_suite.yaml");
+        std::os::unix::fs::symlink(&secret_target, &sym_suite).expect("symlink suite");
+        let sym_resp = client
+            .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+            .bearer_auth(&agent)
+            .header("X-UnioDeck-Caller", "sess-ai-1")
+            .json(&serde_json::json!({
+                "suite_path": sym_suite.display().to_string(),
+                "build_tag": "b-sym"
+            }))
+            .send()
+            .await
+            .expect("sym suite");
+        assert_eq!(sym_resp.status(), StatusCode::BAD_REQUEST);
+        let sym_body = sym_resp.text().await.expect("sym body");
+        assert!(!sym_body.contains("SECRET_SUITE_MARKER_XYZ"));
+    }
+
+    let huge_suite = work.path().join("huge_suite.yaml");
+    fs::write(&huge_suite, "a".repeat(1024 * 1024 + 64)).expect("write huge suite");
+    let huge_resp = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "suite_path": huge_suite.display().to_string(),
+            "build_tag": "b-huge"
+        }))
+        .send()
+        .await
+        .expect("huge suite");
+    assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase4_capture_http_serve_real_yaml_regression_ws_stream_control_and_honest_physical_ui_act()
+ {
+    let work = test_workdir("daemon_phase4");
+    let state_dir = work.path().join("state");
+    let daemon = launch_test_daemon(state_dir.clone(), None, vec![48920], None).await;
+    let client = loopback_http_client();
+    let base = daemon.base_url();
+    let human = daemon.runtime_info.human_token.clone();
+    let agent = daemon.runtime_info.agent_token.clone();
+
+    // 1. Capture returns image_url; authenticated GET serves valid PNG with no-store; unauth & traversal rejected.
+    let cap_resp = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/capture"))
+        .bearer_auth(&human)
+        .json(&serde_json::json!({ "display_id": 0, "include_ui_tree": false }))
+        .send()
+        .await
+        .expect("capture");
+    assert_eq!(cap_resp.status(), StatusCode::OK);
+    let cap_json: serde_json::Value = cap_resp.json().await.expect("cap json");
+    let image_url = cap_json["image_url"].as_str().expect("image_url present");
+    assert!(image_url.starts_with("/api/v1/devices/ohos-sim-01/captures/"));
+
+    let img_unauth = client
+        .get(format!("{base}{image_url}"))
+        .send()
+        .await
+        .expect("unauth img");
+    assert_eq!(img_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let img_ok = client
+        .get(format!("{base}{image_url}"))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("auth img");
+    assert_eq!(img_ok.status(), StatusCode::OK);
+    assert!(
+        img_ok
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("no-store")
+    );
+    let img_bytes = img_ok.bytes().await.expect("img bytes");
+    assert!(img_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+
+    let bad_img = client
+        .get(format!(
+            "{base}/api/v1/devices/ohos-sim-01/captures/..%2Fdaemon.json"
+        ))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("bad img");
+    assert_eq!(bad_img.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Real declarative YAML regression runner: passing suite executes every step and failing assertion fails honestly.
+    let pass_yaml = r#"
+name: phase4_pass_suite
+steps:
+  - name: shell_probe
+    action: shell
+    command: "echo phase4_ok"
+  - name: check_exit
+    action: assert_shell_exit
+    expected: 0
+  - name: check_tel
+    action: assert_telemetry
+    min_soc_pct: 1
+  - name: check_capture
+    action: capture
+    display_id: 0
+  - name: check_crash
+    action: assert_crash_delta_zero
+"#;
+    let reg_pass = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "suite_yaml": pass_yaml,
+            "build_tag": "p4-pass"
+        }))
+        .send()
+        .await
+        .expect("reg pass");
+    assert_eq!(reg_pass.status(), StatusCode::OK);
+    let reg_pass_json: serde_json::Value = reg_pass.json().await.expect("reg pass json");
+    assert_eq!(reg_pass_json["status"], "pass");
+    assert_eq!(reg_pass_json["passed"], 5);
+    assert_eq!(reg_pass_json["failed"], 0);
+    let rep_text =
+        fs::read_to_string(reg_pass_json["report_path"].as_str().expect("rep path")).expect("read");
+    let rep_val: serde_json::Value = serde_json::from_str(&rep_text).expect("rep json");
+    assert_eq!(rep_val["steps"].as_array().map(Vec::len), Some(5));
+
+    let fail_yaml = r#"
+name: phase4_fail_suite
+steps:
+  - name: impossible_soc
+    action: assert_telemetry
+    min_soc_pct: 101
+"#;
+    let reg_fail = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/regression"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "sess-ai-1")
+        .json(&serde_json::json!({
+            "suite_yaml": fail_yaml,
+            "build_tag": "p4-fail"
+        }))
+        .send()
+        .await
+        .expect("reg fail");
+    assert_eq!(reg_fail.status(), StatusCode::OK);
+    let reg_fail_json: serde_json::Value = reg_fail.json().await.expect("reg fail json");
+    assert_eq!(reg_fail_json["status"], "fail");
+    assert_eq!(reg_fail_json["failed"], 1);
+
+    // 3. WebSocket auth_ok hydrates privacy_state/telemetry/stream_source and handles stream_control -> stream_control_ack.
+    let ws_url = format!("ws://{}/ws/v1/devices/ohos-sim-01", daemon.bind_addr);
+    let mut ws_req = ws_url.into_client_request().expect("ws req");
+    ws_req.headers_mut().insert(
+        "Origin",
+        HeaderValue::from_str(&daemon.base_url()).expect("origin"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect ws");
+    ws.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "auth",
+            "token": human,
+            "role": "control",
+            "codecs": ["webcodecs-h264"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send auth");
+    let auth_ok_txt = ws
+        .next()
+        .await
+        .expect("auth_ok")
+        .expect("ws msg")
+        .into_text()
+        .expect("text");
+    let auth_ok_val: serde_json::Value = serde_json::from_str(&auth_ok_txt).expect("json");
+    assert_eq!(auth_ok_val["type"], "auth_ok");
+    assert!(auth_ok_val["privacy_state"].is_object());
+    assert!(auth_ok_val["telemetry"].is_object());
+    assert!(auth_ok_val["stream_source"].is_string());
+
+    ws.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "stream_control",
+            "secondary": true,
+            "audio": false
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send stream_control");
+    let sc_txt = ws
+        .next()
+        .await
+        .expect("sc ack")
+        .expect("ws msg")
+        .into_text()
+        .expect("text");
+    let sc_val: serde_json::Value = serde_json::from_str(&sc_txt).expect("sc json");
+    assert_eq!(sc_val["type"], "stream_control_ack");
+    assert_eq!(sc_val["ok"], true);
+    assert_eq!(sc_val["secondary"], true);
+    assert_eq!(sc_val["audio"], false);
+    assert!(sc_val["transport"].is_string());
+
+    // 4. Physical device without HelperBridge 2B fails honestly on utf8_text and clipboard_get (zero fake RAM success).
+    // Reject unbound physical identities at registration, before either bridge.
+    assert!(
+        daemon
+            .state
+            .devices
+            .register_device(DeviceIdentity {
+                device_id: "phys-honest-01".into(),
+                serial: "PHYS-HONEST-0001".into(),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    for action in ["utf8_text", "clipboard_get"] {
+        let r = client
+            .post(format!("{base}/api/v1/devices/phys-honest-01/ui-act"))
+            .bearer_auth(&agent)
+            .header("X-UnioDeck-Caller", "sess-ai-1")
+            .json(&serde_json::json!({"action":action,"text":"中文测试"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase6_human_lockscreen_preview_vs_agent_and_forensic_zero_leak() {
+    let dir = test_workdir("phase6_lockscreen_ws");
+    let daemon = launch_test_daemon(dir.path().join("state"), None, Vec::new(), None).await;
+    let addr = daemon.bind_addr;
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let ws_url = format!("ws://127.0.0.1:{}/ws/v1/devices/ohos-sim-01", addr.port());
+    let human_token = daemon.state.tokens.human_token.clone();
+    let agent_token = daemon.state.tokens.agent_token.clone();
+
+    let dev = daemon
+        .state
+        .devices
+        .get_device("ohos-sim-01")
+        .expect("get sim-01");
+    dev.set_privacy_state(uniodeck_daemon::PrivacyStateDto {
+        blanked: true,
+        flag_secure: false,
+        lockscreen_active: true,
+        password_input_focused: false,
+        reason: Some("lockscreen_active".to_owned()),
+        updated_at_ms: 1_765_320_000_000,
+    });
+
+    // Helper to connect a WS socket with exact Origin.
+    let dial = || {
+        let mut req = ws_url.as_str().into_client_request().expect("ws req");
+        req.headers_mut()
+            .insert("Origin", origin.parse().expect("origin hdr"));
+        tokio_tungstenite::connect_async(req)
+    };
+
+    // 1. Human WS (default lockscreen_preview=true)
+    let (mut ws_human, _) = dial().await.expect("human ws connect");
+    ws_human
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "control",
+                "codecs": ["mjpeg"],
+                "lockscreen_preview": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("human auth");
+    let h_ok: serde_json::Value = serde_json::from_str(
+        &ws_human
+            .next()
+            .await
+            .expect("h auth_ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(h_ok["type"], "auth_ok");
+    assert_eq!(h_ok["lockscreen_preview"], true);
+
+    // 2. Agent WS trying to spoof lockscreen_preview=true MUST be forced false!
+    let (mut ws_agent, _) = dial().await.expect("agent ws connect");
+    ws_agent
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": agent_token,
+                "role": "spectator",
+                "codecs": ["mjpeg"],
+                "lockscreen_preview": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("agent auth");
+    let a_ok: serde_json::Value = serde_json::from_str(
+        &ws_agent
+            .next()
+            .await
+            .expect("a auth_ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(a_ok["type"], "auth_ok");
+    assert_eq!(a_ok["lockscreen_preview"], false);
+
+    // 3. Human WS with privacy mask ON (lockscreen_preview=false)
+    let (mut ws_masked, _) = dial().await.expect("masked ws connect");
+    ws_masked
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "control",
+                "codecs": ["mjpeg"],
+                "lockscreen_preview": false
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("masked auth");
+    let m_ok: serde_json::Value = serde_json::from_str(
+        &ws_masked
+            .next()
+            .await
+            .expect("m auth_ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(m_ok["type"], "auth_ok");
+    assert_eq!(m_ok["lockscreen_preview"], false);
+
+    // 4. Ingest live lockscreen JPEG frame while privacy_state.blanked == true.
+    let sample_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+    let vf = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        88_000_000,
+        sample_jpeg.clone(),
+    )
+    .expect("mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, vf, true);
+
+    // Human preview socket MUST receive the live JPEG bytes!
+    let mut human_frame = None;
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_human.next())
+            .await
+            .expect("human recv timeout")
+            .expect("human msg")
+            .expect("ws ok");
+        if let WsMessage::Binary(b) = msg {
+            human_frame = Some(MuxFrame::decode(&b).expect("decode human mux"));
+            break;
+        }
+    }
+    let hf = human_frame.expect("human preview binary frame");
+    assert!(!hf.header.flags.contains(FrameFlags::PRIVACY_BLANK));
+    assert_eq!(hf.payload.as_ref(), sample_jpeg.as_slice());
+
+    // Agent socket MUST receive ONLY 0-byte FLAG_PRIVACY_BLANK!
+    let mut agent_frame = None;
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_agent.next())
+            .await
+            .expect("agent recv timeout")
+            .expect("agent msg")
+            .expect("ws ok");
+        if let WsMessage::Binary(b) = msg {
+            agent_frame = Some(MuxFrame::decode(&b).expect("decode agent mux"));
+            break;
+        }
+    }
+    let af = agent_frame.expect("agent blank binary frame");
+    assert!(af.header.flags.contains(FrameFlags::PRIVACY_BLANK));
+    assert!(af.payload.is_empty());
+
+    // Masked Human socket MUST receive ONLY 0-byte FLAG_PRIVACY_BLANK!
+    let mut masked_frame = None;
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_masked.next())
+            .await
+            .expect("masked recv timeout")
+            .expect("masked msg")
+            .expect("ws ok");
+        if let WsMessage::Binary(b) = msg {
+            masked_frame = Some(MuxFrame::decode(&b).expect("decode masked mux"));
+            break;
+        }
+    }
+    let mf = masked_frame.expect("masked blank binary frame");
+    assert!(mf.header.flags.contains(FrameFlags::PRIVACY_BLANK));
+    assert!(mf.payload.is_empty());
+
+    // 5. Toggle Human preview OFF via stream_control -> next lockscreen frame becomes 0-byte blank!
+    ws_human
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "stream_control",
+                "lockscreen_preview": false
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("toggle off");
+    let ack_txt = tokio::time::timeout(Duration::from_secs(2), ws_human.next())
+        .await
+        .expect("ack timeout")
+        .expect("ack msg")
+        .expect("ws ok")
+        .into_text()
+        .expect("ack txt");
+    let ack_val: serde_json::Value = serde_json::from_str(&ack_txt).expect("ack json");
+    assert_eq!(ack_val["type"], "stream_control_ack");
+    assert_eq!(ack_val["lockscreen_preview"], false);
+
+    let vf2 = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        89_000_000,
+        sample_jpeg,
+    )
+    .expect("mux2");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, vf2, true);
+    let mut human_after = None;
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_human.next())
+            .await
+            .expect("human after timeout")
+            .expect("human after msg")
+            .expect("ws ok");
+        if let WsMessage::Binary(b) = msg {
+            human_after = Some(MuxFrame::decode(&b).expect("decode after mux"));
+            break;
+        }
+    }
+    let haf = human_after.expect("human blank after toggle off");
+    assert!(haf.header.flags.contains(FrameFlags::PRIVACY_BLANK));
+    assert!(haf.payload.is_empty());
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase7_live_h264_dual_fmp4_mse_and_raw_nal_upgrade_and_late_joiner() {
+    let dir = test_workdir("phase7_dual_h264");
+    let daemon = launch_test_daemon(dir.path().join("state"), None, Vec::new(), None).await;
+    let addr = daemon.bind_addr;
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let human_token = daemon.state.tokens.human_token.clone();
+
+    // Register an explicitly simulated delayed video source so initial
+    // negotiation starts on `mjpeg-delta` before H.264 arrives, exercising mid-session upgrade.
+    let dev = daemon
+        .state
+        .devices
+        .register_simulated_device(DeviceIdentity {
+            device_id: "ohos-h264-01".to_owned(),
+            serial: "OFFLINEH26401".to_owned(),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register offline h264 device");
+    dev.defer_simulated_video();
+    dev.live_capabilities.write().atomic_privacy_blank = true;
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws/v1/devices/ohos-h264-01", addr.port());
+    let dial = || {
+        let mut req = ws_url.as_str().into_client_request().expect("ws req");
+        req.headers_mut()
+            .insert("Origin", origin.parse().expect("origin hdr"));
+        tokio_tungstenite::connect_async(req)
+    };
+
+    // 1. MSE viewer connects before H.264 starts -> negotiates `mjpeg-delta` initially.
+    let (mut ws_mse, _) = dial().await.expect("mse connect");
+    ws_mse
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "spectator",
+                "codecs": ["mse-fmp4-h264", "mjpeg"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("mse auth");
+    let mse_ok: serde_json::Value = serde_json::from_str(
+        &ws_mse
+            .next()
+            .await
+            .expect("mse ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(mse_ok["type"], "auth_ok");
+    assert_eq!(mse_ok["negotiated_video"], "mjpeg-delta");
+
+    // 2. WebCodecs raw-nal viewer connects before H.264 starts -> also `mjpeg-delta` initially.
+    let (mut ws_raw, _) = dial().await.expect("raw connect");
+    ws_raw
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "spectator",
+                "codecs": ["webcodecs-h264", "mse-fmp4-h264"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("raw auth");
+    let raw_ok: serde_json::Value = serde_json::from_str(
+        &ws_raw
+            .next()
+            .await
+            .expect("raw ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(raw_ok["type"], "auth_ok");
+    assert_eq!(raw_ok["negotiated_video"], "mjpeg-delta");
+
+    // 3. Initial JPEG still frame reaches BOTH viewers seamlessly before H.264 starts.
+    let init_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+    let jf = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        9_000_000,
+        init_jpeg.clone(),
+    )
+    .expect("jpeg mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, jf, true);
+
+    let mse_j = tokio::time::timeout(Duration::from_secs(2), ws_mse.next())
+        .await
+        .expect("mse jpeg timeout")
+        .expect("mse jpeg")
+        .expect("ws ok");
+    let mse_j_dec = MuxFrame::decode(&mse_j.into_data()).expect("decode mse jpeg");
+    assert_eq!(mse_j_dec.payload.as_ref(), init_jpeg.as_slice());
+
+    let raw_j = tokio::time::timeout(Duration::from_secs(2), ws_raw.next())
+        .await
+        .expect("raw jpeg timeout")
+        .expect("raw jpeg")
+        .expect("ws ok");
+    let raw_j_dec = MuxFrame::decode(&raw_j.into_data()).expect("decode raw jpeg");
+    assert_eq!(raw_j_dec.payload.as_ref(), init_jpeg.as_slice());
+
+    // 4. First real H.264 Annex-B IDR frame triggers seamless mid-session upgrade!
+    let mut sample_gen = uniodeck_media::H264TestSampleGenerator::new(64, 48).expect("h264 gen");
+    let idr1 = sample_gen.generate_idr_annexb(120, 128, 128);
+    let h264_idr1 = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        10_000_000,
+        idr1.clone(),
+    )
+    .expect("idr1 mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, h264_idr1, false);
+    assert!(dev.is_h264_stream_active());
+
+    // MSE client MUST receive: stream_mode JSON -> `ftyp+moov` init -> `moof+mdat` IDR fragment.
+    let mse_mode_msg = tokio::time::timeout(Duration::from_secs(2), ws_mse.next())
+        .await
+        .expect("mse mode timeout")
+        .expect("mse mode")
+        .expect("ws ok");
+    let mse_mode: serde_json::Value =
+        serde_json::from_str(&mse_mode_msg.into_text().expect("mode txt")).expect("mode json");
+    assert_eq!(mse_mode["type"], "stream_mode");
+    assert_eq!(mse_mode["negotiated_video"], "fmp4-lowlatency");
+    assert!(
+        mse_mode["codec"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("video/mp4; codecs=\"avc1.")),
+        "expected RFC 6381 codec MIME, got {mse_mode:?}"
+    );
+
+    let mse_init_msg = tokio::time::timeout(Duration::from_secs(2), ws_mse.next())
+        .await
+        .expect("mse init timeout")
+        .expect("mse init")
+        .expect("ws ok");
+    let mse_init = MuxFrame::decode(&mse_init_msg.into_data()).expect("decode init mux");
+    assert_eq!(&mse_init.payload[4..8], b"ftyp");
+    assert!(
+        mse_init.payload.windows(4).any(|w| w == b"moov"),
+        "init segment must contain moov"
+    );
+
+    let mse_frag1_msg = tokio::time::timeout(Duration::from_secs(2), ws_mse.next())
+        .await
+        .expect("mse frag1 timeout")
+        .expect("mse frag1")
+        .expect("ws ok");
+    let mse_frag1 = MuxFrame::decode(&mse_frag1_msg.into_data()).expect("decode frag1 mux");
+    assert!(mse_frag1.header.flags.contains(FrameFlags::KEYFRAME));
+    assert_eq!(&mse_frag1.payload[4..8], b"moof");
+    assert!(mse_frag1.payload.windows(4).any(|w| w == b"mdat"));
+
+    // Raw-NAL client MUST receive: stream_mode JSON -> raw Annex-B IDR bytes (NO ftyp/moof!).
+    let raw_mode_msg = tokio::time::timeout(Duration::from_secs(2), ws_raw.next())
+        .await
+        .expect("raw mode timeout")
+        .expect("raw mode")
+        .expect("ws ok");
+    let raw_mode: serde_json::Value =
+        serde_json::from_str(&raw_mode_msg.into_text().expect("raw mode txt")).expect("json");
+    assert_eq!(raw_mode["type"], "stream_mode");
+    assert_eq!(raw_mode["negotiated_video"], "raw-nal");
+
+    let raw_idr1_msg = tokio::time::timeout(Duration::from_secs(2), ws_raw.next())
+        .await
+        .expect("raw idr1 timeout")
+        .expect("raw idr1")
+        .expect("ws ok");
+    let raw_idr1 = MuxFrame::decode(&raw_idr1_msg.into_data()).expect("decode raw idr1");
+    assert!(raw_idr1.header.flags.contains(FrameFlags::KEYFRAME));
+    assert_eq!(raw_idr1.payload.as_ref(), idr1.as_slice());
+
+    // 5. P-frame after 10s static pause: MSE receives gap-free `moof+mdat`, raw-nal gets Annex-B.
+    let p1 = sample_gen.generate_p_frame_annexb();
+    let h264_p1 = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::NONE,
+        20_000_000,
+        p1.clone(),
+    )
+    .expect("p1 mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, h264_p1, false);
+
+    let mse_p1_msg = tokio::time::timeout(Duration::from_secs(2), ws_mse.next())
+        .await
+        .expect("mse p1 timeout")
+        .expect("mse p1")
+        .expect("ws ok");
+    let mse_p1 = MuxFrame::decode(&mse_p1_msg.into_data()).expect("decode mse p1");
+    assert!(!mse_p1.header.flags.contains(FrameFlags::KEYFRAME));
+    assert_eq!(&mse_p1.payload[4..8], b"moof");
+
+    let raw_p1_msg = tokio::time::timeout(Duration::from_secs(2), ws_raw.next())
+        .await
+        .expect("raw p1 timeout")
+        .expect("raw p1")
+        .expect("ws ok");
+    let raw_p1 = MuxFrame::decode(&raw_p1_msg.into_data()).expect("decode raw p1");
+    assert_eq!(raw_p1.payload.as_ref(), p1.as_slice());
+
+    // Forensic 60s ring received both H.264 frames directly with zero transcode.
+    {
+        let rec = dev.media_recorder.lock();
+        let stats = rec.ring().stats();
+        assert_eq!(stats.gop_count, 1);
+        assert_eq!(stats.frame_count, 2);
+    }
+
+    // 6. Mid-stream late-joining MSE viewer gets `fmp4-lowlatency` + cached `ftyp+moov` immediately,
+    //    skips any orphan P-frame, and starts playback cleanly on the next IDR keyframe!
+    let (mut ws_late, _) = dial().await.expect("late mse connect");
+    ws_late
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "spectator",
+                "codecs": ["mse-fmp4-h264"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("late auth");
+    let late_ok: serde_json::Value = serde_json::from_str(
+        &ws_late
+            .next()
+            .await
+            .expect("late ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(late_ok["type"], "auth_ok");
+    assert_eq!(late_ok["negotiated_video"], "fmp4-lowlatency");
+    assert!(late_ok["codec"].as_str().is_some());
+
+    // Cached `ftyp+moov` arrives immediately after `auth_ok`.
+    let late_init_msg = tokio::time::timeout(Duration::from_secs(2), ws_late.next())
+        .await
+        .expect("late init timeout")
+        .expect("late init")
+        .expect("ws ok");
+    let late_init = MuxFrame::decode(&late_init_msg.into_data()).expect("decode late init");
+    assert_eq!(&late_init.payload[4..8], b"ftyp");
+
+    // Feed an orphan P-frame followed by IDR #2 -> late joiner MUST skip orphan P-frame and
+    // receive IDR #2 as its very first media fragment!
+    let p_orphan = sample_gen.generate_p_frame_annexb();
+    let h264_orphan = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::NONE,
+        20_016_667,
+        p_orphan,
+    )
+    .expect("orphan mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, h264_orphan, false);
+
+    let idr2 = sample_gen.generate_idr_annexb(160, 128, 128);
+    let h264_idr2 = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        20_033_333,
+        idr2,
+    )
+    .expect("idr2 mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, h264_idr2, false);
+
+    let late_first_frag_msg = tokio::time::timeout(Duration::from_secs(2), ws_late.next())
+        .await
+        .expect("late frag timeout")
+        .expect("late frag")
+        .expect("ws ok");
+    let late_first_frag =
+        MuxFrame::decode(&late_first_frag_msg.into_data()).expect("decode late first frag");
+    assert!(
+        late_first_frag.header.flags.contains(FrameFlags::KEYFRAME),
+        "late MSE joiner MUST NOT receive orphan P-frame before first IDR"
+    );
+    assert_eq!(late_first_frag.header.pts_us, 20_033_333);
+    assert_eq!(&late_first_frag.payload[4..8], b"moof");
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase7_privacy_blank_h264_lockscreen_preview_vs_agent_and_forensic_zero_leak() {
+    let dir = test_workdir("phase7_h264_privacy");
+    let daemon = launch_test_daemon(dir.path().join("state"), None, Vec::new(), None).await;
+    let addr = daemon.bind_addr;
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let ws_url = format!("ws://127.0.0.1:{}/ws/v1/devices/ohos-sim-01", addr.port());
+    let human_token = daemon.state.tokens.human_token.clone();
+    let agent_token = daemon.state.tokens.agent_token.clone();
+
+    let dev = daemon
+        .state
+        .devices
+        .get_device("ohos-sim-01")
+        .expect("get sim-01");
+    dev.live_capabilities.write().atomic_privacy_blank = true;
+    dev.set_privacy_state(uniodeck_daemon::PrivacyStateDto {
+        blanked: true,
+        flag_secure: false,
+        lockscreen_active: true,
+        password_input_focused: false,
+        reason: Some("lockscreen_active".to_owned()),
+        updated_at_ms: 1_765_320_000_000,
+    });
+
+    let dial = || {
+        let mut req = ws_url.as_str().into_client_request().expect("ws req");
+        req.headers_mut()
+            .insert("Origin", origin.parse().expect("origin hdr"));
+        tokio_tungstenite::connect_async(req)
+    };
+
+    // 1. Human MSE viewer with lockscreen_preview=true.
+    let (mut ws_human_mse, _) = dial().await.expect("human mse connect");
+    ws_human_mse
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "control",
+                "codecs": ["mse-fmp4-h264", "mjpeg"],
+                "lockscreen_preview": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("human mse auth");
+    let hm_ok: serde_json::Value = serde_json::from_str(
+        &ws_human_mse
+            .next()
+            .await
+            .expect("hm ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(hm_ok["lockscreen_preview"], true);
+    assert_eq!(hm_ok["negotiated_video"], "fmp4-lowlatency");
+
+    // 2. Human WebCodecs raw-nal viewer with lockscreen_preview=true.
+    let (mut ws_human_raw, _) = dial().await.expect("human raw connect");
+    ws_human_raw
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "control",
+                "codecs": ["webcodecs-h264", "mse-fmp4-h264"],
+                "lockscreen_preview": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("human raw auth");
+    let hr_ok: serde_json::Value = serde_json::from_str(
+        &ws_human_raw
+            .next()
+            .await
+            .expect("hr ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(hr_ok["lockscreen_preview"], true);
+    assert_eq!(hr_ok["negotiated_video"], "raw-nal");
+
+    // 3. Agent WS spoofing lockscreen_preview=true MUST be forced false and get ONLY 0-byte blanks!
+    let (mut ws_agent, _) = dial().await.expect("agent connect");
+    ws_agent
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": agent_token,
+                "role": "spectator",
+                "codecs": ["mse-fmp4-h264", "webcodecs-h264"],
+                "lockscreen_preview": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("agent auth");
+    let ag_ok: serde_json::Value = serde_json::from_str(
+        &ws_agent
+            .next()
+            .await
+            .expect("ag ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(ag_ok["lockscreen_preview"], false);
+
+    // 4. Masked Human MSE WS (lockscreen_preview=false) MUST ALSO receive ONLY 0-byte blanks!
+    let (mut ws_masked, _) = dial().await.expect("masked connect");
+    ws_masked
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "auth",
+                "token": human_token,
+                "role": "control",
+                "codecs": ["mse-fmp4-h264"],
+                "lockscreen_preview": false
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("masked auth");
+    let mk_ok: serde_json::Value = serde_json::from_str(
+        &ws_masked
+            .next()
+            .await
+            .expect("mk ok")
+            .expect("ws")
+            .into_text()
+            .expect("txt"),
+    )
+    .expect("json");
+    assert_eq!(mk_ok["lockscreen_preview"], false);
+
+    // Feed real H.264 Annex-B IDR + P-frame while `privacy_state.blanked == true`.
+    let mut sample_gen = uniodeck_media::H264TestSampleGenerator::new(64, 48).expect("h264 gen");
+    let idr = sample_gen.generate_idr_annexb(100, 128, 128);
+    let p_frame = sample_gen.generate_p_frame_annexb();
+
+    let f_idr = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::KEYFRAME,
+        50_000_000,
+        idr.clone(),
+    )
+    .expect("idr mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, f_idr, false);
+
+    let f_p = MuxFrame::new(
+        ChannelId::VideoPrimary,
+        FrameFlags::NONE,
+        50_016_667,
+        p_frame.clone(),
+    )
+    .expect("p mux");
+    uniodeck_daemon::live_streamer::ingest_live_video_frame(&dev, 0, f_p, false);
+
+    // Human MSE WS MUST receive valid `ftyp+moov` + `moof+mdat` (IDR) + `moof+mdat` (P).
+    let mut mse_bins = Vec::new();
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_human_mse.next())
+            .await
+            .expect("human mse recv")
+            .expect("msg")
+            .expect("ws ok");
+        if let WsMessage::Binary(b) = msg {
+            mse_bins.push(MuxFrame::decode(&b).expect("decode human mse"));
+            if mse_bins.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(mse_bins.len(), 3, "expected init + idr frag + p frag");
+    assert_eq!(&mse_bins[0].payload[4..8], b"ftyp");
+    assert_eq!(&mse_bins[1].payload[4..8], b"moof");
+    assert!(mse_bins[1].header.flags.contains(FrameFlags::KEYFRAME));
+    assert_eq!(&mse_bins[2].payload[4..8], b"moof");
+    assert!(!mse_bins[2].header.flags.contains(FrameFlags::KEYFRAME));
+
+    // Human raw-nal WS MUST receive exact raw Annex-B IDR + P bytes.
+    let mut raw_bins = Vec::new();
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_human_raw.next())
+            .await
+            .expect("human raw recv")
+            .expect("msg")
+            .expect("ws ok");
+        if let WsMessage::Binary(b) = msg {
+            raw_bins.push(MuxFrame::decode(&b).expect("decode human raw"));
+            if raw_bins.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(raw_bins.len(), 2);
+    assert_eq!(raw_bins[0].payload.as_ref(), idr.as_slice());
+    assert_eq!(raw_bins[1].payload.as_ref(), p_frame.as_slice());
+
+    // Agent WS MUST receive ONLY 0-byte FLAG_PRIVACY_BLANK frames (ZERO H.264/fMP4 bytes!).
+    for idx in 0..2 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_agent.next())
+            .await
+            .expect("agent blank recv")
+            .expect("msg")
+            .expect("ws ok");
+        let af = MuxFrame::decode(&msg.into_data()).expect("decode agent blank");
+        assert!(
+            af.header.flags.contains(FrameFlags::PRIVACY_BLANK),
+            "agent frame {idx} must be PRIVACY_BLANK"
+        );
+        assert!(af.payload.is_empty(), "agent frame {idx} must be 0 bytes");
+    }
+
+    // Masked Human WS MUST ALSO receive ONLY 0-byte FLAG_PRIVACY_BLANK frames!
+    for idx in 0..2 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_masked.next())
+            .await
+            .expect("masked blank recv")
+            .expect("msg")
+            .expect("ws ok");
+        let mf = MuxFrame::decode(&msg.into_data()).expect("decode masked blank");
+        assert!(
+            mf.header.flags.contains(FrameFlags::PRIVACY_BLANK),
+            "masked frame {idx} must be PRIVACY_BLANK"
+        );
+        assert!(mf.payload.is_empty(), "masked frame {idx} must be 0 bytes");
+    }
+
+    // Forensic `media_recorder` MUST contain ZERO lockscreen H.264 samples, AND normal
+    // `live_mse_muxer` MUST remain untouched!
+    {
+        let rec = dev.media_recorder.lock();
+        assert!(
+            rec.ring().gops().is_empty(),
+            "forensic ring MUST contain ZERO lockscreen H.264 GOPs"
+        );
+        assert!(rec.is_currently_blanked());
+        assert!(!rec.all_blank_intervals().is_empty());
+    }
+    assert!(
+        !dev.live_mse_muxer.lock().has_state(),
+        "normal live_mse_muxer MUST NOT absorb lockscreen pixels"
+    );
+
+    // Unblanking privacy MUST immediately wipe RAM-only `human_preview_mse_muxer`.
+    dev.set_privacy_state(uniodeck_daemon::PrivacyStateDto {
+        blanked: false,
+        flag_secure: false,
+        lockscreen_active: false,
+        password_input_focused: false,
+        reason: None,
+        updated_at_ms: 1_765_320_005_000,
+    });
+    assert!(
+        !dev.human_preview_mse_muxer.lock().has_state(),
+        "human_preview_mse_muxer MUST reset immediately upon unlock"
+    );
+
+    daemon.shutdown().await;
+}

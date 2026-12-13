@@ -1,0 +1,32 @@
+[package]
+name = "uniodeck-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[[bin]]
+name = "uniodeck"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uniodeck-adapters.workspace = true
+uniodeck-core.workspace = true
+uniodeck-daemon = { path = "../uniodeck-daemon", default-features = false }
+uniodeck-hil.workspace = true
+uniodeck-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

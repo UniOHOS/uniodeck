@@ -1,0 +1,4056 @@
+//! Multi-device registry, adapter composition root, transport/media/core/HIL wiring.
+//!
+//! Always registers [`uniodeck_adapter_generic::GenericOhosAdapter`]. Optional vendor adapters
+//! are registered strictly behind Cargo feature gates so `--no-default-features` and OSS exports
+//! build and pass all tests with zero vendor coupling.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch};
+use uniodeck_adapter_generic::{GenericOhosAdapter, Portable2aCommandBuilder};
+use uniodeck_adapters::{
+    DeviceAdapter, DeviceIdentity, ExternalLeaseProvider, ExternalLeaseSnapshot,
+    FastbootCommandSpec, FlashPlan, FlashValidationOutcome, PowerGuardPolicy, ShellExecutionResult,
+    StaticUnlockedLeaseProvider,
+};
+use uniodeck_core::{
+    AggregatedLogEntry, AnomalyLogError, AvcDeltaReport, BaselineDiffError, BaselineDiffReport,
+    CrashDeltaReport, DEFAULT_INLINE_LIMIT_BYTES, DeviceRecord, ForensicBundleOutput,
+    ForensicBundleRecord, ForensicBundleRequest, ForensicBundler, ForensicError,
+    HumanInterventionSummary, LeaseGateConfig, LeaseGateManager, LeaseGateState, LogAggregator,
+    LogAggregatorError, LogQuery, LogQueryResult, SqliteStore, SqliteStoreError,
+    SubstateTimelineEvent, TelemetryRecord, TokenConfig, diff_builds,
+};
+use uniodeck_hil::{
+    FaultInjection, HilError, HilProvider, HilStatus, PdProfile, PowerSample, SimulatedHilProvider,
+    SimulatorConfig, UsbRoute,
+};
+use uniodeck_media::{
+    LiveMseMuxer, PixelFormat, PixelFrame, PrivacyAwareRingRecorder, RingRecordingPolicy,
+    VisualAnomalyDetector, VisualStatus,
+};
+use uniodeck_proto::{
+    AvcMode, CapabilityManifest, ChannelId, DPMS_PRIMARY_ON, DeviceSubstate, DeviceTier, DisplayId,
+    InputEvent, InputEventKind, LogLevel, LogSource, TelemetrySnapshot,
+};
+use uniodeck_transport::{
+    DeviceLifecycleHandle, SentinelError, SentinelShellExecutor, SimulatedShellTransport,
+    shell_single_quote,
+};
+use uuid::Uuid;
+
+use crate::agent_session::{AgentLinkKind, AgentSessionHandle};
+pub(crate) use crate::auth::now_epoch_ms;
+use crate::auth::{AuthIoError, ensure_state_dir_0700};
+use crate::h264_mjpeg_bridge::{BridgeOutputFormat, H264ToMjpegBridge};
+use crate::lifecycle_exec::{execute_physical_flash_plan, execute_physical_reboot};
+use crate::live_collector::{
+    capture_live_screenshot, collect_faultlogger_filenames, collect_live_logs, dump_live_ui_tree,
+    flatten_arkui_layout_json,
+};
+use crate::live_streamer::DeviceStreamHub;
+use crate::regression_runner::{execute_regression_suite, suite_basename};
+
+const MAX_TELEMETRY_HISTORY: usize = 2048;
+const MAX_WS_BROADCAST_CAPACITY: usize = 512;
+const MAX_REGRESSION_SUITE_BYTES: u64 = 1024 * 1024;
+const WAIT_ELEMENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WAIT_ELEMENT_LIVE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const WAIT_ELEMENT_MAX_TIMEOUT_MS: u64 = 60_000;
+
+const MAX_LOG_DEDUP_HASHES: usize = 4096;
+
+/// Minimal valid 1x1 PNG image written as deterministic placeholder capture when no hardware
+/// display tap is streaming yet.
+const PLACEHOLDER_PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x78, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// Wire-compatible transport summary matching `ui-web/src/api/client.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportStateDto {
+    pub usb_connected: bool,
+    pub wifi_connected: bool,
+    pub active_link: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+}
+
+impl Default for TransportStateDto {
+    fn default() -> Self {
+        Self {
+            usb_connected: true,
+            wifi_connected: false,
+            active_link: "usb".to_owned(),
+            wifi_endpoint: None,
+            rtt_ms: Some(1),
+        }
+    }
+}
+
+/// Wire-compatible capability item matching `ui-web/src/api/client.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityItemDto {
+    pub name: String,
+    pub available: bool,
+    pub reason: String,
+}
+
+/// Wire-compatible capability manifest using string `tier` / `avc_mode` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityManifestDto {
+    pub tier: String,
+    pub display_primary: bool,
+    pub display_secondary: bool,
+    pub max_fps: u32,
+    pub primary_width: u32,
+    pub primary_height: u32,
+    pub secondary_width: u32,
+    pub secondary_height: u32,
+    pub audio_loopback: bool,
+    pub input_uinput: bool,
+    pub utf8_ime: bool,
+    pub clipboard_bidi: bool,
+    pub atomic_privacy_blank: bool,
+    pub kmsg_pstore: bool,
+    pub avc_mode: String,
+    pub details: Vec<CapabilityItemDto>,
+}
+
+impl From<&CapabilityManifest> for CapabilityManifestDto {
+    fn from(m: &CapabilityManifest) -> Self {
+        let tier = match DeviceTier::try_from(m.tier).unwrap_or(DeviceTier::TierUnspecified) {
+            DeviceTier::TierUnspecified => "TIER_UNSPECIFIED",
+            DeviceTier::TierPortable2a => "TIER_PORTABLE_2A",
+            DeviceTier::TierPortable2b => "TIER_PORTABLE_2B",
+            DeviceTier::TierDevNative1 => "TIER_DEV_NATIVE_1",
+        };
+        let avc_mode = match AvcMode::try_from(m.avc_mode).unwrap_or(AvcMode::Unspecified) {
+            AvcMode::Unspecified => "AVC_MODE_UNSPECIFIED",
+            AvcMode::Phase1Ledger => "AVC_MODE_PHASE1_LEDGER",
+            AvcMode::Phase2Enforcing => "AVC_MODE_PHASE2_ENFORCING",
+        };
+        Self {
+            tier: tier.to_owned(),
+            display_primary: m.display_primary,
+            display_secondary: m.display_secondary,
+            max_fps: m.max_fps,
+            primary_width: m.primary_width,
+            primary_height: m.primary_height,
+            secondary_width: m.secondary_width,
+            secondary_height: m.secondary_height,
+            audio_loopback: m.audio_loopback,
+            input_uinput: m.input_uinput,
+            utf8_ime: m.utf8_ime,
+            clipboard_bidi: m.clipboard_bidi,
+            atomic_privacy_blank: m.atomic_privacy_blank,
+            kmsg_pstore: m.kmsg_pstore,
+            avc_mode: avc_mode.to_owned(),
+            details: m
+                .details
+                .iter()
+                .map(|d| CapabilityItemDto {
+                    name: d.name.clone(),
+                    available: d.available,
+                    reason: d.reason.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Wire-compatible telemetry snapshot DTO matching `ui-web/src/api/client.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetrySnapshotDto {
+    pub battery_mv: u32,
+    pub current_ua: i32,
+    pub temp_decidegc: i16,
+    pub soc_pct: u8,
+    pub dpms_flags: u8,
+    pub primary_dpms_on: bool,
+    pub secondary_dpms_on: bool,
+    pub brightness_primary: u16,
+    pub fps_x10_primary: u16,
+    pub fps_x10_secondary: u16,
+    pub pd_mv: u32,
+    pub pd_ma: u32,
+    pub dropped_frames_total: u32,
+    pub pts_us: u64,
+}
+
+impl TelemetrySnapshotDto {
+    #[must_use]
+    pub const fn from_proto(s: TelemetrySnapshot, pts_us: u64) -> Self {
+        Self {
+            battery_mv: s.battery_mv,
+            current_ua: s.current_ua,
+            temp_decidegc: s.temp_decidegc,
+            soc_pct: s.soc_pct,
+            dpms_flags: s.dpms_flags,
+            primary_dpms_on: s.primary_dpms_on(),
+            secondary_dpms_on: s.secondary_dpms_on(),
+            brightness_primary: s.brightness_primary,
+            fps_x10_primary: s.fps_x10_primary,
+            fps_x10_secondary: s.fps_x10_secondary,
+            pd_mv: s.pd_mv,
+            pd_ma: s.pd_ma,
+            dropped_frames_total: s.dropped_frames_total,
+            pts_us,
+        }
+    }
+}
+
+/// Current device privacy blanking state.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrivacyStateDto {
+    pub blanked: bool,
+    pub flag_secure: bool,
+    pub lockscreen_active: bool,
+    pub password_input_focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Summary row returned by `GET /api/v1/devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummaryDto {
+    pub simulated: bool,
+    pub device_id: String,
+    pub alias: String,
+    pub adapter: String,
+    pub substate: String,
+    pub transport: TransportStateDto,
+    pub capabilities: CapabilityManifestDto,
+    pub lease_state: LeaseGateState,
+    pub telemetry: TelemetrySnapshotDto,
+}
+
+/// Detailed device status returned by `GET /api/v1/devices/{id}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStatusDto {
+    pub device: DeviceSummaryDto,
+    pub simulated: bool,
+    pub device_id: String,
+    pub alias: String,
+    pub adapter: String,
+    pub substate: String,
+    pub transport: TransportStateDto,
+    pub capabilities: CapabilityManifestDto,
+    pub lease_state: LeaseGateState,
+    pub telemetry: TelemetrySnapshotDto,
+    pub privacy_state: PrivacyStateDto,
+    pub crash_count: u64,
+    pub avc_count: u64,
+    pub selinux_mode: String,
+}
+
+/// Full HTTP REST response returned by `POST /api/v1/devices/{id}/forensic-bundle`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForensicBundleResponseDto {
+    pub bundle_id: String,
+    pub bundle_dir: String,
+    pub summary_path: String,
+    pub summary_markdown: String,
+    pub shareable_dir: String,
+    pub raw_private_dir: String,
+    pub sha256sums_path: String,
+    pub outer_sha256sums_hash: String,
+    pub privacy_blanked_intervals: usize,
+    pub redaction_timeline_path: String,
+    pub redaction_timeline: serde_json::Value,
+}
+
+/// Response returned by `POST /api/v1/devices/{id}/capture`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureResponseDto {
+    pub image_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    pub ui_tree_path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub privacy_blanked: bool,
+    pub visual_anomaly: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/devices/{id}/ui-tree`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiTreeResponseDto {
+    pub summary: serde_json::Value,
+    pub total_nodes: usize,
+    pub matched_nodes: Vec<serde_json::Value>,
+    pub full_json_path: String,
+    pub privacy_blanked: bool,
+}
+
+/// Request payload for `POST /api/v1/devices/{id}/ui-act`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UiActRequestDto {
+    pub action: String,
+    #[serde(default)]
+    pub display_id: Option<u8>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub x2: Option<i32>,
+    #[serde(default)]
+    pub y2: Option<i32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub keycode: Option<i32>,
+    #[serde(default)]
+    pub modifiers: Option<u32>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub preserve_clipboard: Option<bool>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Response returned by `POST /api/v1/devices/{id}/ui-act`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiActResponseDto {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Response returned by `POST /api/v1/devices/{id}/shell`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellResponseDto {
+    pub exit_code: i32,
+    pub stdout_summary: String,
+    pub stderr_summary: String,
+    pub full_output_path: String,
+    pub timed_out: bool,
+}
+
+/// Response returned by `POST /api/v1/devices/{id}/lifecycle`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifecycleResponseDto {
+    pub ok: bool,
+    pub substate: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_verdict: Option<serde_json::Value>,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+}
+
+mod power;
+pub(crate) use power::{
+    DEFAULT_POWER_BYPASS_SOC_PCT, PowerOutcome, power_outcome, power_policy, power_response,
+};
+
+/// Request payload for `POST /api/v1/devices/{id}/regression`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegressionRequestDto {
+    #[serde(default)]
+    pub suite_path: Option<String>,
+    #[serde(default)]
+    pub suite_yaml: Option<String>,
+    pub build_tag: String,
+    #[serde(default)]
+    pub cold_boot_ms: Option<i64>,
+    #[serde(default)]
+    pub crash_delta: Option<i64>,
+    #[serde(default)]
+    pub avc_delta: Option<i64>,
+}
+
+/// Response returned by `POST /api/v1/devices/{id}/regression`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegressionResponseDto {
+    #[serde(flatten)]
+    pub evidence: serde_json::Value,
+    pub run_id: String,
+    pub status: String,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub device_id: String,
+    pub build_tag: String,
+    pub suite_name: String,
+    pub complete: bool,
+    pub recovery: String,
+    pub simulated: bool,
+    pub crash_delta: i64,
+    pub avc_delta: i64,
+    pub report_path: String,
+}
+
+/// Format classification for broadcast live video frames so `ws_hub` can deliver each viewer
+/// the exact framing negotiated for its decoder (`raw-nal`, `fmp4-lowlatency`, or `mjpeg-delta`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastVideoFormat {
+    StillImage,
+    MjpegFromH264,
+    RawH264,
+    Fmp4Init,
+    Fmp4Frag,
+}
+
+/// Broadcast item pushed to active WebSocket sessions for a device.
+#[derive(Debug, Clone)]
+pub enum WsBroadcastEvent {
+    JsonText(String),
+    BinaryMuxFrame(Bytes),
+    /// Ephemeral live lockscreen/protected preview frame strictly restricted to authenticated
+    /// local-loopback Human WebSocket sessions (`lockscreen_preview == true`).
+    HumanPreviewMuxFrame {
+        channel: ChannelId,
+        pts_us: u64,
+        bytes: Bytes,
+    },
+    /// Format-tagged live video `mux-frame-v1` frame supporting dual `raw-nal` + `fmp4-lowlatency`
+    /// + `mjpeg-delta` broadcast with strict Human-only lockscreen preview isolation.
+    VideoMuxFrame {
+        channel: ChannelId,
+        pts_us: u64,
+        is_keyframe: bool,
+        format: BroadcastVideoFormat,
+        bytes: Bytes,
+        codec_mime: Option<String>,
+        human_preview_only: bool,
+    },
+}
+
+/// Latest decoded raw planar `yuv420p` (`YU12`) `MuxFrame` carried over a depth-1 `watch` slot.
+///
+/// Keeping `YU12` exclusively on depth-1 `watch::channel` (never `broadcast::channel(512)` or
+/// `media_recorder`) caps total YUV RAM to `<= 3.3 MiB` regardless of FPS or slow clients.
+#[derive(Debug, Clone)]
+pub struct LatestYuvFrame {
+    pub seq: u64,
+    pub channel: ChannelId,
+    pub pts_us: u64,
+    pub wire: Bytes,
+    pub codec_mime: Option<String>,
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FallbackTouchGesture {
+    start_x: i32,
+    start_y: i32,
+    last_x: i32,
+    last_y: i32,
+    max_dist_sq: i64,
+    started_at: std::time::Instant,
+}
+
+/// Errors produced by [`DeviceManager`] initialization or operations.
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceManagerError {
+    #[error("device '{0}' not found")]
+    DeviceNotFound(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("state/auth initialization error: {0}")]
+    Auth(#[from] AuthIoError),
+
+    #[error("SQLite baseline store error: {0}")]
+    Sqlite(#[from] SqliteStoreError),
+
+    #[error("forensic bundler error: {0}")]
+    Forensic(#[from] ForensicError),
+
+    #[error("log query error: {0}")]
+    Logs(#[from] LogAggregatorError),
+
+    #[error("baseline diff error: {0}")]
+    BaselineDiff(#[from] BaselineDiffError),
+
+    #[error("anomaly log error: {0}")]
+    Anomaly(#[from] AnomalyLogError),
+
+    #[error("HIL provider error: {0}")]
+    Hil(#[from] HilError),
+
+    #[error("I/O error at '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("operation failed: {0}")]
+    Operation(String),
+}
+
+/// Shell execution backend bound to a [`ManagedDevice`].
+///
+/// Simulated devices strictly execute inside pure in-memory [`SimulatedShellTransport`] (never
+/// spawning host `/bin/sh`). Physical devices cannot enter this registry.
+#[derive(Debug, Clone)]
+pub enum DeviceShellExecutor {
+    Simulated(SentinelShellExecutor<SimulatedShellTransport>),
+}
+
+impl DeviceShellExecutor {
+    /// Returns `true` when backed by the pure in-memory simulator.
+    #[must_use]
+    pub const fn is_simulated(&self) -> bool {
+        matches!(self, Self::Simulated(_))
+    }
+
+    /// Executes a sentinel-wrapped shell command with explicit timeout.
+    pub async fn execute(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<ShellExecutionResult, SentinelError> {
+        match self {
+            Self::Simulated(exec) => exec.execute(command, timeout).await,
+        }
+    }
+}
+
+pub(crate) type SimulationInput =
+    Box<dyn FnOnce() -> (Instant, TelemetrySnapshot, u64, Option<bool>) + Send>;
+/// Per-device runtime container uniting adapter, FSM, media ring, logs, telemetry, and WS fanout.
+pub struct ManagedDevice {
+    pub identity: DeviceIdentity,
+    pub adapter: Arc<dyn DeviceAdapter>,
+    pub raw_capabilities: CapabilityManifest,
+    pub capabilities_dto: CapabilityManifestDto,
+    pub lifecycle: DeviceLifecycleHandle,
+    pub media_recorder: Mutex<PrivacyAwareRingRecorder>,
+    /// Gap-free live MSE fMP4 muxer for normal (non-blank) H.264 streaming.
+    pub live_mse_muxer: Mutex<LiveMseMuxer>,
+    /// Ephemeral RAM-only live MSE fMP4 muxer strictly for local-loopback Human lockscreen preview.
+    /// NEVER written to disk or `media_recorder`; reset whenever privacy unblanks or preview stops.
+    pub human_preview_mse_muxer: Mutex<LiveMseMuxer>,
+    /// On-demand persistent low-delay H.264 -> MJPEG bridge for unlocked `mjpeg-delta` viewers
+    /// (such as Linux WebKitGTK). Zero subprocesses when `mjpeg_viewers == 0` or `blanked == true`.
+    pub normal_mjpeg_bridge: H264ToMjpegBridge,
+    /// Ephemeral RAM-only H.264 -> MJPEG bridge strictly for authenticated local-loopback Human
+    /// `mjpeg-delta` viewers with `lockscreen_preview == true`. Killed & cleared on unlock or 0 preview viewers.
+    pub human_preview_mjpeg_bridge: H264ToMjpegBridge,
+    /// On-demand persistent low-delay H.264 -> Raw YUV420P (`YU12`) bridge for unlocked
+    /// `yuv420p-webgl` viewers. Zero subprocesses when `yuv_viewers == 0` or `blanked == true`.
+    pub normal_yuv_bridge: H264ToMjpegBridge,
+    /// Ephemeral RAM-only H.264 -> Raw YUV420P (`YU12`) bridge strictly for authenticated
+    /// local-loopback Human `yuv420p-webgl` viewers with `lockscreen_preview == true`.
+    pub human_preview_yuv_bridge: H264ToMjpegBridge,
+    /// Depth-1 latest-frame `watch` slot for normal unlocked `YU12` frames (`None` when blanked or idle).
+    pub normal_yuv_tx: watch::Sender<Option<LatestYuvFrame>>,
+    /// Depth-1 latest-frame `watch` slot strictly for Human lockscreen preview `YU12` frames.
+    pub human_preview_yuv_tx: watch::Sender<Option<LatestYuvFrame>>,
+    yuv_frame_seq: AtomicU64,
+    pub visual_detector: Mutex<VisualAnomalyDetector>,
+    pub logs: Arc<LogAggregator>,
+    pub telemetry: RwLock<(TelemetrySnapshot, u64)>,
+    pub(crate) regression_lock: tokio::sync::Mutex<()>,
+    model: Mutex<Option<Instant>>,
+    pub(crate) simulation_input: Mutex<Option<SimulationInput>>,
+    pub telemetry_history: Mutex<VecDeque<TelemetryRecord>>,
+    pub privacy_state: RwLock<PrivacyStateDto>,
+    pub clipboard: Mutex<String>,
+    pub ui_tree: RwLock<serde_json::Value>,
+    pub transport_state: RwLock<TransportStateDto>,
+    pub shell_executor: DeviceShellExecutor,
+    pub input_events_dispatched: AtomicU64,
+    pub idr_requests: AtomicU64,
+    pub crash_count: AtomicU64,
+    pub avc_count: AtomicU64,
+    pub selinux_mode: RwLock<String>,
+    pub last_telemetry_refresh_ms: AtomicU64,
+    pub recent_log_hashes: Mutex<VecDeque<u64>>,
+    pub stream_hub: Arc<DeviceStreamHub>,
+    pub live_capabilities: RwLock<CapabilityManifestDto>,
+    fallback_gestures: Mutex<BTreeMap<u16, FallbackTouchGesture>>,
+    agent_session: RwLock<Option<Arc<AgentSessionHandle>>>,
+    pub(crate) deferred_video: AtomicBool,
+    h264_stream_active: AtomicBool,
+    pub ws_tx: broadcast::Sender<WsBroadcastEvent>,
+}
+
+impl ManagedDevice {
+    /// Optional, explicit battery simulation. Sample the model at execution,
+    /// never promote a UI snapshot to a measured frame.
+    pub(crate) fn model_sample(&self) -> Option<(Instant, TelemetrySnapshot, u64, Option<bool>)> {
+        let origin = (*self.model.lock())?;
+        let now = Instant::now();
+        let elapsed = now.duration_since(origin);
+        let soc = 85_u8.saturating_sub((elapsed.as_secs() / 60).min(85) as u8);
+        Some((
+            now,
+            TelemetrySnapshot {
+                soc_pct: soc,
+                battery_mv: 3300 + u32::from(soc) * 9,
+                ..Default::default()
+            },
+            elapsed.as_micros().try_into().ok()?,
+            Some(false),
+        ))
+    }
+    #[deprecated(note = "No agent attachment to an isolated device")]
+    pub fn set_agent_session(&self, handle: Arc<AgentSessionHandle>) {
+        if let Err(e) = self.try_set_agent_session(handle) {
+            eprintln!(
+                "set_agent_session rejected: {e}. Use try_set_agent_session to handle refusal."
+            );
+        }
+    }
+    pub fn try_set_agent_session(
+        &self,
+        _: Arc<AgentSessionHandle>,
+    ) -> Result<(), DeviceManagerError> {
+        Err(DeviceManagerError::InvalidArgument(
+            "agent attachment disabled".into(),
+        ))
+    }
+
+    /// Diagnostic snapshot only. Pre-run frames cannot certify a run.
+    /// Optional one-run simulation input from an embedded simulator, never from
+    /// public request parameters. Some(bypass) supplies an observed daily-mode sample.
+    pub fn supply_simulation(
+        &self,
+        snapshot: TelemetrySnapshot,
+        pts_us: u64,
+        daily_bypass: Option<bool>,
+    ) {
+        *self.simulation_input.lock() = Some({
+            let supplied = Instant::now();
+            Box::new(move || (supplied, snapshot, pts_us, daily_bypass))
+        });
+    }
+
+    /// One-shot local battery model, sampled inside this device's next run.
+    /// Only SOC and voltage are covered. No default panel or temperature evidence.
+    pub fn model_next_battery(&self, soc_pct: u8, battery_mv: u32, daily_bypass: Option<bool>) {
+        let origin = Instant::now();
+        *self.simulation_input.lock() = Some(Box::new(move || {
+            let now = Instant::now();
+            (
+                now,
+                TelemetrySnapshot {
+                    soc_pct,
+                    battery_mv,
+                    ..Default::default()
+                },
+                now.duration_since(origin)
+                    .as_micros()
+                    .try_into()
+                    .unwrap_or(0),
+                daily_bypass,
+            )
+        }));
+    }
+
+    /// Returns `true` if this device runs against the pure in-memory simulator.
+    #[must_use]
+    pub fn is_simulated(&self) -> bool {
+        self.shell_executor.is_simulated()
+    }
+
+    /// Returns the attached `uniodeck-agent` session handle, if any.
+    #[must_use]
+    pub fn agent_session(&self) -> Option<Arc<AgentSessionHandle>> {
+        self.agent_session.read().clone()
+    }
+
+    /// Returns `true` when `uniodeck-agent` is actively connected over USB UDS or Wi-Fi `Noise_IK`.
+    #[must_use]
+    pub fn is_agent_connected(&self) -> bool {
+        self.agent_session
+            .read()
+            .as_ref()
+            .is_some_and(|h| h.is_connected())
+    }
+
+    /// Simulate delayed video negotiation, with no physical source.
+    pub fn defer_simulated_video(&self) {
+        if self.is_simulated() {
+            self.deferred_video.store(true, Ordering::Release);
+        }
+    }
+
+    /// Updates whether the active live video stream is native H.264 Annex-B.
+    pub fn set_h264_stream_active(&self, active: bool) {
+        self.h264_stream_active.store(active, Ordering::Release);
+    }
+
+    /// Returns `true` when the active live video stream is native H.264 Annex-B (e.g., `libuniodeck_uitest_ext.so` or DevTap).
+    #[must_use]
+    pub fn is_h264_stream_active(&self) -> bool {
+        self.h264_stream_active.load(Ordering::Acquire)
+            || self
+                .agent_session
+                .read()
+                .as_ref()
+                .is_some_and(|h| h.h264_stream_active())
+    }
+
+    /// Returns the current viewer stream requirements `(primary, secondary, audio)`.
+    #[must_use]
+    pub fn viewer_stream_requirements(&self) -> (bool, bool, bool) {
+        self.stream_hub.requirements()
+    }
+
+    /// Computes the dynamic primary stream target FPS from live device capabilities (`60..=120`).
+    #[must_use]
+    pub fn target_stream_fps(&self) -> u32 {
+        let raw_max = self.live_capabilities.read().max_fps;
+        if raw_max == 0 {
+            120
+        } else {
+            raw_max.clamp(60, 120)
+        }
+    }
+
+    /// Pushes current viewer subscription state (`0` viewers => stop streaming) to `uniodeck-agent`.
+    pub fn sync_agent_stream_control(&self) {
+        let (pri, sec, aud) = self.stream_hub.requirements();
+        let allow_preview = self.stream_hub.allow_human_lockscreen_preview();
+        let target_fps = self.target_stream_fps();
+        if let Some(agent) = self.agent_session() {
+            let _ = agent.set_stream_control(pri, sec, aud, target_fps, allow_preview);
+        }
+    }
+
+    pub(crate) fn next_yuv_seq(&self) -> u64 {
+        self.yuv_frame_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Immediately resets the normal `YU12` bridge and clears the depth-1 watch slot to `None`.
+    pub fn clear_normal_yuv_stream(&self) {
+        self.normal_yuv_bridge.reset();
+        let _ = self.normal_yuv_tx.send_replace(None);
+    }
+
+    /// Immediately resets the Human lockscreen-preview `YU12` bridge and clears its watch slot to `None`.
+    pub fn clear_human_preview_yuv_stream(&self) {
+        self.human_preview_yuv_bridge.reset();
+        let _ = self.human_preview_yuv_tx.send_replace(None);
+    }
+
+    /// Resets all on-demand MJPEG and YUV420P decode bridges and clears both YUV watch slots.
+    pub fn reset_all_video_bridges(&self) {
+        self.normal_mjpeg_bridge.reset();
+        self.human_preview_mjpeg_bridge.reset();
+        self.clear_normal_yuv_stream();
+        self.clear_human_preview_yuv_stream();
+    }
+
+    /// Updates active transport link metadata and broadcasts live `device_status` + `stream_control_ack`
+    /// notices so open Web/Desktop UI clients immediately reflect USB UDS / Wi-Fi Noise_IK upgrades.
+    pub fn set_active_transport(&self, active_link: &str, wifi_connected: bool) {
+        {
+            let mut tr = self.transport_state.write();
+            tr.active_link = active_link.to_owned();
+            if active_link == "usb_uds" || active_link == "usb" {
+                tr.usb_connected = true;
+            }
+            if wifi_connected {
+                tr.wifi_connected = true;
+            }
+        }
+        let (pri, sec, aud) = self.viewer_stream_requirements();
+        let src = self.stream_source_label();
+        let ack = serde_json::json!({
+            "type": "stream_control_ack",
+            "ok": true,
+            "primary": pri,
+            "secondary": sec,
+            "audio": aud,
+            "source": src,
+            "transport": src,
+            "active_link": active_link,
+        });
+        self.broadcast_json(&ack);
+    }
+
+    /// Marks Wi-Fi `Noise_IK` standby readiness once TOFU pairing records a reachable `wlan_ip:port`.
+    pub fn set_wifi_standby_ready(&self, ready: bool) {
+        let mut tr = self.transport_state.write();
+        tr.wifi_connected = ready;
+    }
+
+    /// Updates runtime negotiated capabilities reported by `uniodeck-agent`, preserving adapter
+    /// high-DPI resolution metadata when the agent reports generic placeholders or zero dimensions.
+    pub fn update_live_capabilities(&self, mut caps: CapabilityManifestDto) {
+        if caps.primary_width == 0
+            || caps.primary_height == 0
+            || (caps.primary_width == 1080
+                && caps.primary_height == 2400
+                && self.raw_capabilities.primary_width > 1080)
+        {
+            caps.primary_width = self.raw_capabilities.primary_width;
+            caps.primary_height = self.raw_capabilities.primary_height;
+        }
+        if caps.secondary_width == 0 || caps.secondary_height == 0 {
+            caps.secondary_width = self.raw_capabilities.secondary_width;
+            caps.secondary_height = self.raw_capabilities.secondary_height;
+        }
+        *self.live_capabilities.write() = caps;
+    }
+
+    /// Returns a human-readable label for the active live video source.
+    #[must_use]
+    pub fn stream_source_label(&self) -> &'static str {
+        if self.is_simulated() {
+            return "simulated";
+        }
+        if let Some(agent) = self.agent_session()
+            && agent.is_connected()
+        {
+            if agent.dev_tap_ready() {
+                return "dev_tap";
+            }
+            let h264 = self.is_h264_stream_active();
+            return match agent.link_kind() {
+                AgentLinkKind::UsbUds => {
+                    if h264 {
+                        "agent_usb_h264"
+                    } else {
+                        "agent_usb"
+                    }
+                }
+                AgentLinkKind::WifiNoiseIk => {
+                    if h264 {
+                        "agent_wifi_h264"
+                    } else {
+                        "agent_wifi"
+                    }
+                }
+                AgentLinkKind::Disconnected => "portable_2a",
+            };
+        }
+        "portable_2a"
+    }
+
+    /// Returns the canonical wire string for the current lifecycle substate.
+    #[must_use]
+    pub fn substate_str(&self) -> &'static str {
+        substate_to_str(self.lifecycle.state())
+    }
+
+    /// Updates telemetry snapshot and appends to the bounded telemetry history ring.
+    pub fn update_telemetry(&self, snapshot: TelemetrySnapshot, pts_us: u64) {
+        *self.telemetry.write() = (snapshot, pts_us);
+        let mut hist = self.telemetry_history.lock();
+        if hist.len() >= MAX_TELEMETRY_HISTORY {
+            hist.pop_front();
+        }
+        hist.push_back(TelemetryRecord {
+            pts_us,
+            wall_ms: now_epoch_ms(),
+            snapshot,
+        });
+    }
+
+    /// Sets current privacy blanking state and broadcasts a `privacy_state` WS JSON notification.
+    pub fn set_privacy_state(&self, state: PrivacyStateDto) {
+        let msg = serde_json::json!({
+            "type": "privacy_state",
+            "blanked": state.blanked,
+            "flag_secure": state.flag_secure,
+            "lockscreen_active": state.lockscreen_active,
+            "password_input_focused": state.password_input_focused,
+            "reason": state.reason,
+        });
+        let prev_blanked = {
+            let mut guard = self.privacy_state.write();
+            let prev = guard.blanked;
+            *guard = state.clone();
+            prev
+        };
+        if state.blanked && !prev_blanked {
+            self.live_mse_muxer.lock().reset();
+            self.normal_mjpeg_bridge.reset();
+            self.clear_normal_yuv_stream();
+        } else if !state.blanked && prev_blanked {
+            self.human_preview_mse_muxer.lock().reset();
+            self.human_preview_mjpeg_bridge.reset();
+            self.clear_human_preview_yuv_stream();
+            if let Some(agent) = self.agent_session() {
+                let _ = agent.request_idr(0);
+            }
+        }
+        let _ = self.ws_tx.send(WsBroadcastEvent::JsonText(msg.to_string()));
+    }
+
+    /// Updates the reported SELinux enforcement mode string (`Permissive` / `Enforcing`).
+    pub fn set_selinux_mode(&self, mode: impl Into<String>) {
+        *self.selinux_mode.write() = mode.into();
+    }
+
+    /// Increments the tracked device crash counter.
+    pub fn record_crash(&self, delta: u64) {
+        self.crash_count.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Increments the tracked SELinux AVC denial counter.
+    pub fn record_avc(&self, delta: u64) {
+        self.avc_count.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Computes total observed crash count combining explicit counter and aggregated fatal/crash logs.
+    #[must_use]
+    pub fn observed_crash_count(&self) -> u64 {
+        let log_crashes = self
+            .logs
+            .snapshot_pts_range(None, None)
+            .iter()
+            .filter(|e| e.level == LogLevel::Fatal || line_indicates_crash(&e.line))
+            .count() as u64;
+        self.crash_count.load(Ordering::Relaxed).max(log_crashes)
+    }
+
+    /// Computes total observed AVC count combining explicit counter and aggregated AVC logs.
+    #[must_use]
+    pub fn observed_avc_count(&self) -> u64 {
+        let log_avcs = self
+            .logs
+            .snapshot_pts_range(None, None)
+            .iter()
+            .filter(|e| e.source == LogSource::Avc)
+            .count() as u64;
+        self.avc_count.load(Ordering::Relaxed).max(log_avcs)
+    }
+
+    /// Dispatches a validated 24-byte `CH_INPUT` binary event to the target device transport:
+    /// prefers connected `uniodeck-agent` (USB UDS `<1ms` or Wi-Fi `Noise_IK` `<5ms`), then
+    /// falls back to `HdcShellTransport` `/system/bin/uinput` for physical devices.
+    pub async fn dispatch_input_event(
+        &self,
+        event: &InputEvent,
+    ) -> Result<String, DeviceManagerError> {
+        self.stream_hub.notify_interaction();
+        let normalized_event = normalize_input_event_for_ohos(*event);
+        let argv = Portable2aCommandBuilder::uinput_from_event(&normalized_event)
+            .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+        let detail = if self.shell_executor.is_simulated() {
+            format!("simulated_uinput {}", argv.join(" "))
+        } else if let Some(agent) = self.agent_session()
+            && agent.send_input(&normalized_event)
+        {
+            format!(
+                "agent_input({}) kind={:?}",
+                agent.link_kind().as_str(),
+                normalized_event.event_kind
+            )
+        } else {
+            // Portable 2A HDC-shell fallback: synthesize valid single-process OHOS uinput commands
+            // (click / long-press / 4-coordinate swipe / atomic key tap) so drags never invoke
+            // invalid 2-arg `-T -m` or exit-code-2 orphan `-K -d`.
+            let fallback_argv = self.synthesize_fallback_uinput_argv(&normalized_event)?;
+            if let Some(cmd_argv) = fallback_argv {
+                let cmdline = format_shell_argv(&cmd_argv);
+                let _transport_guard = self.lifecycle.transport_lock().acquire("ws_ch_input").await;
+                let res = self
+                    .shell_executor
+                    .execute(&cmdline, Duration::from_secs(5))
+                    .await
+                    .map_err(|e| {
+                        DeviceManagerError::Operation(format!("uinput dispatch failed: {e}"))
+                    })?;
+                if res.timed_out || res.exit_code != 0 {
+                    return Err(DeviceManagerError::Operation(format!(
+                        "uinput exited with code {} (timed_out={})",
+                        res.exit_code, res.timed_out
+                    )));
+                }
+                format!("dispatched {}", cmd_argv.join(" "))
+            } else {
+                format!("queued_gesture kind={:?}", normalized_event.event_kind)
+            }
+        };
+
+        self.input_events_dispatched.fetch_add(1, Ordering::Relaxed);
+        if !self.privacy_state.read().blanked {
+            let now_ms = now_epoch_ms();
+            let _ = self.logs.push_line(
+                now_ms.saturating_mul(1000),
+                now_ms,
+                LogSource::Agent,
+                LogLevel::Debug,
+                format!("ws_ch_input kind={:?}", event.event_kind),
+            );
+        }
+        Ok(detail)
+    }
+
+    /// Routes a WebSocket `request_idr` command to the active capture strategy, stream hub, and
+    /// `uniodeck-agent` session.
+    pub async fn request_idr(&self, display_id: DisplayId) -> u64 {
+        let count = self.idr_requests.fetch_add(1, Ordering::Relaxed) + 1;
+        self.stream_hub.request_idr();
+        if let Some(agent) = self.agent_session() {
+            let _ = agent.request_idr(display_id.as_u8());
+        }
+        if let Some(strategy) = self.adapter.capture_strategy() {
+            let _ = strategy.request_keyframe(display_id).await;
+        }
+        let now_ms = now_epoch_ms();
+        let _ = self.logs.push_line(
+            now_ms.saturating_mul(1000),
+            now_ms,
+            LogSource::Agent,
+            LogLevel::Info,
+            format!("request_idr display={} count={count}", display_id.as_u8()),
+        );
+        count
+    }
+
+    fn synthesize_fallback_uinput_argv(
+        &self,
+        ev: &InputEvent,
+    ) -> Result<Option<Vec<String>>, DeviceManagerError> {
+        match ev.event_kind {
+            InputEventKind::TouchDown => {
+                let mut map = self.fallback_gestures.lock();
+                map.insert(
+                    ev.pointer_or_slot,
+                    FallbackTouchGesture {
+                        start_x: ev.x_or_keycode,
+                        start_y: ev.y_or_scancode,
+                        last_x: ev.x_or_keycode,
+                        last_y: ev.y_or_scancode,
+                        max_dist_sq: 0,
+                        started_at: std::time::Instant::now(),
+                    },
+                );
+                Ok(None)
+            }
+            InputEventKind::TouchMove => {
+                let mut map = self.fallback_gestures.lock();
+                if let Some(g) = map.get_mut(&ev.pointer_or_slot) {
+                    g.last_x = ev.x_or_keycode;
+                    g.last_y = ev.y_or_scancode;
+                    let dx = i64::from(ev.x_or_keycode) - i64::from(g.start_x);
+                    let dy = i64::from(ev.y_or_scancode) - i64::from(g.start_y);
+                    g.max_dist_sq = g.max_dist_sq.max(dx * dx + dy * dy);
+                }
+                Ok(None)
+            }
+            InputEventKind::TouchUp => {
+                let gesture = self.fallback_gestures.lock().remove(&ev.pointer_or_slot);
+                let Some(g) = gesture else {
+                    return Portable2aCommandBuilder::uinput_touch_click(
+                        ev.x_or_keycode.max(0),
+                        ev.y_or_scancode.max(0),
+                    )
+                    .map(Some)
+                    .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()));
+                };
+                let end_x = ev.x_or_keycode.max(0);
+                let end_y = ev.y_or_scancode.max(0);
+                let dx = i64::from(end_x) - i64::from(g.start_x);
+                let dy = i64::from(end_y) - i64::from(g.start_y);
+                let dist_sq = g.max_dist_sq.max(dx * dx + dy * dy);
+                let dur_ms = u32::try_from(g.started_at.elapsed().as_millis()).unwrap_or(200);
+                let argv = if dist_sq >= 18 * 18 {
+                    Portable2aCommandBuilder::uinput_touch_swipe(
+                        g.start_x.max(0),
+                        g.start_y.max(0),
+                        end_x,
+                        end_y,
+                        dur_ms.clamp(80, 1500),
+                    )
+                } else if dur_ms >= 450 {
+                    Portable2aCommandBuilder::uinput_touch_long_press(
+                        g.start_x.max(0),
+                        g.start_y.max(0),
+                        dur_ms.clamp(450, 3000),
+                    )
+                } else {
+                    Portable2aCommandBuilder::uinput_touch_click(end_x, end_y)
+                }
+                .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+                Ok(Some(argv))
+            }
+            InputEventKind::AbortAllTouch => {
+                self.fallback_gestures.lock().clear();
+                Ok(None)
+            }
+            InputEventKind::KeyDown => Portable2aCommandBuilder::uinput_key_tap(ev.x_or_keycode)
+                .map(Some)
+                .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string())),
+            InputEventKind::KeyUp => Ok(None),
+            InputEventKind::Scroll => Portable2aCommandBuilder::uinput_from_event(ev)
+                .map(Some)
+                .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string())),
+        }
+    }
+
+    /// Broadcasts a raw binary `mux-frame-v1` frame to all connected WebSocket clients.
+    pub fn broadcast_mux_frame(&self, frame_bytes: Bytes) {
+        let _ = self
+            .ws_tx
+            .send(WsBroadcastEvent::BinaryMuxFrame(frame_bytes));
+    }
+
+    /// Broadcasts an ephemeral live lockscreen preview frame strictly to local-loopback Human WS
+    /// clients that opted into lockscreen preview (never to AI/Agent sockets or forensic disk).
+    pub fn broadcast_human_preview_mux_frame(
+        &self,
+        channel: ChannelId,
+        pts_us: u64,
+        frame_bytes: Bytes,
+    ) {
+        let _ = self.ws_tx.send(WsBroadcastEvent::HumanPreviewMuxFrame {
+            channel,
+            pts_us,
+            bytes: frame_bytes,
+        });
+    }
+
+    /// Broadcasts a format-tagged live video `mux-frame-v1` frame (`StillImage`, `RawH264`,
+    /// `Fmp4Init`, or `Fmp4Frag`) with explicit Human-only lockscreen preview isolation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn broadcast_video_mux_frame(
+        &self,
+        channel: ChannelId,
+        pts_us: u64,
+        is_keyframe: bool,
+        format: BroadcastVideoFormat,
+        frame_bytes: Bytes,
+        codec_mime: Option<String>,
+        human_preview_only: bool,
+    ) {
+        let _ = self.ws_tx.send(WsBroadcastEvent::VideoMuxFrame {
+            channel,
+            pts_us,
+            is_keyframe,
+            format,
+            bytes: frame_bytes,
+            codec_mime,
+            human_preview_only,
+        });
+    }
+
+    /// Broadcasts a JSON text notification to all connected WebSocket clients.
+    pub fn broadcast_json(&self, value: &serde_json::Value) {
+        let _ = self
+            .ws_tx
+            .send(WsBroadcastEvent::JsonText(value.to_string()));
+    }
+}
+
+/// Central daemon composition root coordinating adapters, devices, LeaseGate, logs, SQLite, and HIL.
+pub struct DeviceManager {
+    state_dir: PathBuf,
+    hdc_bin: String,
+    fastboot_bin: String,
+    adapters: Vec<Arc<dyn DeviceAdapter>>,
+    devices: RwLock<BTreeMap<String, Arc<ManagedDevice>>>,
+    lease_gates: Arc<LeaseGateManager>,
+    external_lease: Arc<dyn ExternalLeaseProvider>,
+    bundler: Arc<ForensicBundler>,
+    store: Arc<SqliteStore>,
+    hil: Arc<SimulatedHilProvider>,
+}
+
+impl DeviceManager {
+    #[deprecated(note = "Live agent runtime requires independent physical authority")]
+    pub fn enable_live_agent_runtime(
+        &self,
+        manager: Arc<DeviceManager>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        if let Err(e) = self.try_enable_live_agent_runtime(manager, shutdown) {
+            eprintln!(
+                "enable_live_agent_runtime rejected: {e}. Use try_enable_live_agent_runtime to handle refusal."
+            );
+        }
+    }
+
+    pub fn try_enable_live_agent_runtime(
+        &self,
+        _: Arc<DeviceManager>,
+        _: watch::Receiver<bool>,
+    ) -> Result<(), DeviceManagerError> {
+        Err(DeviceManagerError::InvalidArgument(
+            "live agent disabled".into(),
+        ))
+    }
+    pub async fn register_offline_model(
+        &self,
+        identity: DeviceIdentity,
+    ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
+        let dev = self.register_simulated_device(identity).await?;
+        *dev.model.lock() = Some(Instant::now());
+        Ok(dev)
+    }
+
+    /// Builds the composition root, initializing SQLite WAL, ForensicBundler, LeaseGateManager,
+    /// SimulatedHilProvider and offline adapter metadata only.
+    pub fn new(
+        state_dir: PathBuf,
+        tokens: TokenConfig,
+        registry_path: Option<PathBuf>,
+        lease_config: LeaseGateConfig,
+    ) -> Result<Self, DeviceManagerError> {
+        if registry_path.is_some() || std::env::var_os("UNIODECK_REGISTRY_PATH").is_some() {
+            return Err(DeviceManagerError::InvalidArgument(
+                "managed reads require supervised entry".into(),
+            ));
+        }
+        Self::offline_with_lease(
+            state_dir,
+            tokens,
+            Arc::new(StaticUnlockedLeaseProvider),
+            lease_config,
+        )
+    }
+
+    pub(crate) fn offline_with_lease(
+        state_dir: PathBuf,
+        tokens: TokenConfig,
+        external_lease: Arc<dyn ExternalLeaseProvider>,
+        lease_config: LeaseGateConfig,
+    ) -> Result<Self, DeviceManagerError> {
+        ensure_state_dir_0700(&state_dir)?;
+        let lease_gates = Arc::new(LeaseGateManager::isolated(
+            tokens,
+            Arc::clone(&external_lease),
+            lease_config,
+        ));
+        let bundler = Arc::new(ForensicBundler::new(&state_dir)?);
+        let store = Arc::new(SqliteStore::open_in_state_dir(&state_dir)?);
+        let hil = Arc::new(SimulatedHilProvider::new(SimulatorConfig::default()));
+        #[allow(unused_mut)]
+        let mut adapters: Vec<Arc<dyn DeviceAdapter>> = vec![Arc::new(GenericOhosAdapter::new())];
+
+        let hdc_bin = std::env::var("UNIODECK_HDC_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "hdc".to_owned());
+        let fastboot_bin = std::env::var("UNIODECK_FASTBOOT_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "fastboot".to_owned());
+
+        Ok(Self {
+            state_dir,
+            hdc_bin,
+            fastboot_bin,
+            adapters,
+            devices: RwLock::new(BTreeMap::new()),
+            lease_gates,
+            external_lease,
+            bundler,
+            store,
+            hil,
+        })
+    }
+
+    /// Gracefully shuts down all managed device-agent sessions (non-blocking).
+    pub fn shutdown_all_agents(&self) {
+        let devs: Vec<Arc<ManagedDevice>> = self.devices.read().values().cloned().collect();
+        for dev in devs {
+            dev.reset_all_video_bridges();
+            if let Some(agent) = dev.agent_session() {
+                agent.shutdown();
+            }
+        }
+    }
+
+    /// Gracefully shuts down all managed device-agent sessions and awaits clean fport & remote
+    /// cleanup before daemon exit.
+    pub async fn shutdown_all_agents_and_wait(&self) {
+        let devs: Vec<Arc<ManagedDevice>> = self.devices.read().values().cloned().collect();
+        for dev in devs {
+            dev.reset_all_video_bridges();
+            if let Some(agent) = dev.agent_session() {
+                agent.shutdown_and_wait(Duration::from_secs(4)).await;
+            }
+        }
+    }
+
+    /// Returns the configured host `hdc` binary path.
+    #[must_use]
+    pub fn hdc_bin(&self) -> &str {
+        &self.hdc_bin
+    }
+
+    /// Returns the persistent state directory (`$UNIODECK_STATE_DIR`).
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Returns the names of all registered device adapters.
+    #[must_use]
+    pub fn registered_adapter_names(&self) -> Vec<&'static str> {
+        self.adapters.iter().map(|a| a.name()).collect()
+    }
+
+    /// Returns the shared [`LeaseGateManager`].
+    #[must_use]
+    pub fn lease_gates(&self) -> &Arc<LeaseGateManager> {
+        &self.lease_gates
+    }
+
+    /// Returns the read-only [`ExternalLeaseProvider`].
+    #[must_use]
+    pub fn external_lease(&self) -> &Arc<dyn ExternalLeaseProvider> {
+        &self.external_lease
+    }
+
+    /// Returns the shared SQLite WAL baseline store.
+    #[must_use]
+    pub fn store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+
+    /// Returns the simulated HIL provider.
+    #[must_use]
+    pub fn hil(&self) -> &Arc<SimulatedHilProvider> {
+        &self.hil
+    }
+
+    /// Selects the highest-priority adapter claiming `identity`, falling back to generic OHOS.
+    #[must_use]
+    pub fn select_adapter(&self, identity: &DeviceIdentity) -> Arc<dyn DeviceAdapter> {
+        let mut best: Option<(u8, Arc<dyn DeviceAdapter>)> = None;
+        for adapter in &self.adapters {
+            if let Some(m) = adapter.supports_device(identity) {
+                let replace = match &best {
+                    None => true,
+                    Some((prio, _)) => m.priority > *prio,
+                };
+                if replace {
+                    best = Some((m.priority, Arc::clone(adapter)));
+                }
+            }
+        }
+        best.map(|(_, a)| a)
+            .unwrap_or_else(|| Arc::new(GenericOhosAdapter::new()))
+    }
+
+    /// Registers (or replaces) a simulated device backed strictly by pure in-memory
+    /// [`SimulatedShellTransport`] (never spawns host `/bin/sh`).
+    pub async fn register_simulated_device(
+        &self,
+        identity: DeviceIdentity,
+    ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
+        self.register_device_with_mode(identity).await
+    }
+
+    /// Legacy discovery cannot supply an exclusive, bound supervisor channel.
+    pub async fn register_physical_discovered_device(
+        &self,
+        _: DeviceIdentity,
+    ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
+        Err(DeviceManagerError::InvalidArgument(
+            "physical registration disabled".into(),
+        ))
+    }
+
+    /// Compatibility only for explicit simulator serials. Never infer from a device alias.
+    pub async fn register_device(
+        &self,
+        identity: DeviceIdentity,
+    ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
+        let serial = identity.serial.to_ascii_uppercase();
+        if !(serial.starts_with("SIM-") || serial.starts_with("SIM_")) || serial.len() <= 4 {
+            return Err(DeviceManagerError::InvalidArgument(
+                "simulation only".into(),
+            ));
+        }
+        self.register_simulated_device(identity).await
+    }
+
+    async fn register_device_with_mode(
+        &self,
+        mut identity: DeviceIdentity,
+    ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
+        let simulated = true;
+        if identity.device_id.trim().is_empty() {
+            return Err(DeviceManagerError::InvalidArgument(
+                "device_id must not be empty".to_owned(),
+            ));
+        }
+        if identity.serial.trim().is_empty() {
+            identity.serial = identity.device_id.clone();
+        }
+        let shell_executor = {
+            if identity.serial.starts_with('-') || identity.serial.chars().any(char::is_control) {
+                return Err(DeviceManagerError::InvalidArgument(format!(
+                    "invalid device serial '{}'",
+                    identity.serial
+                )));
+            }
+            DeviceShellExecutor::Simulated(SentinelShellExecutor::new(
+                SimulatedShellTransport::new(),
+            ))
+        };
+        let adapter = self.select_adapter(&identity);
+        let raw_caps = adapter.default_capabilities();
+        let caps_dto = CapabilityManifestDto::from(&raw_caps);
+        let initial_selinux_mode =
+            match AvcMode::try_from(raw_caps.avc_mode).unwrap_or(AvcMode::Unspecified) {
+                AvcMode::Phase2Enforcing => "Enforcing".to_owned(),
+                AvcMode::Phase1Ledger | AvcMode::Unspecified => "Permissive".to_owned(),
+            };
+        let probed = adapter
+            .probe_substate(&identity)
+            .await
+            .unwrap_or(DeviceSubstate::SubstateHmosOnline);
+
+        let lifecycle = DeviceLifecycleHandle::new(identity.device_id.clone());
+        let _ = lifecycle.transition(probed, "initial adapter probe");
+
+        let policy = RingRecordingPolicy::from_manifest(&raw_caps, false);
+        let media_recorder = PrivacyAwareRingRecorder::new(policy);
+        let logs = Arc::new(LogAggregator::new(
+            identity.device_id.clone(),
+            self.state_dir.clone(),
+        ));
+        let now_ms = now_epoch_ms();
+        let _ = logs.push_line(
+            now_ms.saturating_mul(1000),
+            now_ms,
+            LogSource::Agent,
+            LogLevel::Info,
+            format!(
+                "device '{}' registered via adapter '{}' (substate={})",
+                identity.device_id,
+                adapter.name(),
+                substate_to_str(probed)
+            ),
+        );
+
+        // Physical devices start with honest zeroed defaults until live hardware probes run;
+        // simulated devices retain deterministic demo defaults for offline UI/SDK workflows.
+        let initial_telemetry = if simulated {
+            TelemetrySnapshot {
+                battery_mv: 4180,
+                current_ua: -320_000,
+                temp_decidegc: 315,
+                soc_pct: 82,
+                dpms_flags: DPMS_PRIMARY_ON,
+                brightness_primary: 1024,
+                fps_x10_primary: 600,
+                fps_x10_secondary: 0,
+                pd_mv: 9000,
+                pd_ma: 2000,
+                dropped_frames_total: 0,
+            }
+        } else {
+            TelemetrySnapshot::default()
+        };
+
+        let default_tree = if simulated {
+            serde_json::json!({
+                "bundle": "com.ohos.launcher",
+                "nodes": [
+                    {
+                        "id": "root",
+                        "type": "Root",
+                        "text": "Home",
+                        "bounds": [0, 0, raw_caps.primary_width.max(1080), raw_caps.primary_height.max(2400)]
+                    }
+                ]
+            })
+        } else {
+            serde_json::json!({
+                "bundle": "unknown",
+                "nodes": []
+            })
+        };
+
+        let (ws_tx, _rx) = broadcast::channel(MAX_WS_BROADCAST_CAPACITY);
+        let (normal_yuv_tx, _normal_yuv_rx) = watch::channel::<Option<LatestYuvFrame>>(None);
+        let (human_preview_yuv_tx, _human_preview_yuv_rx) =
+            watch::channel::<Option<LatestYuvFrame>>(None);
+        let live_caps_initial = caps_dto.clone();
+        let managed = Arc::new_cyclic(|weak_dev: &std::sync::Weak<ManagedDevice>| ManagedDevice {
+            identity: identity.clone(),
+            adapter: Arc::clone(&adapter),
+            raw_capabilities: raw_caps,
+            capabilities_dto: caps_dto,
+            lifecycle,
+            media_recorder: Mutex::new(media_recorder),
+            live_mse_muxer: Mutex::new(LiveMseMuxer::new()),
+            human_preview_mse_muxer: Mutex::new(LiveMseMuxer::new()),
+            normal_mjpeg_bridge: {
+                let weak_normal = weak_dev.clone();
+                H264ToMjpegBridge::new(Arc::new(move |channel, pts_us, jpeg_bytes, codec_mime| {
+                    let Some(dev) = weak_normal.upgrade() else {
+                        return;
+                    };
+                    if dev.privacy_state.read().blanked || dev.stream_hub.mjpeg_viewers() == 0 {
+                        return;
+                    }
+                    if let Ok(frame) = uniodeck_proto::MuxFrame::new(
+                        channel,
+                        uniodeck_proto::FrameFlags::KEYFRAME,
+                        pts_us,
+                        jpeg_bytes,
+                    ) && let Ok(wire) = frame.encode()
+                    {
+                        dev.broadcast_video_mux_frame(
+                            channel,
+                            pts_us,
+                            true,
+                            BroadcastVideoFormat::MjpegFromH264,
+                            Bytes::from(wire),
+                            codec_mime,
+                            false,
+                        );
+                    }
+                }))
+            },
+            human_preview_mjpeg_bridge: {
+                let weak_preview = weak_dev.clone();
+                H264ToMjpegBridge::new(Arc::new(move |channel, pts_us, jpeg_bytes, codec_mime| {
+                    let Some(dev) = weak_preview.upgrade() else {
+                        return;
+                    };
+                    if !dev.privacy_state.read().blanked
+                        || !dev.stream_hub.allow_human_mjpeg_lockscreen_preview()
+                    {
+                        return;
+                    }
+                    if let Ok(frame) = uniodeck_proto::MuxFrame::new(
+                        channel,
+                        uniodeck_proto::FrameFlags::KEYFRAME,
+                        pts_us,
+                        jpeg_bytes,
+                    ) && let Ok(wire) = frame.encode()
+                    {
+                        dev.broadcast_video_mux_frame(
+                            channel,
+                            pts_us,
+                            true,
+                            BroadcastVideoFormat::MjpegFromH264,
+                            Bytes::from(wire),
+                            codec_mime,
+                            true,
+                        );
+                    }
+                }))
+            },
+            normal_yuv_bridge: {
+                let weak_normal = weak_dev.clone();
+                H264ToMjpegBridge::new_with_format(
+                    BridgeOutputFormat::Yuv420p,
+                    Arc::new(move |channel, pts_us, yu12_bytes, codec_mime| {
+                        let Some(dev) = weak_normal.upgrade() else {
+                            return;
+                        };
+                        if dev.privacy_state.read().blanked || dev.stream_hub.yuv_viewers() == 0 {
+                            return;
+                        }
+                        if let Ok(frame) = uniodeck_proto::MuxFrame::new(
+                            channel,
+                            uniodeck_proto::FrameFlags::KEYFRAME,
+                            pts_us,
+                            yu12_bytes,
+                        ) && let Ok(wire) = frame.encode()
+                        {
+                            let source = dev.stream_source_label();
+                            let privacy = dev.privacy_state.read();
+                            if privacy.blanked || dev.stream_hub.yuv_viewers() == 0 {
+                                return;
+                            }
+                            let seq = dev.next_yuv_seq();
+                            let _ = dev.normal_yuv_tx.send_replace(Some(LatestYuvFrame {
+                                seq,
+                                channel,
+                                pts_us,
+                                wire: Bytes::from(wire),
+                                codec_mime,
+                                source,
+                            }));
+                        }
+                    }),
+                )
+            },
+            human_preview_yuv_bridge: {
+                let weak_preview = weak_dev.clone();
+                H264ToMjpegBridge::new_with_format(
+                    BridgeOutputFormat::Yuv420p,
+                    Arc::new(move |channel, pts_us, yu12_bytes, codec_mime| {
+                        let Some(dev) = weak_preview.upgrade() else {
+                            return;
+                        };
+                        if !dev.privacy_state.read().blanked
+                            || !dev.stream_hub.allow_human_yuv_lockscreen_preview()
+                        {
+                            return;
+                        }
+                        if let Ok(frame) = uniodeck_proto::MuxFrame::new(
+                            channel,
+                            uniodeck_proto::FrameFlags::KEYFRAME,
+                            pts_us,
+                            yu12_bytes,
+                        ) && let Ok(wire) = frame.encode()
+                        {
+                            let source = dev.stream_source_label();
+                            let privacy = dev.privacy_state.read();
+                            if !privacy.blanked
+                                || !dev.stream_hub.allow_human_yuv_lockscreen_preview()
+                            {
+                                return;
+                            }
+                            let seq = dev.next_yuv_seq();
+                            let _ = dev.human_preview_yuv_tx.send_replace(Some(LatestYuvFrame {
+                                seq,
+                                channel,
+                                pts_us,
+                                wire: Bytes::from(wire),
+                                codec_mime,
+                                source,
+                            }));
+                        }
+                    }),
+                )
+            },
+            normal_yuv_tx,
+            human_preview_yuv_tx,
+            yuv_frame_seq: AtomicU64::new(0),
+            visual_detector: Mutex::new(VisualAnomalyDetector::default()),
+            logs,
+            regression_lock: tokio::sync::Mutex::new(()),
+            model: Mutex::new(None),
+            simulation_input: Mutex::new(None),
+            telemetry: RwLock::new((initial_telemetry, now_ms.saturating_mul(1000))),
+            telemetry_history: Mutex::new(VecDeque::from([TelemetryRecord {
+                pts_us: now_ms.saturating_mul(1000),
+                wall_ms: now_ms,
+                snapshot: initial_telemetry,
+            }])),
+            privacy_state: RwLock::new(PrivacyStateDto {
+                blanked: false,
+                flag_secure: false,
+                lockscreen_active: false,
+                password_input_focused: false,
+                reason: None,
+                updated_at_ms: now_ms,
+            }),
+            clipboard: Mutex::new(String::new()),
+            ui_tree: RwLock::new(default_tree),
+            transport_state: RwLock::new(TransportStateDto::default()),
+            shell_executor,
+            input_events_dispatched: AtomicU64::new(0),
+            idr_requests: AtomicU64::new(0),
+            crash_count: AtomicU64::new(0),
+            avc_count: AtomicU64::new(0),
+            selinux_mode: RwLock::new(initial_selinux_mode),
+            last_telemetry_refresh_ms: AtomicU64::new(0),
+            recent_log_hashes: Mutex::new(VecDeque::with_capacity(MAX_LOG_DEDUP_HASHES)),
+            stream_hub: DeviceStreamHub::new(weak_dev.clone()),
+            live_capabilities: RwLock::new(live_caps_initial),
+            fallback_gestures: Mutex::new(BTreeMap::new()),
+            agent_session: RwLock::new(None),
+            deferred_video: AtomicBool::new(false),
+            h264_stream_active: AtomicBool::new(false),
+            ws_tx,
+        });
+
+        let alias = identity
+            .alias
+            .clone()
+            .unwrap_or_else(|| identity.device_id.clone());
+        self.store.upsert_device(&DeviceRecord {
+            device_id: identity.device_id.clone(),
+            alias,
+            adapter: adapter.name().to_owned(),
+            os_family: "harmonyos".to_owned(),
+            last_seen_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+            peer_pubkey_hex: None,
+            last_wifi_addr: None,
+        })?;
+
+        self.devices
+            .write()
+            .insert(identity.device_id.clone(), Arc::clone(&managed));
+        // Ensure a LeaseGate instance exists for this device.
+        let _ = self.lease_gates.gate_for(&identity.device_id);
+        Ok(managed)
+    }
+
+    /// Looks up a registered device by ID.
+    pub fn get_device(&self, device_id: &str) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
+        self.devices
+            .read()
+            .get(device_id)
+            .cloned()
+            .ok_or_else(|| DeviceManagerError::DeviceNotFound(device_id.to_owned()))
+    }
+
+    /// Lists IDs for all registered devices.
+    #[must_use]
+    pub fn registered_device_ids(&self) -> Vec<String> {
+        self.devices.read().keys().cloned().collect()
+    }
+
+    /// No physical backend is installed in this manager.
+    pub async fn refresh_live_telemetry(
+        &self,
+        device_id: &str,
+        _force: bool,
+    ) -> Result<(), DeviceManagerError> {
+        self.get_device(device_id)?;
+        Err(DeviceManagerError::InvalidArgument(
+            "no live telemetry in simulator".into(),
+        ))
+    }
+    pub async fn list_devices_live(&self) -> Vec<DeviceSummaryDto> {
+        self.list_devices()
+    }
+    pub async fn device_status_live(
+        &self,
+        device_id: &str,
+    ) -> Result<DeviceStatusDto, DeviceManagerError> {
+        self.get_device(device_id)?;
+        Err(DeviceManagerError::InvalidArgument(
+            "live status requires supervisor".into(),
+        ))
+    }
+
+    /// Lists summaries for all registered devices.
+    #[must_use]
+    pub fn list_devices(&self) -> Vec<DeviceSummaryDto> {
+        let devices: Vec<Arc<ManagedDevice>> = self.devices.read().values().cloned().collect();
+        devices.iter().map(|d| self.summarize_device(d)).collect()
+    }
+
+    /// Produces a [`DeviceSummaryDto`] for a managed device.
+    #[must_use]
+    pub fn summarize_device(&self, dev: &ManagedDevice) -> DeviceSummaryDto {
+        let (snap, pts_us) = *dev.telemetry.read();
+        let lease_state = self.lease_gates.gate_for(&dev.identity.device_id).state();
+        DeviceSummaryDto {
+            simulated: dev.is_simulated(),
+            device_id: dev.identity.device_id.clone(),
+            alias: dev
+                .identity
+                .alias
+                .clone()
+                .unwrap_or_else(|| dev.identity.device_id.clone()),
+            adapter: dev.adapter.name().to_owned(),
+            substate: dev.substate_str().to_owned(),
+            transport: dev.transport_state.read().clone(),
+            capabilities: dev.live_capabilities.read().clone(),
+            lease_state,
+            telemetry: TelemetrySnapshotDto::from_proto(snap, pts_us),
+        }
+    }
+
+    /// Produces a detailed [`DeviceStatusDto`] for `device_id`.
+    pub fn device_status(&self, device_id: &str) -> Result<DeviceStatusDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let summary = self.summarize_device(&dev);
+        let privacy_state = dev.privacy_state.read().clone();
+        let crash_count = dev.observed_crash_count();
+        let avc_count = dev.observed_avc_count();
+        let selinux_mode = dev.selinux_mode.read().clone();
+        Ok(DeviceStatusDto {
+            simulated: dev.is_simulated(),
+            device_id: summary.device_id.clone(),
+            alias: summary.alias.clone(),
+            adapter: summary.adapter.clone(),
+            substate: summary.substate.clone(),
+            transport: summary.transport.clone(),
+            capabilities: summary.capabilities.clone(),
+            lease_state: summary.lease_state,
+            telemetry: summary.telemetry,
+            device: summary,
+            privacy_state,
+            crash_count,
+            avc_count,
+            selinux_mode,
+        })
+    }
+
+    /// Captures a screenshot artifact to `$UNIODECK_STATE_DIR/captures/` (never inline Base64),
+    /// correlates with `VisualAnomalyDetector`, and optionally dumps the UI hierarchy JSON.
+    pub async fn capture_screen(
+        &self,
+        device_id: &str,
+        display_id_raw: u8,
+        include_ui_tree: bool,
+    ) -> Result<CaptureResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let display_id = DisplayId::try_from(display_id_raw).map_err(|_| {
+            DeviceManagerError::InvalidArgument(format!(
+                "invalid display_id {display_id_raw} (expected 0 or 1)"
+            ))
+        })?;
+        if !dev.is_simulated() {
+            let _ = self.refresh_live_telemetry(device_id, true).await;
+        }
+        let privacy_blanked = dev.privacy_state.read().blanked;
+
+        let captures_dir = self.state_dir.join("captures");
+        ensure_dir_0700(&captures_dir)?;
+
+        let safe_id = sanitize_path_component(device_id);
+        let stamp = now_epoch_ms();
+        let short_uuid = Uuid::new_v4().simple().to_string();
+        let image_path = captures_dir.join(format!(
+            "cap_{safe_id}_d{}_{stamp}_{}.png",
+            display_id.as_u8(),
+            &short_uuid[..8]
+        ));
+
+        let (mut width, mut height) = match display_id {
+            DisplayId::Primary => (
+                dev.raw_capabilities.primary_width.max(1080),
+                dev.raw_capabilities.primary_height.max(2400),
+            ),
+            DisplayId::Secondary => (
+                dev.raw_capabilities.secondary_width.max(1920),
+                dev.raw_capabilities.secondary_height.max(1080),
+            ),
+        };
+
+        let mut real_luma_frame: Option<(u32, u32, Vec<u8>)> = None;
+
+        if privacy_blanked {
+            // Privacy/lockscreen active: NEVER invoke snapshot_display on sensitive content.
+            write_file_0600(&image_path, PLACEHOLDER_PNG_1X1)?;
+        } else if dev.is_simulated() {
+            let mut frame_bytes = PLACEHOLDER_PNG_1X1.to_vec();
+            if let Some(strategy) = dev.adapter.capture_strategy()
+                && let Ok(frame) = strategy.capture_single(display_id).await
+                && !frame.privacy_blanked
+                && !frame.data.is_empty()
+            {
+                if frame.width > 0 && frame.height > 0 {
+                    width = frame.width;
+                    height = frame.height;
+                }
+                frame_bytes = frame.data;
+            }
+            write_file_0600(&image_path, &frame_bytes)?;
+        } else {
+            // Physical non-privacy device: prefer adapter strategy only when it yields a real
+            // PNG/JPEG still frame; otherwise run real `snapshot_display` + `hdc file recv`.
+            // NEVER silently fall back to 1x1 placeholder on capture errors.
+            let mut captured_via_strategy = false;
+            if let Some(strategy) = dev.adapter.capture_strategy()
+                && let Ok(frame) = strategy.capture_single(display_id).await
+                && !frame.privacy_blanked
+                && crate::live_collector::parse_image_dimensions(&frame.data).is_some()
+            {
+                if frame.width > 0 && frame.height > 0 {
+                    width = frame.width;
+                    height = frame.height;
+                }
+                write_file_0600(&image_path, &frame.data)?;
+                real_luma_frame =
+                    crate::live_collector::decode_image_to_luma8_64x64(&image_path).await;
+                captured_via_strategy = true;
+            }
+
+            if !captured_via_strategy {
+                let _transport_guard = dev
+                    .lifecycle
+                    .transport_lock()
+                    .acquire("screen_capture")
+                    .await;
+                let live = capture_live_screenshot(
+                    &self.hdc_bin,
+                    &dev.shell_executor,
+                    &dev.identity.serial,
+                    display_id,
+                    &image_path,
+                )
+                .await?;
+                width = live.width;
+                height = live.height;
+                real_luma_frame = live.luma_frame;
+            }
+        }
+
+        let visual_anomaly = if privacy_blanked {
+            None
+        } else if let Some((lw, lh, ref luma)) = real_luma_frame {
+            let (telemetry, pts_us) = *dev.telemetry.read();
+            let pframe = PixelFrame {
+                width: lw,
+                height: lh,
+                format: PixelFormat::Luma8,
+                data: luma,
+            };
+            let mut detector = dev.visual_detector.lock();
+            match detector.inspect_with_telemetry(pts_us, &pframe, &telemetry, display_id) {
+                Ok(report) if report.status == VisualStatus::AnomalyDetected => {
+                    report.anomalies.first().map(|a| format!("{a:?}"))
+                }
+                _ => None,
+            }
+        } else if dev.is_simulated() {
+            let (telemetry, pts_us) = *dev.telemetry.read();
+            let sample_luma = [128u8; 16];
+            let pframe = PixelFrame {
+                width: 4,
+                height: 4,
+                format: PixelFormat::Luma8,
+                data: &sample_luma,
+            };
+            let mut detector = dev.visual_detector.lock();
+            match detector.inspect_with_telemetry(pts_us, &pframe, &telemetry, display_id) {
+                Ok(report) if report.status == VisualStatus::AnomalyDetected => {
+                    report.anomalies.first().map(|a| format!("{a:?}"))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let ui_tree_path = if include_ui_tree {
+            let tree = self.query_ui_tree_live(device_id, None, Some(32)).await?;
+            Some(tree.full_json_path)
+        } else {
+            None
+        };
+
+        let image_filename = image_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("capture.png");
+        let image_url = Some(format!(
+            "/api/v1/devices/{}/captures/{image_filename}",
+            url_encode_path_segment(device_id)
+        ));
+
+        Ok(CaptureResponseDto {
+            image_path: image_path.display().to_string(),
+            image_url,
+            ui_tree_path,
+            width,
+            height,
+            privacy_blanked,
+            visual_anomaly,
+        })
+    }
+
+    /// Queries the live UI hierarchy on physical devices via `uitest dumpLayout` (honoring
+    /// lockscreen/privacy blanking), or returns the in-memory tree for simulated devices.
+    pub async fn query_ui_tree_live(
+        &self,
+        device_id: &str,
+        query: Option<&str>,
+        max_nodes: Option<usize>,
+    ) -> Result<UiTreeResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        if dev.is_simulated() {
+            return self.query_ui_tree(device_id, query, max_nodes);
+        }
+        let _ = self.refresh_live_telemetry(device_id, true).await;
+        if dev.privacy_state.read().blanked {
+            return self.query_ui_tree(device_id, query, max_nodes);
+        }
+
+        let tmp_dir = self.state_dir.join("tmp");
+        ensure_dir_0700(&tmp_dir)?;
+        let (raw_json, flattened) =
+            if dev.lifecycle.state() == DeviceSubstate::SubstateHmosUsbAbsentWifiOnly
+                && let Some(agent) = dev.agent_session()
+                && agent.is_connected()
+            {
+                let bytes = agent.request_ui_tree().await.map_err(|e| {
+                    DeviceManagerError::Operation(format!("agent ui_tree failed: {e}"))
+                })?;
+                let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    DeviceManagerError::Operation(format!("parse agent ui_tree JSON failed: {e}"))
+                })?;
+                let flat = flatten_arkui_layout_json(&raw);
+                (raw, flat)
+            } else {
+                let _transport_guard = dev.lifecycle.transport_lock().acquire("ui_tree").await;
+                dump_live_ui_tree(
+                    &self.hdc_bin,
+                    &dev.shell_executor,
+                    &dev.identity.serial,
+                    &tmp_dir,
+                )
+                .await?
+            };
+        *dev.ui_tree.write() = flattened.clone();
+
+        // Spill full raw ArkUI JSON (`0600`) and return bounded searchable nodes from flattened tree.
+        let spills_dir = self.state_dir.join("spills");
+        ensure_dir_0700(&spills_dir)?;
+        let safe_id = sanitize_path_component(device_id);
+        let short_uuid = Uuid::new_v4().simple().to_string();
+        let full_path = spills_dir.join(format!(
+            "uitree_{safe_id}_{}_{}.json",
+            now_epoch_ms(),
+            &short_uuid[..8]
+        ));
+        let encoded = serde_json::to_vec_pretty(&raw_json)
+            .map_err(|e| DeviceManagerError::Operation(format!("serialize ui_tree: {e}")))?;
+        write_file_0600(&full_path, &encoded)?;
+
+        let all_nodes = flattened
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total_nodes = all_nodes.len();
+        let kw = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let cap = max_nodes.unwrap_or(50).min(200);
+        let mut matched_nodes = Vec::new();
+        let mut inline_bytes = 0usize;
+        for node in all_nodes {
+            let matches = match &kw {
+                None => true,
+                Some(k) => node.to_string().to_ascii_lowercase().contains(k),
+            };
+            if !matches {
+                continue;
+            }
+            let est = node.to_string().len();
+            if !matched_nodes.is_empty() && inline_bytes + est > DEFAULT_INLINE_LIMIT_BYTES {
+                break;
+            }
+            inline_bytes += est;
+            matched_nodes.push(node);
+            if matched_nodes.len() >= cap {
+                break;
+            }
+        }
+
+        let summary = serde_json::json!({
+            "bundle": flattened.get("bundle").and_then(|v| v.as_str()).unwrap_or("unknown"),
+            "total_nodes": total_nodes,
+            "matched_count": matched_nodes.len(),
+            "privacy_blanked": false,
+        });
+
+        Ok(UiTreeResponseDto {
+            summary,
+            total_nodes,
+            matched_nodes,
+            full_json_path: full_path.display().to_string(),
+            privacy_blanked: false,
+        })
+    }
+
+    /// Queries the device UI hierarchy, spills the full JSON to `$UNIODECK_STATE_DIR/spills/`,
+    /// and returns a bounded summary.
+    pub fn query_ui_tree(
+        &self,
+        device_id: &str,
+        query: Option<&str>,
+        max_nodes: Option<usize>,
+    ) -> Result<UiTreeResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let privacy_blanked = dev.privacy_state.read().blanked;
+
+        let tree_val = if privacy_blanked {
+            serde_json::json!({
+                "privacy_blanked": true,
+                "nodes": []
+            })
+        } else {
+            dev.ui_tree.read().clone()
+        };
+
+        let spills_dir = self.state_dir.join("spills");
+        ensure_dir_0700(&spills_dir)?;
+        let safe_id = sanitize_path_component(device_id);
+        let short_uuid = Uuid::new_v4().simple().to_string();
+        let full_path = spills_dir.join(format!(
+            "uitree_{safe_id}_{}_{}.json",
+            now_epoch_ms(),
+            &short_uuid[..8]
+        ));
+        let encoded = serde_json::to_vec_pretty(&tree_val)
+            .map_err(|e| DeviceManagerError::Operation(format!("serialize ui_tree: {e}")))?;
+        write_file_0600(&full_path, &encoded)?;
+
+        let all_nodes = tree_val
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total_nodes = all_nodes.len();
+        let kw = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let cap = max_nodes.unwrap_or(50).min(200);
+        let matched_nodes: Vec<serde_json::Value> = all_nodes
+            .into_iter()
+            .filter(|node| match &kw {
+                None => true,
+                Some(k) => node.to_string().to_ascii_lowercase().contains(k),
+            })
+            .take(cap)
+            .collect();
+
+        let summary = serde_json::json!({
+            "total_nodes": total_nodes,
+            "matched_count": matched_nodes.len(),
+            "privacy_blanked": privacy_blanked,
+        });
+
+        Ok(UiTreeResponseDto {
+            summary,
+            total_nodes,
+            matched_nodes,
+            full_json_path: full_path.display().to_string(),
+            privacy_blanked,
+        })
+    }
+
+    /// Executes a structured UI interaction action against a managed device.
+    pub async fn execute_ui_act(
+        &self,
+        device_id: &str,
+        req: &UiActRequestDto,
+        is_human: bool,
+    ) -> Result<UiActResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let started = Instant::now();
+        let privacy_blanked = dev.privacy_state.read().blanked;
+
+        if let Some(mods) = req.modifiers
+            && mods > 0x0f
+        {
+            return Err(DeviceManagerError::InvalidArgument(format!(
+                "modifiers {mods} out of valid bitmask range 0..=15"
+            )));
+        }
+
+        let mut returned_text: Option<String> = None;
+        let detail: String = match req.action.as_str() {
+            "tap" => {
+                let x = req.x.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("tap requires x".to_owned())
+                })?;
+                let y = req.y.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("tap requires y".to_owned())
+                })?;
+                let argv = Portable2aCommandBuilder::uitest_click(x, y)
+                    .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+                if let Some(failed) = run_ui_act_argv(&dev, &argv, req.timeout_ms, started).await? {
+                    return Ok(failed);
+                }
+                format!("executed {}", argv.join(" "))
+            }
+            "double_tap" => {
+                let x = req.x.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("double_tap requires x".to_owned())
+                })?;
+                let y = req.y.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("double_tap requires y".to_owned())
+                })?;
+                let argv = Portable2aCommandBuilder::uitest_double_click(x, y)
+                    .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+                if let Some(failed) = run_ui_act_argv(&dev, &argv, req.timeout_ms, started).await? {
+                    return Ok(failed);
+                }
+                format!("executed {}", argv.join(" "))
+            }
+            "long_press" => {
+                let x = req.x.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("long_press requires x".to_owned())
+                })?;
+                let y = req.y.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("long_press requires y".to_owned())
+                })?;
+                let argv = Portable2aCommandBuilder::uitest_long_click(x, y)
+                    .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+                if let Some(failed) = run_ui_act_argv(&dev, &argv, req.timeout_ms, started).await? {
+                    return Ok(failed);
+                }
+                format!("executed {}", argv.join(" "))
+            }
+            "swipe" => {
+                let x = req.x.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("swipe requires x".to_owned())
+                })?;
+                let y = req.y.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("swipe requires y".to_owned())
+                })?;
+                let x2 = req.x2.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("swipe requires x2".to_owned())
+                })?;
+                let y2 = req.y2.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("swipe requires y2".to_owned())
+                })?;
+                let argv = Portable2aCommandBuilder::uitest_swipe(x, y, x2, y2, None)
+                    .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+                if let Some(failed) = run_ui_act_argv(&dev, &argv, req.timeout_ms, started).await? {
+                    return Ok(failed);
+                }
+                format!("executed {}", argv.join(" "))
+            }
+            "key" => {
+                let raw_kc = req.keycode.ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("key requires keycode".to_owned())
+                })?;
+                let kc = normalize_ohos_keycode(raw_kc);
+                let argv = Portable2aCommandBuilder::uitest_key_event(kc)
+                    .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+                if let Some(failed) = run_ui_act_argv(&dev, &argv, req.timeout_ms, started).await? {
+                    return Ok(failed);
+                }
+                format!("executed {}", argv.join(" "))
+            }
+            "utf8_text" => {
+                let txt = req.text.as_deref().ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("utf8_text requires text".to_owned())
+                })?;
+                if txt.len() > 4096 {
+                    return Err(DeviceManagerError::InvalidArgument(
+                        "utf8_text exceeds 4096 bytes".to_owned(),
+                    ));
+                }
+                if dev.is_simulated() {
+                    if req.preserve_clipboard == Some(false) {
+                        *dev.clipboard.lock() = txt.to_owned();
+                    }
+                    dev.input_events_dispatched.fetch_add(1, Ordering::Relaxed);
+                    format!("committed utf8_text ({} bytes)", txt.len())
+                } else if let Some(agent) = dev.agent_session()
+                    && agent.is_connected()
+                    && (agent.bridge_2b_ready() || dev.live_capabilities.read().utf8_ime)
+                {
+                    let via_label = if agent.bridge_2b_ready() {
+                        "HelperBridge 2B"
+                    } else {
+                        "device-agent uitest"
+                    };
+                    let preserve = req.preserve_clipboard.unwrap_or(true);
+                    match agent.commit_utf8_text(txt, preserve).await {
+                        Ok((true, _)) => {
+                            dev.input_events_dispatched.fetch_add(1, Ordering::Relaxed);
+                            format!("committed utf8_text via {via_label} ({} bytes)", txt.len())
+                        }
+                        Ok((false, err)) => {
+                            return Ok(UiActResponseDto {
+                                ok: false,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                text: None,
+                                error_code: Some("ERR_UTF8_BRIDGE_REJECTED".to_owned()),
+                                detail: Some(format!("{via_label} rejected utf8_text: {err}")),
+                            });
+                        }
+                        Err(err) => {
+                            return Ok(UiActResponseDto {
+                                ok: false,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                text: None,
+                                error_code: Some("ERR_UTF8_BRIDGE_FAILED".to_owned()),
+                                detail: Some(err),
+                            });
+                        }
+                    }
+                } else if let (Some(x), Some(y)) = (req.x, req.y)
+                    && let Ok(argv) = Portable2aCommandBuilder::uitest_input_ascii(x, y, txt)
+                {
+                    if let Some(failed) =
+                        run_ui_act_argv(&dev, &argv, req.timeout_ms, started).await?
+                    {
+                        return Ok(failed);
+                    }
+                    format!("committed ascii text via uitest ({} bytes)", txt.len())
+                } else {
+                    // Honest capability boundary on physical devices: NEVER silently fake
+                    // UTF-8 Chinese/Emoji input into a host RAM mutex!
+                    return Ok(UiActResponseDto {
+                        ok: false,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        text: None,
+                        error_code: Some("ERR_UTF8_BRIDGE_UNAVAILABLE".to_owned()),
+                        detail: Some(
+                            "Physical UTF-8/CJK text input requires optional Tier 2B HelperBridge HAP (not active on device); for pure ASCII provide x/y coordinates or send key events."
+                                .to_owned(),
+                        ),
+                    });
+                }
+            }
+            "clipboard_get" => {
+                if dev.is_simulated() {
+                    let current = dev.clipboard.lock().clone();
+                    returned_text = Some(current);
+                    "clipboard_get ok".to_owned()
+                } else if let Some(agent) = dev.agent_session()
+                    && agent.is_connected()
+                    && agent.bridge_2b_ready()
+                {
+                    match agent.clipboard_sync(false, None).await {
+                        Ok((true, text)) => {
+                            returned_text = Some(text);
+                            "clipboard_get via HelperBridge 2B ok".to_owned()
+                        }
+                        Ok((false, _)) => {
+                            return Ok(UiActResponseDto {
+                                ok: false,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                text: None,
+                                error_code: Some("ERR_CLIPBOARD_DENIED".to_owned()),
+                                detail: Some(
+                                    "HelperBridge 2B denied clipboard_get (privacy active or permission missing)"
+                                        .to_owned(),
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            return Ok(UiActResponseDto {
+                                ok: false,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                text: None,
+                                error_code: Some("ERR_CLIPBOARD_BRIDGE_FAILED".to_owned()),
+                                detail: Some(err),
+                            });
+                        }
+                    }
+                } else {
+                    return Ok(UiActResponseDto {
+                        ok: false,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        text: None,
+                        error_code: Some("ERR_CLIPBOARD_BRIDGE_UNAVAILABLE".to_owned()),
+                        detail: Some(
+                            "Physical bidirectional clipboard requires optional Tier 2B HelperBridge HAP (not active on device)."
+                                .to_owned(),
+                        ),
+                    });
+                }
+            }
+            "clipboard_set" => {
+                let txt = req.text.as_deref().ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument("clipboard_set requires text".to_owned())
+                })?;
+                if dev.is_simulated() {
+                    *dev.clipboard.lock() = txt.to_owned();
+                    format!("clipboard_set ({} bytes)", txt.len())
+                } else if let Some(agent) = dev.agent_session()
+                    && agent.is_connected()
+                    && agent.bridge_2b_ready()
+                {
+                    match agent.clipboard_sync(true, Some(txt)).await {
+                        Ok((true, _)) => {
+                            format!("clipboard_set via HelperBridge 2B ({} bytes)", txt.len())
+                        }
+                        Ok((false, _)) => {
+                            return Ok(UiActResponseDto {
+                                ok: false,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                text: None,
+                                error_code: Some("ERR_CLIPBOARD_DENIED".to_owned()),
+                                detail: Some("HelperBridge 2B denied clipboard_set".to_owned()),
+                            });
+                        }
+                        Err(err) => {
+                            return Ok(UiActResponseDto {
+                                ok: false,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                text: None,
+                                error_code: Some("ERR_CLIPBOARD_BRIDGE_FAILED".to_owned()),
+                                detail: Some(err),
+                            });
+                        }
+                    }
+                } else {
+                    return Ok(UiActResponseDto {
+                        ok: false,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        text: None,
+                        error_code: Some("ERR_CLIPBOARD_BRIDGE_UNAVAILABLE".to_owned()),
+                        detail: Some(
+                            "Physical bidirectional clipboard requires optional Tier 2B HelperBridge HAP (not active on device)."
+                                .to_owned(),
+                        ),
+                    });
+                }
+            }
+            "wait_element" => {
+                if !dev.is_simulated() && dev.privacy_state.read().blanked {
+                    return Ok(UiActResponseDto {
+                        ok: false,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        text: None,
+                        error_code: Some("ERR_PRIVACY_BLANKED".to_owned()),
+                        detail: Some(
+                            "wait_element refused while lockscreen/privacy blanking is active"
+                                .to_owned(),
+                        ),
+                    });
+                }
+                let selector = req.selector.as_deref().unwrap_or("").trim();
+                if selector.is_empty() {
+                    return Err(DeviceManagerError::InvalidArgument(
+                        "wait_element requires selector".to_owned(),
+                    ));
+                }
+                let timeout_ms = req
+                    .timeout_ms
+                    .unwrap_or(5_000)
+                    .min(WAIT_ELEMENT_MAX_TIMEOUT_MS);
+                let selector_lower = selector.to_ascii_lowercase();
+                let deadline = started + Duration::from_millis(timeout_ms);
+                let mut matched = false;
+                let poll_step = if dev.is_simulated() {
+                    WAIT_ELEMENT_POLL_INTERVAL
+                } else {
+                    WAIT_ELEMENT_LIVE_POLL_INTERVAL
+                };
+                loop {
+                    if !dev.is_simulated() && !dev.privacy_state.read().blanked {
+                        let tmp_dir = self.state_dir.join("tmp");
+                        if ensure_dir_0700(&tmp_dir).is_ok()
+                            && let Ok((_raw, flat)) = dump_live_ui_tree(
+                                &self.hdc_bin,
+                                &dev.shell_executor,
+                                &dev.identity.serial,
+                                &tmp_dir,
+                            )
+                            .await
+                        {
+                            *dev.ui_tree.write() = flat;
+                        }
+                    }
+                    if dev
+                        .ui_tree
+                        .read()
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains(&selector_lower)
+                    {
+                        matched = true;
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    tokio::time::sleep(remaining.min(poll_step)).await;
+                }
+                if !matched {
+                    return Ok(UiActResponseDto {
+                        ok: false,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        text: None,
+                        error_code: Some("ERR_ELEMENT_NOT_FOUND".to_owned()),
+                        detail: Some(format!(
+                            "selector '{selector}' not found in UI tree within {timeout_ms} ms"
+                        )),
+                    });
+                }
+                format!("matched selector '{selector}'")
+            }
+            other => {
+                return Err(DeviceManagerError::InvalidArgument(format!(
+                    "unsupported ui_act action '{other}'"
+                )));
+            }
+        };
+
+        if is_human {
+            self.lease_gates
+                .gate_for(device_id)
+                .record_human_input(privacy_blanked);
+        }
+
+        let now_ms = now_epoch_ms();
+        let _ = dev.logs.push_line(
+            now_ms.saturating_mul(1000),
+            now_ms,
+            LogSource::Agent,
+            LogLevel::Info,
+            format!("ui_act {}: {detail}", req.action),
+        );
+
+        Ok(UiActResponseDto {
+            ok: true,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            text: returned_text,
+            error_code: None,
+            detail: Some(detail),
+        })
+    }
+
+    /// Executes a sentinel-wrapped shell command via `SentinelShellExecutor`, spilling full output
+    /// under `$UNIODECK_STATE_DIR/spills/` and capping inline summaries cleanly within `4096 B`.
+    pub async fn execute_shell(
+        &self,
+        device_id: &str,
+        command: &str,
+        timeout_ms: u64,
+    ) -> Result<ShellResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        if command.trim().is_empty() {
+            return Err(DeviceManagerError::InvalidArgument(
+                "shell command must not be empty".to_owned(),
+            ));
+        }
+
+        let bounded_timeout = Duration::from_millis(timeout_ms.clamp(100, 300_000));
+        let _transport_guard = dev.lifecycle.transport_lock().acquire("shell_exec").await;
+        let res = dev
+            .shell_executor
+            .execute(command, bounded_timeout)
+            .await
+            .map_err(|e| DeviceManagerError::Operation(format!("sentinel shell failed: {e}")))?;
+
+        let spills_dir = self.state_dir.join("spills");
+        ensure_dir_0700(&spills_dir)?;
+        let safe_id = sanitize_path_component(device_id);
+        let short_uuid = Uuid::new_v4().simple().to_string();
+        let full_output_path = spills_dir.join(format!(
+            "shell_{safe_id}_{}_{}.log",
+            now_epoch_ms(),
+            &short_uuid[..8]
+        ));
+        let full_blob = format!(
+            "exit_code={}\ntimed_out={}\nduration_ms={}\n--- STDOUT ---\n{}\n--- STDERR ---\n{}\n",
+            res.exit_code, res.timed_out, res.duration_ms, res.stdout, res.stderr
+        );
+        write_file_0600(&full_output_path, full_blob.as_bytes())?;
+
+        let stdout_summary = truncate_utf8(&res.stdout, 2048);
+        let stderr_summary = truncate_utf8(&res.stderr, 1024);
+
+        let now_ms = now_epoch_ms();
+        let _ = dev.logs.push_line(
+            now_ms.saturating_mul(1000),
+            now_ms,
+            LogSource::Agent,
+            if res.exit_code == 0 {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            },
+            format!(
+                "shell_exec exit_code={} timed_out={}",
+                res.exit_code, res.timed_out
+            ),
+        );
+
+        Ok(ShellResponseDto {
+            exit_code: res.exit_code,
+            stdout_summary,
+            stderr_summary,
+            full_output_path: full_output_path.display().to_string(),
+            timed_out: res.timed_out,
+        })
+    }
+
+    /// Pulls live logs from a physical device into [`LogAggregator`] (deduplicated) and queries them.
+    pub async fn query_logs_live(
+        &self,
+        device_id: &str,
+        query: &LogQuery,
+    ) -> Result<LogQueryResult, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        if !dev.is_simulated() && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline {
+            let sources = query.sources.as_deref().unwrap_or(&[]);
+            let fetch_cap = query.limit.unwrap_or(200).clamp(50, 400);
+            if let Ok(lines) = collect_live_logs(&dev.shell_executor, sources, fetch_cap).await {
+                ingest_deduped_live_logs(&dev, lines);
+            }
+        }
+        self.query_logs(device_id, query)
+    }
+
+    /// Queries device logs through [`LogAggregator`] (automatically spilling `> 4096 B` matches).
+    pub fn query_logs(
+        &self,
+        device_id: &str,
+        query: &LogQuery,
+    ) -> Result<LogQueryResult, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        Ok(dev.logs.query(query)?)
+    }
+
+    /// Creates a dual-directory forensic bundle (`raw_private/ 0700` + `redacted_shareable/` +
+    /// Chinese `SUMMARY.md` + dual `SHA256SUMS`) and records it in SQLite WAL.
+    pub fn create_forensic_bundle(
+        &self,
+        device_id: &str,
+        window_sec: u32,
+        reason: &str,
+    ) -> Result<ForensicBundleOutput, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let window_sec = window_sec.clamp(5, 600);
+        let mut req = ForensicBundleRequest::minimal(
+            device_id,
+            if reason.trim().is_empty() {
+                "manual_forensic_capture"
+            } else {
+                reason
+            },
+        );
+        req.device_serial = (!dev.is_simulated()).then(|| dev.identity.serial.clone());
+        req.window_sec = window_sec;
+        req.atomic_privacy_blank = dev.raw_capabilities.atomic_privacy_blank;
+
+        let timeline: Vec<SubstateTimelineEvent> = dev
+            .lifecycle
+            .timeline()
+            .into_iter()
+            .map(|r| SubstateTimelineEvent {
+                wall_ms: r.timestamp_ms,
+                from_state: substate_to_str(r.from).to_owned(),
+                to_state: substate_to_str(r.to).to_owned(),
+                reason: Some(r.reason),
+            })
+            .collect();
+        req.substate_timeline = timeline;
+
+        let highest_pts = dev.logs.highest_pts_us();
+        let window_us = u64::from(window_sec).saturating_mul(1_000_000);
+        let since_pts = highest_pts.checked_sub(window_us);
+        let logs: Vec<AggregatedLogEntry> = dev.logs.snapshot_pts_range(since_pts, None);
+        req.logs = logs;
+
+        let telemetry: Vec<TelemetryRecord> =
+            dev.telemetry_history.lock().iter().copied().collect();
+        req.telemetry = telemetry;
+        req.ui_tree_json = Some(dev.ui_tree.read().clone());
+        req.ui_tree_privacy_blanked = dev.privacy_state.read().blanked;
+        let observed_crashes = usize::try_from(dev.observed_crash_count()).unwrap_or(usize::MAX);
+        let observed_avcs = usize::try_from(dev.observed_avc_count()).unwrap_or(usize::MAX);
+        let avc_mode = if dev.selinux_mode.read().eq_ignore_ascii_case("enforcing") {
+            AvcMode::Phase2Enforcing
+        } else {
+            AvcMode::Phase1Ledger
+        };
+        req.crash_delta = CrashDeltaReport {
+            baseline_count: 0,
+            after_count: observed_crashes,
+            delta: observed_crashes,
+            ..CrashDeltaReport::default()
+        };
+        req.avc_delta = AvcDeltaReport {
+            mode: avc_mode,
+            baseline_count: 0,
+            after_count: observed_avcs,
+            delta: observed_avcs,
+            ..AvcDeltaReport::default()
+        };
+
+        // Export any privacy-split media clips from the unified fMP4 ring under `<state_dir>/tmp/`
+        // using a `0700` staging directory protected by an RAII Drop cleanup guard.
+        let tmp_root = self.state_dir.join("tmp");
+        ensure_dir_0700(&tmp_root)?;
+        let tmp_stage = tmp_root.join(format!(
+            "clip_stage_{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        ensure_dir_0700(&tmp_stage)?;
+        let _stage_cleanup = TempDirCleanupGuard(tmp_stage.clone());
+
+        let split_res = {
+            let recorder = dev.media_recorder.lock();
+            if !recorder.ring().gops().is_empty() || !recorder.all_blank_intervals().is_empty() {
+                recorder.export_split_clips(&tmp_stage, None, None).ok()
+            } else {
+                None
+            }
+        };
+        if let Some(export) = split_res {
+            for clip_path in &export.clip_paths {
+                let _ = tighten_existing_file_0600(clip_path);
+            }
+            let _ = req.attach_media_split_export(&export);
+        }
+
+        let output = self.bundler.create_bundle(&req)?;
+
+        let _ = self.store.insert_forensic_bundle(&ForensicBundleRecord {
+            bundle_id: output.bundle_id.clone(),
+            run_id: None,
+            device_id: device_id.to_owned(),
+            created_at_ms: i64::try_from(output.created_at_ms).unwrap_or(i64::MAX),
+            bundle_dir: output.bundle_dir.display().to_string(),
+            sha256sums_hash: output.outer_sha256sums_hash.clone(),
+            privacy_blanked_intervals: i64::try_from(output.privacy_blanked_intervals).unwrap_or(0),
+        });
+
+        Ok(output)
+    }
+
+    /// Enriches physical device telemetry, logs, and faultlogger summaries before creating a
+    /// dual-directory forensic bundle (`raw_private/ 0700` + `redacted_shareable/` + dual SHA256SUMS).
+    pub async fn create_forensic_bundle_dto_live(
+        &self,
+        device_id: &str,
+        window_sec: u32,
+        reason: &str,
+    ) -> Result<ForensicBundleResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        if !dev.is_simulated() && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline {
+            let _ = self.refresh_live_telemetry(device_id, true).await;
+            if let Ok(lines) = collect_live_logs(
+                &dev.shell_executor,
+                &[LogSource::Hilog, LogSource::Kmsg, LogSource::Avc],
+                250,
+            )
+            .await
+            {
+                ingest_deduped_live_logs(&dev, lines);
+            }
+            if let Ok(faults) = collect_faultlogger_filenames(&dev.shell_executor, 25).await {
+                let now_ms = now_epoch_ms();
+                let mut base_pts = dev.logs.highest_pts_us().max(now_ms.saturating_mul(1000));
+                for fname in faults {
+                    base_pts = base_pts.saturating_add(1);
+                    let _ = dev.logs.push_line(
+                        base_pts,
+                        now_ms,
+                        LogSource::AdapterDiag,
+                        LogLevel::Warn,
+                        format!("faultlogger_entry: {fname}"),
+                    );
+                }
+            }
+        }
+        self.create_forensic_bundle_dto(device_id, window_sec, reason)
+    }
+
+    /// Creates a forensic bundle and builds the enriched [`ForensicBundleResponseDto`] including
+    /// `summary_markdown`, `redaction_timeline_path`, and parsed `redaction_timeline`.
+    pub fn create_forensic_bundle_dto(
+        &self,
+        device_id: &str,
+        window_sec: u32,
+        reason: &str,
+    ) -> Result<ForensicBundleResponseDto, DeviceManagerError> {
+        let out = self.create_forensic_bundle(device_id, window_sec, reason)?;
+        let summary_markdown = fs::read_to_string(&out.summary_path).unwrap_or_default();
+        let redaction_timeline_path = out.shareable_dir.join("redaction_timeline.json");
+        let redaction_timeline = fs::read_to_string(&redaction_timeline_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "bundle_id": out.bundle_id,
+                    "device_id": device_id,
+                    "privacy_intervals": [],
+                    "clips": [],
+                })
+            });
+
+        Ok(ForensicBundleResponseDto {
+            bundle_id: out.bundle_id,
+            bundle_dir: out.bundle_dir.display().to_string(),
+            summary_path: out.summary_path.display().to_string(),
+            summary_markdown,
+            shareable_dir: out.shareable_dir.display().to_string(),
+            raw_private_dir: out.raw_private_dir.display().to_string(),
+            sha256sums_path: out.sha256sums_path.display().to_string(),
+            outer_sha256sums_hash: out.outer_sha256sums_hash,
+            privacy_blanked_intervals: out.privacy_blanked_intervals,
+            redaction_timeline_path: redaction_timeline_path.display().to_string(),
+            redaction_timeline,
+        })
+    }
+
+    /// Executes an atomic lifecycle operation (caller MUST already hold an `AtomicOpGuard`).
+    ///
+    /// `caller_is_verified_human` MUST originate strictly from server-side [`AuthenticatedCaller`]
+    /// verification and NEVER from untrusted request `metadata`.
+    pub async fn execute_lifecycle(
+        &self,
+        device_id: &str,
+        op: &str,
+        params: &serde_json::Value,
+        caller_is_verified_human: bool,
+    ) -> Result<LifecycleResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let _transport_guard = dev
+            .lifecycle
+            .transport_lock()
+            .acquire(format!("lifecycle:{op}"))
+            .await;
+
+        match op {
+            "flash_validate" | "flash_exec" => {
+                let single_cmd: Option<FastbootCommandSpec> =
+                    if let Some(cmd_val) = params.get("command") {
+                        Some(serde_json::from_value(cmd_val.clone()).map_err(|e| {
+                            DeviceManagerError::InvalidArgument(format!(
+                                "invalid fastboot command: {e}"
+                            ))
+                        })?)
+                    } else {
+                        None
+                    };
+
+                let plan: Option<FlashPlan> = if single_cmd.is_none() {
+                    let plan_val = params
+                        .get("plan")
+                        .cloned()
+                        .unwrap_or_else(|| params.clone());
+                    Some(serde_json::from_value(plan_val).map_err(|e| {
+                        DeviceManagerError::InvalidArgument(format!("invalid flash plan: {e}"))
+                    })?)
+                } else {
+                    None
+                };
+
+
+                let _ = caller_is_verified_human;
+                let fallback_plan = if let Some(p) = plan {
+                    p
+                } else if let Some(cmd) = single_cmd {
+                    FlashPlan {
+                        serial: cmd.serial.clone().unwrap_or_default(),
+                        commands: vec![cmd],
+                    }
+                } else {
+                    return Err(DeviceManagerError::InvalidArgument(
+                        "flash_validate requires 'plan' or 'command'".to_owned(),
+                    ));
+                };
+                let outcome = dev
+                    .adapter
+                    .validate_flash_plan(&fallback_plan)
+                    .map_err(|e| DeviceManagerError::Operation(e.to_string()))?;
+                if op == "flash_exec" && outcome.allowed && !dev.is_simulated() {
+                    let mut resp = execute_physical_flash_plan(
+                        &self.fastboot_bin,
+                        &dev,
+                        &fallback_plan,
+                        dev.identity.product.as_deref(),
+                    )
+                    .await?;
+                    resp.guard_verdict = serde_json::to_value(&outcome).ok();
+                    return Ok(resp);
+                }
+                build_flash_lifecycle_response(op, dev.substate_str(), outcome)
+            }
+            "reboot" => {
+                let target_raw = params
+                    .get("target")
+                    .or_else(|| params.get("mode"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("rebooting_wait");
+                let exec_note = if !dev.is_simulated() {
+                    execute_physical_reboot(&self.hdc_bin, &self.fastboot_bin, &dev, target_raw)
+                        .await?
+                } else {
+                    format!("simulated reboot -> {target_raw}")
+                };
+                let target_state =
+                    parse_substate(target_raw).unwrap_or(DeviceSubstate::SubstateRebootingWait);
+                let _ = dev
+                    .lifecycle
+                    .transition(target_state, format!("lifecycle reboot -> {target_raw}"));
+                let summary = self.summarize_device(&dev);
+                dev.broadcast_json(&serde_json::json!({
+                    "type": "device_status",
+                    "device": summary,
+                }));
+                Ok(LifecycleResponseDto {
+                    ok: true,
+                    substate: dev.substate_str().to_owned(),
+                    guard_verdict: None,
+                    detail: format!("{exec_note}; transitioned to {}", dev.substate_str()),
+                    artifact_path: None,
+                })
+            }
+            "wait_substate" => {
+                let target_raw = params
+                    .get("target_substate")
+                    .or_else(|| params.get("target"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        DeviceManagerError::InvalidArgument(
+                            "wait_substate requires target_substate".to_owned(),
+                        )
+                    })?;
+                let target = parse_substate(target_raw).ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument(format!(
+                        "unknown target_substate '{target_raw}'"
+                    ))
+                })?;
+                let timeout_ms = params
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5_000)
+                    .clamp(50, 180_000);
+                match dev
+                    .lifecycle
+                    .wait_for_substate(target, Duration::from_millis(timeout_ms))
+                    .await
+                {
+                    Ok(()) => Ok(LifecycleResponseDto {
+                        ok: true,
+                        substate: dev.substate_str().to_owned(),
+                        guard_verdict: None,
+                        detail: format!("reached substate {}", substate_to_str(target)),
+                        artifact_path: None,
+                    }),
+                    Err(e) => Ok(LifecycleResponseDto {
+                        ok: false,
+                        substate: dev.substate_str().to_owned(),
+                        guard_verdict: None,
+                        detail: e.to_string(),
+                        artifact_path: None,
+                    }),
+                }
+            }
+            "power_guard" => {
+                let policy = power_policy(params)?;
+                let result = dev.adapter.apply_power_guard(&dev.identity, &policy).await;
+                Ok(power_response(dev.substate_str(), &policy, result))
+            }
+            "stage1_read" | "stage1_exec" | "ms_bind" => Err(DeviceManagerError::InvalidArgument(
+                "physical operation disabled".into(),
+            )),
+            other => Err(DeviceManagerError::InvalidArgument(format!(
+                "unsupported lifecycle op '{other}'"
+            ))),
+        }
+    }
+
+    /// Executes a declarative YAML regression suite step-by-step against the target device,
+    /// computes real crash & AVC deltas, persists results in SQLite WAL, and writes a `0600` report.
+    pub async fn run_regression(
+        &self,
+        device_id: &str,
+        req: &RegressionRequestDto,
+    ) -> Result<RegressionResponseDto, DeviceManagerError> {
+        let _ = self.get_device(device_id)?;
+        let suite_name = suite_basename(req.suite_path.as_deref());
+
+        execute_regression_suite(self, device_id, req, &suite_name).await
+    }
+    pub(crate) async fn load_suite(
+        &self,
+        req: &RegressionRequestDto,
+        suite_name: &str,
+    ) -> Result<String, DeviceManagerError> {
+        let suite_content = if let Some(ref yaml) = req.suite_yaml {
+            if u64::try_from(yaml.len()).unwrap_or(u64::MAX) > MAX_REGRESSION_SUITE_BYTES {
+                return Err(DeviceManagerError::InvalidArgument(format!(
+                    "suite_yaml exceeds {} bytes limit",
+                    MAX_REGRESSION_SUITE_BYTES
+                )));
+            }
+            yaml.clone()
+        } else if let Some(ref raw_path) = req.suite_path {
+            validate_suite_path_syntax(raw_path)?;
+            let name = Path::new(raw_path.trim());
+            if name.components().count() != 1
+                || !matches!(name.components().next(), Some(Component::Normal(_)))
+            {
+                return Err(DeviceManagerError::InvalidArgument(
+                    "use a private suite filename or inline YAML".into(),
+                ));
+            }
+            let dir = self.state_dir.join("suites");
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Err(DeviceManagerError::InvalidArgument(
+                    "no local suite directory".into(),
+                ));
+            }
+            let path_buf = dir.join(name);
+
+            tokio::task::spawn_blocking(move || read_suite_path_safely(&path_buf))
+                .await
+                .map_err(|e| {
+                    DeviceManagerError::Operation(format!("regression file task failed: {e}"))
+                })??
+        } else {
+            format!("name: {suite_name}\nsteps: []\n")
+        };
+
+        Ok(suite_content)
+    }
+
+    /// Computes a structured cross-version baseline diff from SQLite WAL.
+    pub fn baseline_diff(
+        &self,
+        device_id: &str,
+        baseline_build: &str,
+        candidate_build: &str,
+    ) -> Result<BaselineDiffReport, DeviceManagerError> {
+        Ok(diff_builds(
+            &self.store,
+            device_id,
+            baseline_build,
+            candidate_build,
+        )?)
+    }
+
+    /// Reads current HIL status from the configured [`SimulatedHilProvider`].
+    pub async fn hil_status(&self) -> Result<HilStatus, DeviceManagerError> {
+        Ok(self.hil.status().await?)
+    }
+
+    /// Executes a HIL control operation (`status`, `set_usb_route`, `set_pd_profile`,
+    /// `vbus_power_cycle`, `read_power`, `emergency_cutoff`, `reset_cutoff`, `inject_fault`).
+    pub async fn hil_control(
+        &self,
+        op: &str,
+        params: &serde_json::Value,
+    ) -> Result<(HilStatus, Option<PowerSample>), DeviceManagerError> {
+        let mut sample = None;
+        match op {
+            "status" => {}
+            "set_usb_route" => {
+                let raw = params
+                    .get("route")
+                    .or_else(|| params.get("usb_route"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        DeviceManagerError::InvalidArgument(
+                            "set_usb_route requires route".to_owned(),
+                        )
+                    })?;
+                let route = parse_usb_route(raw).ok_or_else(|| {
+                    DeviceManagerError::InvalidArgument(format!("unknown usb_route '{raw}'"))
+                })?;
+                self.hil.set_usb_route(route).await?;
+            }
+            "set_pd_profile" => {
+                let profile = parse_pd_profile(params)?;
+                let _ = self.hil.set_pd_profile(profile).await?;
+            }
+            "vbus_power_cycle" => {
+                let prev_route = self.hil.status().await?.route;
+                let off_ms = params
+                    .get("off_ms")
+                    .or_else(|| params.get("duration_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .clamp(1, 10_000);
+                let restore_route = match params
+                    .get("restore_route")
+                    .or_else(|| params.get("route"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(raw) => parse_usb_route(raw).ok_or_else(|| {
+                        DeviceManagerError::InvalidArgument(format!("unknown usb_route '{raw}'"))
+                    })?,
+                    None => {
+                        if prev_route == UsbRoute::Disconnected {
+                            UsbRoute::HostPc
+                        } else {
+                            prev_route
+                        }
+                    }
+                };
+                self.hil.set_usb_route(UsbRoute::Disconnected).await?;
+                tokio::time::sleep(Duration::from_millis(off_ms)).await;
+                self.hil.set_usb_route(restore_route).await?;
+            }
+            "read_power" => {
+                sample = Some(self.hil.read_power_sample().await?);
+            }
+            "emergency_cutoff" => {
+                let reason = params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("operator_emergency_cutoff");
+                self.hil.emergency_cutoff(reason).await?;
+            }
+            "reset_cutoff" => {
+                self.hil.reset_cutoff();
+            }
+            "inject_fault" => {
+                let fault: FaultInjection = serde_json::from_value(
+                    params
+                        .get("fault")
+                        .cloned()
+                        .unwrap_or_else(|| params.clone()),
+                )
+                .map_err(|e| {
+                    DeviceManagerError::InvalidArgument(format!("invalid fault payload: {e}"))
+                })?;
+                self.hil.inject_fault(fault);
+            }
+            other => {
+                return Err(DeviceManagerError::InvalidArgument(format!(
+                    "unsupported hil op '{other}'"
+                )));
+            }
+        }
+        let status = self.hil.status().await?;
+        Ok((status, sample))
+    }
+
+    /// Broadcasts a LeaseGate change notification over WS for a device including the real
+    /// [`ExternalLeaseSnapshot`] so UI takeover banners stay accurate.
+    pub fn broadcast_takeover_state(
+        &self,
+        device_id: &str,
+        gate_state: LeaseGateState,
+        external_lease: &ExternalLeaseSnapshot,
+        last_summary: Option<&HumanInterventionSummary>,
+    ) {
+        if let Ok(dev) = self.get_device(device_id) {
+            dev.broadcast_json(&serde_json::json!({
+                "type": "takeover",
+                "device_id": device_id,
+                "gate_state": gate_state,
+                "external_lease": external_lease,
+                "last_summary": last_summary,
+            }));
+        }
+    }
+}
+
+/// Converts a protobuf [`DeviceSubstate`] into the canonical uppercase API name matching `ui-web`.
+#[must_use]
+pub const fn substate_to_str(substate: DeviceSubstate) -> &'static str {
+    match substate {
+        DeviceSubstate::SubstateUnknown => "UNKNOWN",
+        DeviceSubstate::SubstateOffline => "OFFLINE",
+        DeviceSubstate::SubstateOfflineCharging => "OFFLINE_CHARGING",
+        DeviceSubstate::SubstateFastbootBootloader => "FASTBOOT_BOOTLOADER",
+        DeviceSubstate::SubstateFastbootd => "FASTBOOTD",
+        DeviceSubstate::SubstateStage1Acm => "STAGE1_ACM",
+        DeviceSubstate::SubstateRecovery => "RECOVERY",
+        DeviceSubstate::SubstateRebootingWait => "REBOOTING_WAIT",
+        DeviceSubstate::SubstateHmosUnauthorized => "HMOS_UNAUTHORIZED",
+        DeviceSubstate::SubstateHmosDeploying => "HMOS_DEPLOYING",
+        DeviceSubstate::SubstateHmosOnline => "HMOS_ONLINE",
+        DeviceSubstate::SubstateHmosUsbAbsentWifiOnly => "HMOS_USB_ABSENT_WIFI_ONLY",
+        DeviceSubstate::SubstateError => "ERROR",
+    }
+}
+
+/// Parses a case-insensitive substate name into [`DeviceSubstate`].
+#[must_use]
+pub fn parse_substate(raw: &str) -> Option<DeviceSubstate> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "UNKNOWN" | "SUBSTATE_UNKNOWN" => Some(DeviceSubstate::SubstateUnknown),
+        "OFFLINE" | "SUBSTATE_OFFLINE" => Some(DeviceSubstate::SubstateOffline),
+        "OFFLINE_CHARGING" | "SUBSTATE_OFFLINE_CHARGING" => {
+            Some(DeviceSubstate::SubstateOfflineCharging)
+        }
+        "FASTBOOT_BOOTLOADER" | "FASTBOOT" | "BOOTLOADER" | "SUBSTATE_FASTBOOT_BOOTLOADER" => {
+            Some(DeviceSubstate::SubstateFastbootBootloader)
+        }
+        "FASTBOOTD" | "SUBSTATE_FASTBOOTD" => Some(DeviceSubstate::SubstateFastbootd),
+        "STAGE1_ACM" | "STAGE1" | "SUBSTATE_STAGE1_ACM" => Some(DeviceSubstate::SubstateStage1Acm),
+        "RECOVERY" | "SUBSTATE_RECOVERY" => Some(DeviceSubstate::SubstateRecovery),
+        "REBOOTING_WAIT" | "REBOOTING" | "SUBSTATE_REBOOTING_WAIT" => {
+            Some(DeviceSubstate::SubstateRebootingWait)
+        }
+        "HMOS_UNAUTHORIZED" | "SUBSTATE_HMOS_UNAUTHORIZED" => {
+            Some(DeviceSubstate::SubstateHmosUnauthorized)
+        }
+        "HMOS_DEPLOYING" | "SUBSTATE_HMOS_DEPLOYING" => Some(DeviceSubstate::SubstateHmosDeploying),
+        "HMOS_ONLINE" | "ONLINE" | "SUBSTATE_HMOS_ONLINE" => {
+            Some(DeviceSubstate::SubstateHmosOnline)
+        }
+        "HMOS_USB_ABSENT_WIFI_ONLY" | "WIFI_ONLY" | "SUBSTATE_HMOS_USB_ABSENT_WIFI_ONLY" => {
+            Some(DeviceSubstate::SubstateHmosUsbAbsentWifiOnly)
+        }
+        "ERROR" | "SUBSTATE_ERROR" => Some(DeviceSubstate::SubstateError),
+        _ => None,
+    }
+}
+
+/// Parses a case-insensitive USB route name into [`UsbRoute`].
+#[must_use]
+pub fn parse_usb_route(raw: &str) -> Option<UsbRoute> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "host" | "host_pc" | "pc" => Some(UsbRoute::HostPc),
+        "charger" | "charger_only" => Some(UsbRoute::ChargerOnly),
+        "external_peripheral" | "peripheral" | "otg" => Some(UsbRoute::ExternalPeripheral),
+        "display_alt_mode" | "dp" | "display" => Some(UsbRoute::DisplayAltMode),
+        "disconnected" | "none" | "off" => Some(UsbRoute::Disconnected),
+        _ => None,
+    }
+}
+
+fn parse_pd_profile(params: &serde_json::Value) -> Result<PdProfile, DeviceManagerError> {
+    if let Some(preset) = params
+        .get("profile")
+        .or_else(|| params.get("pd_profile"))
+        .and_then(|v| v.as_str())
+    {
+        return match preset.trim().to_ascii_lowercase().as_str() {
+            "5v_500ma" | "safe" | "safe_5v" => Ok(PdProfile::safe_5v_500ma()),
+            "5v_3a" => Ok(PdProfile {
+                voltage_mv: 5_000,
+                max_current_ma: 3_000,
+                pps_enabled: false,
+            }),
+            "9v_3a" | "27w" => Ok(PdProfile::pd_9v_3a()),
+            "20v_3a" | "60w" => Ok(PdProfile::pd_20v_3a()),
+            "20v_4500ma" | "pps_90w" | "90w" => Ok(PdProfile::pps_20v_4500ma()),
+            other => Err(DeviceManagerError::InvalidArgument(format!(
+                "unknown pd_profile preset '{other}'"
+            ))),
+        };
+    }
+    let obj = params.get("profile").unwrap_or(params);
+    if obj.get("voltage_mv").is_some() && obj.get("max_current_ma").is_some() {
+        let voltage_mv = obj
+            .get("voltage_mv")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| DeviceManagerError::InvalidArgument("invalid voltage_mv".to_owned()))?;
+        let max_current_ma = obj
+            .get("max_current_ma")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                DeviceManagerError::InvalidArgument("invalid max_current_ma".to_owned())
+            })?;
+        let pps_enabled = obj
+            .get("pps_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        return Ok(PdProfile {
+            voltage_mv,
+            max_current_ma,
+            pps_enabled,
+        });
+    }
+    Err(DeviceManagerError::InvalidArgument(
+        "set_pd_profile requires preset string or {voltage_mv, max_current_ma}".to_owned(),
+    ))
+}
+
+/// Ensures a directory exists with `0700` permissions on Unix using `DirBuilderExt::mode(0o700)`
+/// and `O_DIRECTORY | O_NOFOLLOW` fd-level `fchmod` (no symlink or chmod TOCTOU).
+pub fn ensure_dir_0700(path: &Path) -> Result<(), DeviceManagerError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut parent_builder = DirBuilder::new();
+        parent_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            parent_builder.mode(0o700);
+        }
+        parent_builder
+            .create(parent)
+            .map_err(|source| DeviceManagerError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+    }
+
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path).map_err(|source| DeviceManagerError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(DeviceManagerError::InvalidArgument(format!(
+                    "refusing symlink or non-directory at '{}'",
+                    path.display()
+                )));
+            }
+        }
+        Err(source) => {
+            return Err(DeviceManagerError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|source| DeviceManagerError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let meta = dir_fd.metadata().map_err(|source| DeviceManagerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        // SAFETY: `geteuid()` is a trivial read-only POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(DeviceManagerError::InvalidArgument(format!(
+                "directory '{}' owner uid {} does not match current euid {euid}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+        if meta.mode() & 0o7777 != 0o700 {
+            dir_fd
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(|source| DeviceManagerError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes bytes to a freshly created file with `0600` permissions on Unix using
+/// `create_new(true)` + `O_NOFOLLOW` + fd-level `fchmod(0o600)`.
+pub fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DeviceManagerError> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).map_err(|source| DeviceManagerError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o600)
+        {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| DeviceManagerError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
+    }
+    file.write_all(bytes)
+        .map_err(|source| DeviceManagerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(())
+}
+
+pub(crate) fn tighten_existing_file_0600(path: &Path) -> Result<(), DeviceManagerError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| DeviceManagerError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o600)
+        {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| DeviceManagerError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+struct TempDirCleanupGuard(PathBuf);
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn format_shell_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| shell_single_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn run_ui_act_argv(
+    dev: &ManagedDevice,
+    argv: &[String],
+    timeout_ms: Option<u64>,
+    started: Instant,
+) -> Result<Option<UiActResponseDto>, DeviceManagerError> {
+    if dev.shell_executor.is_simulated() {
+        dev.input_events_dispatched.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+    }
+    let cmdline = format_shell_argv(argv);
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(5_000).clamp(500, 60_000));
+    let _transport_guard = dev.lifecycle.transport_lock().acquire("ui_act").await;
+    let res = dev
+        .shell_executor
+        .execute(&cmdline, timeout)
+        .await
+        .map_err(|e| {
+            DeviceManagerError::Operation(format!("ui_act shell transport failed: {e}"))
+        })?;
+    dev.input_events_dispatched.fetch_add(1, Ordering::Relaxed);
+    if res.timed_out || res.exit_code != 0 {
+        return Ok(Some(UiActResponseDto {
+            ok: false,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            text: None,
+            error_code: Some("ERR_UI_ACT_FAILED".to_owned()),
+            detail: Some(format!(
+                "device ui command exited with code {} (timed_out={})",
+                res.exit_code, res.timed_out
+            )),
+        }));
+    }
+    Ok(None)
+}
+
+fn fnv1a_64(source: LogSource, line: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash ^= u64::from(source.as_u8());
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in line.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub(crate) fn ingest_deduped_live_logs(
+    dev: &ManagedDevice,
+    lines: Vec<crate::live_collector::CollectedLogLine>,
+) {
+    let now_ms = now_epoch_ms();
+    let mut pts_us = dev.logs.highest_pts_us().max(now_ms.saturating_mul(1000));
+    let mut seen = dev.recent_log_hashes.lock();
+    for item in lines {
+        let h = fnv1a_64(item.source, &item.line);
+        if seen.contains(&h) {
+            continue;
+        }
+        if seen.len() >= MAX_LOG_DEDUP_HASHES {
+            seen.pop_front();
+        }
+        seen.push_back(h);
+        pts_us = pts_us.saturating_add(1);
+        let _ = dev
+            .logs
+            .push_line(pts_us, now_ms, item.source, item.level, item.line);
+    }
+}
+
+fn line_indicates_crash(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("cppcrash")
+        || lower.contains("sigsegv")
+        || lower.contains("sigabrt")
+        || lower.contains("sigbus")
+        || lower.contains("kernel panic")
+        || lower.contains("faultlogger")
+}
+
+fn validate_suite_path_syntax(raw_path: &str) -> Result<(), DeviceManagerError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(DeviceManagerError::InvalidArgument(
+            "suite_path must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DeviceManagerError::InvalidArgument(
+            "suite_path must not contain control characters".to_owned(),
+        ));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(DeviceManagerError::InvalidArgument(
+            "suite_path must not contain '..' path traversal".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_suite_path_safely(path: &Path) -> Result<String, DeviceManagerError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(DeviceManagerError::InvalidArgument(
+            "regular local suite required".into(),
+        ));
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            return Err(DeviceManagerError::InvalidArgument(
+                "suite_path cannot be opened safely (symlink, special file, or inaccessible)"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let meta = file.metadata().map_err(|_| {
+        DeviceManagerError::InvalidArgument("suite_path metadata could not be verified".to_owned())
+    })?;
+    if !meta.is_file() {
+        return Err(DeviceManagerError::InvalidArgument(
+            "suite_path must refer to a regular file".to_owned(),
+        ));
+    }
+    if meta.len() > MAX_REGRESSION_SUITE_BYTES {
+        return Err(DeviceManagerError::InvalidArgument(format!(
+            "suite_path exceeds {} bytes size limit",
+            MAX_REGRESSION_SUITE_BYTES
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_REGRESSION_SUITE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| {
+            DeviceManagerError::InvalidArgument("suite_path could not be read safely".to_owned())
+        })?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_REGRESSION_SUITE_BYTES {
+        return Err(DeviceManagerError::InvalidArgument(format!(
+            "suite_path exceeds {} bytes size limit",
+            MAX_REGRESSION_SUITE_BYTES
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        DeviceManagerError::InvalidArgument("suite_path must contain valid UTF-8 text".to_owned())
+    })
+}
+
+fn build_flash_lifecycle_response(
+    op: &str,
+    substate: &str,
+    outcome: FlashValidationOutcome,
+) -> Result<LifecycleResponseDto, DeviceManagerError> {
+    let verdict_json =
+        serde_json::to_value(&outcome).map_err(|e| DeviceManagerError::Operation(e.to_string()))?;
+    let detail = if outcome.allowed {
+        if op == "flash_exec" {
+            format!(
+                "validated {} guarded flash step(s) (host dry-run boundary; physical runner not attached)",
+                outcome.ordered_steps.len()
+            )
+        } else {
+            format!(
+                "flash plan ALLOWED with {} ordered step(s)",
+                outcome.ordered_steps.len()
+            )
+        }
+    } else {
+        format!("flash plan DENIED: {}", outcome.blocked_reasons.join("; "))
+    };
+    Ok(LifecycleResponseDto {
+        ok: outcome.allowed,
+        substate: substate.to_owned(),
+        guard_verdict: Some(verdict_json),
+        detail,
+        artifact_path: None,
+    })
+}
+
+
+/// Truncates a UTF-8 string safely on char boundaries to fit within `max_bytes`.
+#[must_use]
+pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    let cap = max_bytes.min(DEFAULT_INLINE_LIMIT_BYTES);
+    if input.len() <= cap {
+        return input.to_owned();
+    }
+    let suffix = "...[truncated]";
+    let keep = cap.saturating_sub(suffix.len());
+    let mut end = keep.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &input[..end])
+}
+
+pub(crate) fn sanitize_path_component(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() { "device".to_owned() } else { s }
+}
+
+/// Maps unambiguous legacy Linux evdev hardware keys (e.g. `102=Home`, `158=Back`, `114=Vol-`,
+/// `115=Vol+`, `116=Power`) to official HarmonyOS MultimodalInput `KEYCODE_*` while preserving
+/// native HarmonyOS keycodes verbatim.
+pub(crate) fn normalize_ohos_keycode(code: i32) -> i32 {
+    match code {
+        102 => 1,    // KEY_HOME -> KEYCODE_HOME
+        158 => 2,    // KEY_BACK -> KEYCODE_BACK
+        115 => 16,   // KEY_VOLUMEUP -> KEYCODE_VOLUME_UP
+        114 => 17,   // KEY_VOLUMEDOWN -> KEYCODE_VOLUME_DOWN
+        116 => 18,   // KEY_POWER -> KEYCODE_POWER
+        103 => 2012, // KEY_UP -> KEYCODE_DPAD_UP
+        108 => 2013, // KEY_DOWN -> KEYCODE_DPAD_DOWN
+        105 => 2014, // KEY_LEFT -> KEYCODE_DPAD_LEFT
+        106 => 2015, // KEY_RIGHT -> KEYCODE_DPAD_RIGHT
+        111 => 2071, // KEY_DELETE -> KEYCODE_FORWARD_DEL
+        other => other,
+    }
+}
+
+fn normalize_input_event_for_ohos(mut ev: InputEvent) -> InputEvent {
+    if matches!(
+        ev.event_kind,
+        InputEventKind::KeyDown | InputEventKind::KeyUp
+    ) {
+        ev.x_or_keycode = normalize_ohos_keycode(ev.x_or_keycode);
+    }
+    ev
+}
+
+fn url_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state_dir(tag: &str) -> tempfile::TempDir {
+        let base = std::env::var_os("UNIODECK_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join(".build_tmp")
+                    .join("test-app-state")
+            });
+        fs::create_dir_all(&base).expect("create test base");
+        tempfile::Builder::new()
+            .prefix(&format!("{tag}_"))
+            .tempdir_in(&base)
+            .expect("create temp state dir")
+    }
+
+    fn make_manager(state_dir: PathBuf) -> DeviceManager {
+        let tokens = TokenConfig::new("h".repeat(64), "a".repeat(64));
+        DeviceManager::new(state_dir, tokens, None, LeaseGateConfig::default())
+            .expect("create device manager")
+    }
+
+    #[tokio::test]
+    async fn simulated_shell_never_executes_host_bin_sh_and_real_rejects_dash_serial() {
+        let work = test_state_dir("dm_sim_shell");
+        let mgr = make_manager(work.path().join("state"));
+
+        // Simulated device uses pure in-memory SimulatedShellTransport.
+        let sim = mgr
+            .register_simulated_device(DeviceIdentity {
+                device_id: "sim-isolated".to_owned(),
+                serial: "SIM-ISOLATED-01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register sim device");
+        assert!(sim.shell_executor.is_simulated());
+
+        let sentinel = work.path().join("host_pwned_sentinel");
+        let cmd = format!("touch {}", sentinel.display());
+        let res = mgr
+            .execute_shell("sim-isolated", &cmd, 3_000)
+            .await
+            .expect("sim shell exec");
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout_summary.contains("[simulated]"));
+        assert!(
+            !sentinel.exists(),
+            "SimulatedShellTransport MUST NEVER invoke host /bin/sh or touch host FS"
+        );
+
+        // Real device with option-injection serial starting with '-' MUST be rejected.
+        let bad = mgr
+            .register_device(DeviceIdentity {
+                device_id: "real-bad".to_owned(),
+                serial: "-t injected".to_owned(),
+                ..DeviceIdentity::default()
+            })
+            .await;
+        assert!(matches!(bad, Err(DeviceManagerError::InvalidArgument(_))));
+    }
+
+
+    #[tokio::test]
+    async fn no_legacy_physical() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = test_state_dir("counter");
+        let mut mgr = make_manager(t.path().join("state"));
+        let fake = t.path().join("fake");
+        let log = t.path().join("calls");
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut counter = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&fake)
+            .unwrap();
+        assert_eq!(
+            counter.metadata().unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        counter
+            .write_all(b"#!/bin/sh\necho x >> \"${0%/*}/calls\"\nexit 1\n")
+            .unwrap();
+        drop(counter);
+        mgr.hdc_bin = fake.display().to_string();
+        let count = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+        let startup = count();
+        let phys = mgr
+            .register_physical_discovered_device(DeviceIdentity {
+                device_id: "PHYS".into(),
+                serial: "PHYS".into(),
+                ..Default::default()
+            })
+            .await;
+        let registered = count();
+        let _ = mgr.list_devices_live().await;
+        let list = count();
+        let _ = mgr.device_status_live("PHYS").await;
+        let status = count();
+        let identity = DeviceIdentity {
+            device_id: "counter-sim".into(),
+            serial: "PHYS".into(),
+            ..Default::default()
+        };
+        assert!(mgr.register_device(identity.clone()).await.is_err());
+        let sim = mgr.register_simulated_device(identity).await.unwrap();
+        assert!(sim.is_simulated() && !sim.is_agent_connected());
+        assert!(
+            mgr.refresh_live_telemetry("counter-sim", true)
+                .await
+                .is_err()
+        );
+        assert!(mgr.device_status_live("counter-sim").await.is_err());
+        assert!(mgr.device_status("counter-sim").unwrap().simulated);
+        assert_eq!(mgr.list_devices_live().await.len(), 1);
+        mgr.shutdown_all_agents();
+        eprintln!(
+            "startup={startup}, register={registered}, list={list}, status={status}, stop={}",
+            count()
+        );
+        assert!(phys.is_err() && count() == 0);
+    }
+    #[tokio::test]
+    async fn human_lockscreen_preview_isolates_forensic_ring_and_ai_from_human_ws() {
+        let work = test_state_dir("lockscreen_iso");
+        let mgr = make_manager(work.path().join("state"));
+        let dev = mgr
+            .register_simulated_device(DeviceIdentity {
+                device_id: "lock-iso-01".to_owned(),
+                serial: "MOCKLOCK01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register sim device");
+
+        dev.set_privacy_state(PrivacyStateDto {
+            blanked: true,
+            flag_secure: false,
+            lockscreen_active: true,
+            password_input_focused: false,
+            reason: Some("lockscreen_active".to_owned()),
+            updated_at_ms: now_epoch_ms(),
+        });
+
+        // 1. Agent viewer requesting lockscreen_preview MUST be forced false.
+        let agent_guard = crate::live_streamer::ViewerSubscriptionGuard::acquire(
+            Arc::clone(&dev),
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!agent_guard.human_preview_enabled());
+        assert!(!dev.stream_hub.allow_human_lockscreen_preview());
+        assert!(!dev.stream_hub.allow_human_mjpeg_lockscreen_preview());
+        assert!(!dev.stream_hub.allow_human_yuv_lockscreen_preview());
+
+        // 2. Human viewer with lockscreen_preview=true enables human-only ephemeral channel.
+        let mut rx = dev.ws_tx.subscribe();
+        let human_guard = crate::live_streamer::ViewerSubscriptionGuard::acquire(
+            Arc::clone(&dev),
+            true,
+            true,
+            true,
+            false,
+        );
+        assert!(human_guard.human_preview_enabled());
+        assert!(dev.stream_hub.allow_human_lockscreen_preview());
+        assert!(dev.stream_hub.allow_human_mjpeg_lockscreen_preview());
+
+        // 3. Ingest a non-empty JPEG frame while privacy_state.blanked == true.
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        let vf = uniodeck_proto::MuxFrame::new(
+            ChannelId::VideoPrimary,
+            uniodeck_proto::FrameFlags::KEYFRAME,
+            1_234_000,
+            fake_jpeg.clone(),
+        )
+        .expect("mux frame");
+        crate::live_streamer::ingest_live_video_frame(&dev, 0, vf, true);
+
+        // Broadcast MUST be tagged human_preview_only=true (so ws_hub strips it for Agent / masked viewers).
+        let mut saw_human_preview = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let WsBroadcastEvent::VideoMuxFrame {
+                channel,
+                pts_us,
+                format,
+                bytes,
+                human_preview_only,
+                ..
+            } = ev
+            {
+                assert!(human_preview_only);
+                assert_eq!(format, BroadcastVideoFormat::StillImage);
+                assert_eq!(channel, ChannelId::VideoPrimary);
+                assert_eq!(pts_us, 1_234_000);
+                let decoded = uniodeck_proto::MuxFrame::decode(&bytes).expect("decode preview mux");
+                assert_eq!(decoded.payload.as_ref(), fake_jpeg.as_slice());
+                saw_human_preview = true;
+            }
+        }
+        assert!(
+            saw_human_preview,
+            "expected human_preview_only VideoMuxFrame event"
+        );
+
+        // Forensic media_recorder MUST have recorded a privacy blank interval and ZERO video GOPs!
+        {
+            let rec = dev.media_recorder.lock();
+            assert!(rec.ring().gops().is_empty());
+            assert!(rec.is_currently_blanked());
+            assert!(!rec.all_blank_intervals().is_empty());
+        }
+
+        // REST / AI screen_capture MUST STILL return privacy_blanked=true!
+        let cap = mgr
+            .capture_screen("lock-iso-01", 0, false)
+            .await
+            .expect("capture screen");
+        assert!(cap.privacy_blanked);
+
+        // Dropping human guard MUST immediately disable allow_human_lockscreen_preview.
+        drop(human_guard);
+        assert!(!dev.stream_hub.allow_human_lockscreen_preview());
+        drop(agent_guard);
+    }
+
+    #[tokio::test]
+    async fn fallback_gesture_synthesizes_valid_single_process_swipe_click_and_key_tap() {
+        let work = test_state_dir("fallback_gesture");
+        let mgr = make_manager(work.path().join("state"));
+        let dev = mgr
+            .register_simulated_device(DeviceIdentity {
+                device_id: "gest-01".to_owned(),
+                serial: "MOCKGEST01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register sim device");
+
+        // 1. Drag >18px: DOWN + MOVE + UP synthesizes a single 4-coord `-T -m x1 y1 x2 y2 dur`.
+        let down = InputEvent::touch_down(DisplayId::Primary, 0, 900, 1600, 500);
+        let mv = InputEvent::touch_move(DisplayId::Primary, 0, 500, 1600, 500);
+        let up = InputEvent::touch_up(DisplayId::Primary, 0, 200, 1600);
+        assert_eq!(dev.synthesize_fallback_uinput_argv(&down).unwrap(), None);
+        assert_eq!(dev.synthesize_fallback_uinput_argv(&mv).unwrap(), None);
+        let swipe = dev
+            .synthesize_fallback_uinput_argv(&up)
+            .unwrap()
+            .expect("swipe argv");
+        assert_eq!(swipe[0], "/system/bin/uinput");
+        assert_eq!(&swipe[1..7], &["-T", "-m", "900", "1600", "200", "1600"]);
+        assert_eq!(swipe.len(), 8);
+
+        // 2. Short tap <18px synthesizes single-process `-T -c x y`.
+        let tap_d = InputEvent::touch_down(DisplayId::Primary, 0, 420, 820, 500);
+        let tap_u = InputEvent::touch_up(DisplayId::Primary, 0, 425, 822);
+        assert_eq!(dev.synthesize_fallback_uinput_argv(&tap_d).unwrap(), None);
+        assert_eq!(
+            dev.synthesize_fallback_uinput_argv(&tap_u).unwrap(),
+            Some(vec![
+                "/system/bin/uinput".to_owned(),
+                "-T".to_owned(),
+                "-c".to_owned(),
+                "425".to_owned(),
+                "822".to_owned(),
+            ])
+        );
+
+        // 3. Key tap synthesizes single-process `-K -d 18 -u 18` on KeyDown and skips KeyUp.
+        let kd = InputEvent::key_down(DisplayId::Primary, 18, 0, 0);
+        let ku = InputEvent::key_up(DisplayId::Primary, 18, 0, 0);
+        assert_eq!(
+            dev.synthesize_fallback_uinput_argv(&kd).unwrap(),
+            Some(vec![
+                "/system/bin/uinput".to_owned(),
+                "-K".to_owned(),
+                "-d".to_owned(),
+                "18".to_owned(),
+                "-u".to_owned(),
+                "18".to_owned(),
+            ])
+        );
+        assert_eq!(dev.synthesize_fallback_uinput_argv(&ku).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn target_stream_fps_and_yuv_watch_privacy_guards() {
+        let work = test_state_dir("fps_yuv_guard");
+        let mgr = make_manager(work.path().join("state"));
+        let dev = mgr
+            .register_simulated_device(DeviceIdentity {
+                device_id: "fps-yuv-01".to_owned(),
+                serial: "MOCKFPSYUV01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register sim device");
+
+        // Dynamic FPS clamping: 0 -> 120, <60 -> 60, 60..=120 -> exact, >120 -> 120.
+        for (raw, expected) in [
+            (0, 120),
+            (30, 60),
+            (60, 60),
+            (90, 90),
+            (120, 120),
+            (240, 120),
+        ] {
+            dev.live_capabilities.write().max_fps = raw;
+            assert_eq!(dev.target_stream_fps(), expected, "raw max_fps={raw}");
+        }
+
+        // YUV viewer guard increments/decrements counters and clears both watch slots on Drop.
+        let guard = crate::live_streamer::ViewerSubscriptionGuard::acquire(
+            Arc::clone(&dev),
+            true,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(dev.stream_hub.yuv_viewers(), 1);
+        assert_eq!(dev.stream_hub.human_yuv_preview_viewers(), 1);
+        assert!(dev.stream_hub.allow_human_yuv_lockscreen_preview());
+
+        let dummy = LatestYuvFrame {
+            seq: dev.next_yuv_seq(),
+            channel: ChannelId::VideoPrimary,
+            pts_us: 1_000,
+            wire: Bytes::from_static(b"YU12"),
+            codec_mime: None,
+            source: "simulated",
+        };
+        let _ = dev.normal_yuv_tx.send_replace(Some(dummy.clone()));
+        assert!(dev.normal_yuv_tx.borrow().is_some());
+
+        // Blanking privacy clears normal_yuv_tx immediately (even with 0 receivers!).
+        dev.set_privacy_state(PrivacyStateDto {
+            blanked: true,
+            flag_secure: false,
+            lockscreen_active: true,
+            password_input_focused: false,
+            reason: Some("lockscreen_active".to_owned()),
+            updated_at_ms: now_epoch_ms(),
+        });
+        assert!(dev.normal_yuv_tx.borrow().is_none());
+
+        // Unblanking privacy clears human_preview_yuv_tx immediately (even with 0 receivers!).
+        let _ = dev.human_preview_yuv_tx.send_replace(Some(dummy.clone()));
+        assert!(dev.human_preview_yuv_tx.borrow().is_some());
+        dev.set_privacy_state(PrivacyStateDto {
+            blanked: false,
+            flag_secure: false,
+            lockscreen_active: false,
+            password_input_focused: false,
+            reason: None,
+            updated_at_ms: now_epoch_ms(),
+        });
+        assert!(dev.human_preview_yuv_tx.borrow().is_none());
+
+        // Dropping the last YUV viewer clears watches and zeroes counters.
+        let _ = dev.normal_yuv_tx.send_replace(Some(dummy));
+        drop(guard);
+        assert_eq!(dev.stream_hub.yuv_viewers(), 0);
+        assert_eq!(dev.stream_hub.human_yuv_preview_viewers(), 0);
+        assert!(dev.normal_yuv_tx.borrow().is_none());
+        assert!(dev.human_preview_yuv_tx.borrow().is_none());
+    }
+}

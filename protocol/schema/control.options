@@ -1,0 +1,31 @@
+# Static bounds for nanopb C11 codegen (zero dynamic heap allocation on variable-length proto3 fields)
+# Note: use max_length for string fields so nanopb allocates N+1 bytes (full N UTF-8 bytes + NUL);
+# use max_size for bytes fields and max_count for repeated fields.
+uniodeck.proto.v1.Hello.session_id                    max_length:40
+uniodeck.proto.v1.Hello.agent_version                 max_length:24
+uniodeck.proto.v1.Hello.device_serial                 max_length:48
+
+uniodeck.proto.v1.CapabilityItem.name                 max_length:32
+uniodeck.proto.v1.CapabilityItem.reason               max_length:64
+uniodeck.proto.v1.CapabilityManifest.details          max_count:16
+
+uniodeck.proto.v1.PairUsbTofu.host_static_pubkey      max_size:32
+uniodeck.proto.v1.PairUsbTofu.device_static_pubkey    max_size:32
+uniodeck.proto.v1.PairUsbTofu.wlan_ip                 max_length:48
+
+uniodeck.proto.v1.NetworkEndpointsUpdate.wlan_ipv4    max_length:20
+uniodeck.proto.v1.NetworkEndpointsUpdate.wlan_ipv6    max_length:48
+
+uniodeck.proto.v1.PrivacyState.reason                 max_length:48
+
+uniodeck.proto.v1.Utf8TextCommit.text                 max_length:4096
+uniodeck.proto.v1.Utf8TextCommit.error                max_length:64
+
+uniodeck.proto.v1.ClipboardSync.text                  max_length:4096
+
+uniodeck.proto.v1.UiTreeChunk.json_chunk              max_size:8192
+
+uniodeck.proto.v1.ShutdownAgent.reason                max_length:64
+
+uniodeck.proto.v1.ErrorReport.code                    max_length:48
+uniodeck.proto.v1.ErrorReport.message                 max_length:128
