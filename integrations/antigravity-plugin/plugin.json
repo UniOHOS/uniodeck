@@ -1,7 +1,7 @@
 {
   "name": "uniodeck",
   "displayName": "UnioDeck",
-  "description": "Full-lifecycle HarmonyOS NEXT and OpenHarmony device workbench: live dual-screen mirroring Sidecar, multi-source logs, 60s forensic bundling, LeaseGate takeover coordination, and 12-tool lean MCP surface.",
+  "description": "Full-lifecycle HarmonyOS NEXT and OpenHarmony device workbench: multi-source logs, 60s forensic bundling, LeaseGate takeover coordination, and 12-tool lean MCP surface for uniodeck-desktop and uniodeck ui.",
   "version": "0.1.0",
   "author": "Hi-Jiajun",
   "logo": "assets/logo.svg",

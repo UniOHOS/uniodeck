@@ -1130,7 +1130,10 @@ fn enforce_file_0600_if_exists(path: &Path) -> Result<(), SqliteStoreError> {
                     path: path.to_path_buf(),
                     source,
                 })?;
-            if !file.metadata().is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o600) {
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o600)
+            {
                 file.set_permissions(fs::Permissions::from_mode(0o600))
                     .map_err(|source| SqliteStoreError::Io {
                         path: path.to_path_buf(),

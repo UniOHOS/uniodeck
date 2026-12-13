@@ -305,13 +305,14 @@ mod tests {
     async fn discovery_reconcile_handles_fastboot_detach_and_preserves_wal() {
         let dir = test_state_dir("disc_fb");
         let tokens = TokenConfig::new("a".repeat(64), "b".repeat(64));
-        let mgr = DeviceManager::new(
+        let mgr = DeviceManager::new_live_dev(
             dir.path().to_path_buf(),
             tokens,
-            None,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
             LeaseGateConfig::default(),
+            None,
         )
-        .expect("device manager");
+        .expect("live_dev device manager");
 
         // 1. Fastboot device appears
         let snap1 = DiscoveryPollSnapshot {
@@ -351,5 +352,63 @@ mod tests {
             .expect("reconnected fastbootd");
         assert_eq!(st3.substate, "FASTBOOTD");
         assert!(st3.transport.usb_connected);
+    }
+
+    struct MockDiscoveryBackend {
+        snap: std::sync::Mutex<DiscoveryPollSnapshot>,
+    }
+
+    impl DiscoveryBackend for MockDiscoveryBackend {
+        fn poll(&self) -> Pin<Box<dyn Future<Output = DiscoveryPollSnapshot> + Send + '_>> {
+            let s = self.snap.lock().expect("mock lock").clone();
+            Box::pin(async move { s })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_dev_discovery_loop_tracks_mock_hdc_target_without_physical_binary() {
+        let dir = test_state_dir("disc_loop");
+        let tokens = TokenConfig::new("a".repeat(64), "b".repeat(64));
+        let mut mgr = DeviceManager::new_live_dev(
+            dir.path().to_path_buf(),
+            tokens,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+            None,
+        )
+        .expect("live_dev manager");
+        mgr.set_tool_bins_for_test(
+            "/nonexistent-hdc-binary-for-unit-test",
+            "/nonexistent-fastboot-binary-for-unit-test",
+        );
+        let mgr = Arc::new(mgr);
+
+        let backend = Arc::new(MockDiscoveryBackend {
+            snap: std::sync::Mutex::new(DiscoveryPollSnapshot {
+                hdc_serials: vec!["MOCK-LIVE-HDC-01".to_owned()],
+                fastboot_targets: vec![],
+                stage1_serial_nodes: vec![],
+            }),
+        });
+        let (tx, rx) = watch::channel(false);
+        let handle =
+            spawn_discovery_loop(Arc::clone(&mgr), backend, Duration::from_millis(50), 1, rx);
+
+        let mut seen = false;
+        for _ in 0..40 {
+            if let Ok(st) = mgr.device_status("MOCK-LIVE-HDC-01") {
+                assert!(!st.simulated);
+                assert_eq!(st.substate, "HMOS_ONLINE");
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = tx.send(true);
+        let _ = handle.await;
+        assert!(
+            seen,
+            "expected mock discovery loop to register live physical device"
+        );
     }
 }

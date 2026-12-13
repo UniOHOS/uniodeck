@@ -370,6 +370,7 @@ pub struct LiveDeviceSnapshot {
     pub selinux_mode: Option<String>,
     pub crash_count: Option<u64>,
     pub avc_count: Option<u64>,
+    pub kmsg_pstore_available: Option<bool>,
 }
 
 /// Normalizes a panel backlight reading from `0..=max_brightness` into the protocol's
@@ -407,6 +408,7 @@ pub fn parse_live_telemetry_and_privacy(raw: &str, now_ms: u64) -> LiveDeviceSna
     let mut selinux_mode: Option<String> = None;
     let mut crash_count: Option<u64> = None;
     let mut avc_count: Option<u64> = None;
+    let mut kmsg_pstore_available: Option<bool> = None;
 
     let mut battery_seen = false;
     let mut usb_pd_seen = false;
@@ -491,6 +493,16 @@ pub fn parse_live_telemetry_and_privacy(raw: &str, now_ms: u64) -> LiveDeviceSna
         if let Some(v) = trimmed.strip_prefix("AVC_COUNT=") {
             if let Ok(cnt) = v.trim().parse::<u64>() {
                 avc_count = Some(cnt);
+            }
+            continue;
+        }
+
+        if let Some(v) = trimmed.strip_prefix("KMSG_OK=") {
+            let val = v.trim();
+            if val == "1" || val.eq_ignore_ascii_case("true") {
+                kmsg_pstore_available = Some(true);
+            } else if val == "0" || val.eq_ignore_ascii_case("false") {
+                kmsg_pstore_available = Some(false);
             }
             continue;
         }
@@ -602,6 +614,7 @@ pub fn parse_live_telemetry_and_privacy(raw: &str, now_ms: u64) -> LiveDeviceSna
         selinux_mode,
         crash_count,
         avc_count,
+        kmsg_pstore_available,
     }
 }
 
@@ -629,6 +642,7 @@ pub(crate) async fn collect_live_telemetry_and_privacy(
         "echo \"SELINUX=$(getenforce 2>/dev/null)\"; ",
         "echo \"CRASH_COUNT=$(ls -1 /data/log/faultlog/faultlogger 2>/dev/null | grep -cE '^(cppcrash|jscrash|appfreeze|sysfreeze)-' || true)\"; ",
         "echo \"AVC_COUNT=$(hilog -x -t kmsg 2>/dev/null | grep -ci 'avc:' || true)\"; ",
+        "if [ -r /dev/kmsg ] || hilog -x -t kmsg >/dev/null 2>&1; then echo \"KMSG_OK=1\"; else echo \"KMSG_OK=0\"; fi; ",
         "hidumper -s 3308 -a \"-a\" 2>/dev/null | grep -E 'Display Id='; ",
         "hidumper -s 3704 -a \"-all\" 2>/dev/null | grep -iE 'screenLocked|deviceLocked'; ",
         "hidumper -s 4606 -a \"-a\" 2>/dev/null | grep -E 'Focus window:|SCB|^[A-Za-z0-9_.-]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+' | head -n 40"
@@ -1220,6 +1234,12 @@ mod tests {
         assert_eq!(snap.telemetry.brightness_primary, 1023);
         assert!(!snap.privacy.blanked);
         assert!(!snap.privacy.lockscreen_active);
+        assert_eq!(snap.kmsg_pstore_available, None);
+
+        let with_kmsg = parse_live_telemetry_and_privacy("SELINUX=Enforcing\nKMSG_OK=1\n", 42);
+        assert_eq!(with_kmsg.kmsg_pstore_available, Some(true));
+        let without_kmsg = parse_live_telemetry_and_privacy("SELINUX=Enforcing\nKMSG_OK=0\n", 42);
+        assert_eq!(without_kmsg.kmsg_pstore_available, Some(false));
     }
 
     #[test]

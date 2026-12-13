@@ -110,6 +110,8 @@ pub struct RedactionTimelineDoc {
     pub window_sec: u32,
     pub actual_coverage_sec: f64,
     pub atomic_privacy_blank: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_empty_reason: Option<String>,
     pub privacy_intervals: Vec<PrivacyBlankInterval>,
     pub clips: Vec<TimelineClipEntry>,
 }
@@ -149,6 +151,7 @@ pub struct ForensicBundleRequest {
     pub ui_tree_privacy_blanked: bool,
     pub media_clips: Vec<MediaClipArtifact>,
     pub privacy_intervals: Vec<PrivacyBlankInterval>,
+    pub ring_empty_reason: Option<String>,
     pub crash_delta: CrashDeltaReport,
     pub avc_delta: AvcDeltaReport,
     pub extra_text_artifacts: Vec<ExtraTextArtifact>,
@@ -172,6 +175,7 @@ impl ForensicBundleRequest {
             ui_tree_privacy_blanked: false,
             media_clips: Vec::new(),
             privacy_intervals: Vec::new(),
+            ring_empty_reason: None,
             crash_delta: CrashDeltaReport::default(),
             avc_delta: AvcDeltaReport::default(),
             extra_text_artifacts: Vec::new(),
@@ -230,6 +234,8 @@ pub struct ForensicBundleOutput {
     pub sha256sums_path: PathBuf,
     pub outer_sha256sums_hash: String,
     pub privacy_blanked_intervals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_empty_reason: Option<String>,
     pub redaction_stats: RedactionStats,
 }
 
@@ -450,6 +456,18 @@ impl ForensicBundler {
             });
         }
 
+        let ring_empty_reason = if req.media_clips.is_empty() {
+            let raw_reason = req.ring_empty_reason.as_deref().unwrap_or(
+                "当前窗口无已编码视频帧（常见于持续息屏、未开启画面推流或非原子隐私默认关闭后台环录，并非编码器或文件损坏）",
+            );
+            let (clean, st) = self.redactor.redact_str(raw_reason);
+            total_stats.merge(&st);
+            let clean = scrub_known_serial(&clean, known_serial, &mut total_stats);
+            Some(clean)
+        } else {
+            None
+        };
+
         let shareable_device_id =
             scrub_known_serial(&req.device_id, known_serial, &mut total_stats);
         let timeline_doc = RedactionTimelineDoc {
@@ -458,6 +476,7 @@ impl ForensicBundler {
             window_sec: req.window_sec,
             actual_coverage_sec: req.actual_coverage_sec,
             atomic_privacy_blank: req.atomic_privacy_blank,
+            ring_empty_reason: ring_empty_reason.clone(),
             privacy_intervals: req.privacy_intervals.clone(),
             clips: timeline_clips,
         };
@@ -506,6 +525,7 @@ impl ForensicBundler {
             created_at_ms,
             &clean_reason,
             req,
+            ring_empty_reason.as_deref(),
             &total_stats,
         );
         let summary_md = scrub_known_serial(&summary_md, known_serial, &mut total_stats);
@@ -562,6 +582,7 @@ impl ForensicBundler {
             sha256sums_path,
             outer_sha256sums_hash,
             privacy_blanked_intervals: req.privacy_intervals.len(),
+            ring_empty_reason,
             redaction_stats: total_stats,
         })
     }
@@ -948,6 +969,7 @@ fn render_summary_markdown(
     created_at_ms: u64,
     clean_reason: &str,
     req: &ForensicBundleRequest,
+    ring_empty_reason: Option<&str>,
     stats: &RedactionStats,
 ) -> String {
     let mut md = String::new();
@@ -960,6 +982,9 @@ fn render_summary_markdown(
         "- 环录目标窗口: `{} s` / 实际覆盖时长: `{:.2} s`\n",
         req.window_sec, req.actual_coverage_sec
     ));
+    if let Some(empty_note) = ring_empty_reason {
+        md.push_str(&format!("- 环录空窗说明: {empty_note}\n"));
+    }
     md.push_str(&format!(
         "- 源头原子隐私保护 (`atomic_privacy_blank`): `{}`\n\n",
         req.atomic_privacy_blank

@@ -20,6 +20,26 @@ const MAX_DAEMON_JSON_BYTES: u64 = 64 * 1024;
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
 
+/// Dual runtime modes supported by `uniodeck-desktop` when attaching to or managing `uniodeckd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DaemonMode {
+    /// Physical development control plane (`--live-dev`, `/api/v1/health` `profile: "live-dev-v2"`).
+    #[default]
+    LiveDev,
+    /// Pure offline simulation workbench (`--offline-workbench`, `profile: "offline-simulation-v2"`).
+    OfflineSimulation,
+}
+
+impl DaemonMode {
+    #[must_use]
+    pub const fn expected_profile(self) -> &'static str {
+        match self {
+            Self::LiveDev => "live-dev-v2",
+            Self::OfflineSimulation => "offline-simulation-v2",
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DesktopError {
     #[error("runtime path '{0}' must not reside inside /tmp or /dev/shm")]
@@ -257,8 +277,23 @@ impl DaemonRuntimeInfo {
     }
 
     pub fn to_frontend_bootstrap(&self) -> FrontendBootstrapConfig {
+        self.to_frontend_bootstrap_for_mode(DaemonMode::OfflineSimulation)
+    }
+
+    /// Builds frontend bootstrap configuration using human credentials ONLY (never `agent_token`).
+    /// Under `LiveDev`, automatically synthesizes `desktop:human-<pid>` if `UNIODECK_CALLER_SESSION_ID` is unset.
+    #[must_use]
+    pub fn to_frontend_bootstrap_for_mode(&self, mode: DaemonMode) -> FrontendBootstrapConfig {
+        let caller_session_id = env::var("UNIODECK_CALLER_SESSION_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (mode == DaemonMode::LiveDev)
+                    .then(|| format!("desktop:human-{}", std::process::id()))
+            });
         FrontendBootstrapConfig {
-            caller_session_id: std::env::var("UNIODECK_CALLER_SESSION_ID").ok(),
+            caller_session_id,
             base_url: format!("http://{}", self.bind_addr),
             ws_base_url: format!("ws://{}", self.bind_addr),
             token: self.human_token.clone(),
@@ -423,6 +458,10 @@ fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn probe_daemon_health(bind_addr: &str, timeout: Duration) -> bool {
+    probe_daemon_health_for_mode(bind_addr, timeout, DaemonMode::OfflineSimulation)
+}
+
+pub fn probe_daemon_health_for_mode(bind_addr: &str, timeout: Duration, mode: DaemonMode) -> bool {
     let Some(sock_addr) = resolve_loopback_socket_addr(bind_addr) else {
         return false;
     };
@@ -480,7 +519,7 @@ pub fn probe_daemon_health(bind_addr: &str, timeout: Duration) -> bool {
         return false;
     };
     val.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
-        && val.get("profile").and_then(serde_json::Value::as_str) == Some("offline-simulation-v2")
+        && val.get("profile").and_then(serde_json::Value::as_str) == Some(mode.expected_profile())
         && val.get("error").is_none_or(serde_json::Value::is_null)
 }
 
@@ -582,12 +621,72 @@ fn ensure_private_dir(path: &Path) -> Result<(), DesktopError> {
     Ok(())
 }
 
+pub fn discover_workspace_registry_path(start_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_ancestors = |root: PathBuf| {
+        let mut cur = Some(root);
+        for _ in 0..4 {
+            let Some(d) = cur else { break };
+            if d == Path::new("/") {
+                break;
+            }
+            if !dirs.contains(&d) {
+                dirs.push(d.clone());
+            }
+            cur = d.parent().map(Path::to_path_buf);
+        }
+    };
+    if let Some(s) = start_dir {
+        push_ancestors(s.to_path_buf());
+    }
+    if let Ok(cwd) = env::current_dir() {
+        push_ancestors(cwd);
+    }
+    for dir in dirs {
+        let research = dir.join("research").join("SESSION-REGISTRY.md");
+        if research.is_file() {
+            return Some(research);
+        }
+        let agents = dir.join(".agents").join("SESSION-REGISTRY.md");
+        if agents.is_file() {
+            return Some(agents);
+        }
+    }
+    None
+}
+
+pub fn discover_workspace_lock_path(
+    registry_path: &Path,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let home = home_dir?;
+    let parent = registry_path.parent()?;
+    let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ws_root = if matches!(parent_name, "research" | ".agents") {
+        parent.parent()?
+    } else {
+        parent
+    };
+    let ws_name = ws_root.file_name().and_then(|n| n.to_str())?;
+    if ws_name.is_empty() {
+        return None;
+    }
+    let lock_dir = home
+        .join(".local")
+        .join("state")
+        .join("orca-workspace-locks");
+    let candidate = lock_dir.join(format!("{ws_name}-device.lock"));
+    (lock_dir.is_dir() || candidate.exists()).then_some(candidate)
+}
+
 struct SpawnRequest {
+    mode: DaemonMode,
     daemon_bin: PathBuf,
     state_dir: PathBuf,
     tmp_dir: PathBuf,
     agent_bin: Option<PathBuf>,
     registry_path: Option<PathBuf>,
+    device_lock_path: Option<PathBuf>,
     reply_tx: std::sync::mpsc::SyncSender<Result<Child, DesktopError>>,
 }
 
@@ -599,13 +698,32 @@ struct SupervisorInner {
 
 pub struct DaemonSupervisor {
     paths: RuntimePaths,
+    mode: DaemonMode,
     inner: Mutex<SupervisorInner>,
 }
 
-fn spawn_daemon_child(req: &SpawnRequest) -> Result<Child, DesktopError> {
-    let mut cmd = Command::new(&req.daemon_bin);
-    cmd.arg("--offline-workbench")
-        .env("UNIODECK_STATE_DIR", &req.state_dir)
+fn configure_daemon_command(cmd: &mut Command, req: &SpawnRequest) {
+    match req.mode {
+        DaemonMode::LiveDev => {
+            cmd.arg("--live-dev");
+            if let Some(reg_path) = &req.registry_path {
+                cmd.arg("--registry-path")
+                    .arg(reg_path)
+                    .env("UNIODECK_REGISTRY_PATH", reg_path);
+            }
+            if let Some(lock_path) = &req.device_lock_path {
+                cmd.arg("--device-lock-path")
+                    .arg(lock_path)
+                    .env("UNIODECK_DEVICE_LOCK_PATH", lock_path);
+            }
+        }
+        DaemonMode::OfflineSimulation => {
+            cmd.arg("--offline-workbench")
+                .env_remove("UNIODECK_REGISTRY_PATH")
+                .env_remove("UNIODECK_DEVICE_LOCK_PATH");
+        }
+    }
+    cmd.env("UNIODECK_STATE_DIR", &req.state_dir)
         .env("UNIODECK_TMP_DIR", &req.tmp_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -613,9 +731,11 @@ fn spawn_daemon_child(req: &SpawnRequest) -> Result<Child, DesktopError> {
     if let Some(agent_bin) = &req.agent_bin {
         cmd.env("UNIODECK_AGENT_BIN", agent_bin);
     }
-    if let Some(reg_path) = &req.registry_path {
-        cmd.env("UNIODECK_REGISTRY_PATH", reg_path);
-    }
+}
+
+fn spawn_daemon_child(req: &SpawnRequest) -> Result<Child, DesktopError> {
+    let mut cmd = Command::new(&req.daemon_bin);
+    configure_daemon_command(&mut cmd, req);
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -668,12 +788,15 @@ fn discover_agent_binary_hint(
     candidates.into_iter().find(|p| p.is_file())
 }
 
-
-
 impl DaemonSupervisor {
     pub fn new(paths: RuntimePaths) -> Self {
+        Self::new_with_mode(paths, DaemonMode::OfflineSimulation)
+    }
+
+    pub fn new_with_mode(paths: RuntimePaths, mode: DaemonMode) -> Self {
         Self {
             paths,
+            mode,
             inner: Mutex::new(SupervisorInner {
                 owned_child: None,
                 spawner_tx: None,
@@ -683,7 +806,16 @@ impl DaemonSupervisor {
     }
 
     pub fn from_env() -> Result<Self, DesktopError> {
-        Ok(Self::new(resolve_runtime_paths()?))
+        Self::from_env_with_mode(DaemonMode::LiveDev)
+    }
+
+    pub fn from_env_with_mode(mode: DaemonMode) -> Result<Self, DesktopError> {
+        Ok(Self::new_with_mode(resolve_runtime_paths()?, mode))
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> DaemonMode {
+        self.mode
     }
 
     pub fn runtime_paths(&self) -> &RuntimePaths {
@@ -704,12 +836,13 @@ impl DaemonSupervisor {
         }
         let info = read_daemon_json(&daemon_json)?;
         if is_pid_alive(info.pid) {
-            if !probe_daemon_health(&info.bind_addr, HEALTH_PROBE_TIMEOUT) {
-                return Err(DesktopError::InvalidDaemonContract(
-                    "live PID with unavailable or incompatible offline profile".into(),
-                ));
+            if !probe_daemon_health_for_mode(&info.bind_addr, HEALTH_PROBE_TIMEOUT, self.mode) {
+                return Err(DesktopError::InvalidDaemonContract(format!(
+                    "live PID with unavailable or incompatible '{}' profile",
+                    self.mode.expected_profile()
+                )));
             }
-            Ok(Some(info.to_frontend_bootstrap()))
+            Ok(Some(info.to_frontend_bootstrap_for_mode(self.mode)))
         } else {
             Ok(None)
         }
@@ -776,7 +909,28 @@ impl DaemonSupervisor {
                 }
 
                 let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                let (registry_path, device_lock_path) = match self.mode {
+                    DaemonMode::LiveDev => {
+                        let reg = env::var_os("UNIODECK_REGISTRY_PATH")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                discover_workspace_registry_path(workspace_root.as_deref())
+                            });
+                        let lock = env::var_os("UNIODECK_DEVICE_LOCK_PATH")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                reg.as_deref().and_then(|r| {
+                                    discover_workspace_lock_path(r, home_dir.as_deref())
+                                })
+                            });
+                        (reg, lock)
+                    }
+                    DaemonMode::OfflineSimulation => (None, None),
+                };
                 let req = SpawnRequest {
+                    mode: self.mode,
                     daemon_bin: daemon_bin.clone(),
                     state_dir: self.paths.state_dir.clone(),
                     tmp_dir: self.paths.tmp_dir.clone(),
@@ -785,7 +939,8 @@ impl DaemonSupervisor {
                         exe_dir.as_deref(),
                         workspace_root.as_deref(),
                     ),
-                    registry_path: env::var_os("UNIODECK_REGISTRY_PATH").map(PathBuf::from),
+                    registry_path,
+                    device_lock_path,
                     reply_tx,
                 };
                 if let Some(tx) = guard.spawner_tx.as_ref() {
@@ -814,7 +969,7 @@ impl DaemonSupervisor {
     }
 
     /// Gracefully stops the daemon child process ONLY if this desktop instance spawned it
-    /// itself (never touches a pre-existing external `uniodeckd` owned by Sidecar or CLI).
+    /// itself (never touches a pre-existing external `uniodeckd` owned by MCP or CLI).
     pub fn shutdown_owned_daemon(&self) {
         let (owned_child, spawner_tx, spawner_thread) = {
             let Ok(mut guard) = self.inner.lock() else {
@@ -1126,9 +1281,13 @@ async fn ensure_daemon_running(
 }
 
 pub fn run_gui() {
+    run_gui_with_mode(DaemonMode::LiveDev);
+}
+
+pub fn run_gui_with_mode(mode: DaemonMode) {
     use tauri::Manager;
 
-    let supervisor = match DaemonSupervisor::from_env() {
+    let supervisor = match DaemonSupervisor::from_env_with_mode(mode) {
         Ok(sup) => Arc::new(sup),
         Err(err) => {
             eprintln!("uniodeck-desktop initialization error: {err}");
@@ -1195,11 +1354,16 @@ mod tests {
     use std::ffi::OsStr;
 
     fn test_scratch_parent() -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".build_tmp")
-            .join("desktop-tauri-tests");
+        let dir = env::var_os("UNIODECK_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("desktop-tauri-tests"))
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join(".build_tmp")
+                    .join("desktop-tauri-tests")
+            });
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1428,8 +1592,11 @@ mod tests {
         fs::create_dir_all(&tmp_dir).expect("create tmp");
 
         let fake_daemon = tmp.path().join("fake_uniodeckd.sh");
-        fs::write(&fake_daemon, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 30\n")
-            .expect("write fake daemon");
+        fs::write(
+            &fake_daemon,
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 30\n",
+        )
+        .expect("write fake daemon");
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&fake_daemon, fs::Permissions::from_mode(0o755))
@@ -1438,11 +1605,13 @@ mod tests {
 
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         let req = SpawnRequest {
+            mode: DaemonMode::OfflineSimulation,
             daemon_bin: fake_daemon,
             state_dir: state_dir.clone(),
             tmp_dir: tmp_dir.clone(),
             agent_bin: None,
             registry_path: None,
+            device_lock_path: None,
             reply_tx,
         };
         let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
@@ -1462,6 +1631,7 @@ mod tests {
 
         let supervisor = DaemonSupervisor {
             paths: RuntimePaths { state_dir, tmp_dir },
+            mode: DaemonMode::OfflineSimulation,
             inner: Mutex::new(SupervisorInner {
                 owned_child: Some(child),
                 spawner_tx: Some(tx),
@@ -1469,6 +1639,106 @@ mod tests {
             }),
         };
         supervisor.shutdown_owned_daemon();
-        assert!(!is_pid_alive(pid), "owned child must exit cleanly on shutdown");
+        assert!(
+            !is_pid_alive(pid),
+            "owned child must exit cleanly on shutdown"
+        );
+    }
+
+    #[test]
+    fn live_dev_mode_synthesizes_human_caller_and_configures_spawn_args() {
+        let human = "1".repeat(64);
+        let agent = "2".repeat(64);
+        let raw = format!(
+            r#"{{"pid":999,"bind_addr":"127.0.0.1:47291","human_token":"{human}","agent_token":"{agent}","started_at_ms":1765317000000,"version":"0.1.0"}}"#
+        );
+        let info = parse_daemon_json(&raw).unwrap();
+
+        let boot_live = info.to_frontend_bootstrap_for_mode(DaemonMode::LiveDev);
+        let live_caller = boot_live
+            .caller_session_id
+            .clone()
+            .expect("LiveDev synthesizes caller_session_id when unset");
+        assert!(live_caller.starts_with("desktop:human-"));
+        assert_eq!(boot_live.token, human);
+        let boot_json = serde_json::to_string(&boot_live).unwrap();
+        assert!(!boot_json.contains(&agent), "must never leak agent_token");
+
+        // Probe live-dev-v2 health profile works while offline rejects it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = conn.read(&mut buf);
+                    let body = r#"{"ok":true,"profile":"live-dev-v2","mode":"live-dev","version":"0.1.0"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                }
+            }
+        });
+        assert!(probe_daemon_health_for_mode(
+            &addr.to_string(),
+            Duration::from_millis(500),
+            DaemonMode::LiveDev
+        ));
+        assert!(!probe_daemon_health_for_mode(
+            &addr.to_string(),
+            Duration::from_millis(500),
+            DaemonMode::OfflineSimulation
+        ));
+        let _ = srv.join();
+
+        // Verify spawn command args for LiveDev vs OfflineSimulation.
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let live_req = SpawnRequest {
+            mode: DaemonMode::LiveDev,
+            daemon_bin: PathBuf::from("/usr/bin/true"),
+            state_dir: PathBuf::from("/var/tmp/state"),
+            tmp_dir: PathBuf::from("/var/tmp/tmp"),
+            agent_bin: None,
+            registry_path: Some(PathBuf::from("/ws/research/SESSION-REGISTRY.md")),
+            device_lock_path: Some(PathBuf::from("/locks/ws-device.lock")),
+            reply_tx: tx.clone(),
+        };
+        let mut live_cmd = Command::new(&live_req.daemon_bin);
+        configure_daemon_command(&mut live_cmd, &live_req);
+        let live_args: Vec<String> = live_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            live_args,
+            vec![
+                "--live-dev",
+                "--registry-path",
+                "/ws/research/SESSION-REGISTRY.md",
+                "--device-lock-path",
+                "/locks/ws-device.lock",
+            ]
+        );
+
+        let off_req = SpawnRequest {
+            mode: DaemonMode::OfflineSimulation,
+            daemon_bin: PathBuf::from("/usr/bin/true"),
+            state_dir: PathBuf::from("/var/tmp/state"),
+            tmp_dir: PathBuf::from("/var/tmp/tmp"),
+            agent_bin: None,
+            registry_path: None,
+            device_lock_path: None,
+            reply_tx: tx,
+        };
+        let mut off_cmd = Command::new(&off_req.daemon_bin);
+        configure_daemon_command(&mut off_cmd, &off_req);
+        let off_args: Vec<String> = off_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(off_args, vec!["--offline-workbench"]);
     }
 }

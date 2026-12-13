@@ -23,6 +23,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uniodeck-adapters.workspace = true
 uniodeck-core.workspace = true
 uniodeck-daemon.workspace = true
 

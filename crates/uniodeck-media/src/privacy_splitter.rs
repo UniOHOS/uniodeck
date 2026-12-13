@@ -190,6 +190,11 @@ impl PrivacyAwareRingRecorder {
         self.policy.explicit_user_opt_in = opt_in;
     }
 
+    /// Synchronizes live `atomic_privacy_blank` capability discovered from device/agent manifest.
+    pub fn set_atomic_privacy_blank(&mut self, supported: bool) {
+        self.policy.atomic_privacy_blank = supported;
+    }
+
     #[must_use]
     pub fn ring(&self) -> &Fmp4RingBuffer {
         &self.ring

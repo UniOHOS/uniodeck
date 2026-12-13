@@ -129,7 +129,7 @@ impl CachedRegistryState {
                 reason,
             } => {
                 let state = match (holder_id.as_deref(), local_session_id.is_empty()) {
-                    (Some(holder), false) if holder == local_session_id => {
+                    (Some(holder), false) if holder_matches_caller(holder, local_session_id) => {
                         ExternalLeaseState::HeldBySelf
                     }
                     _ => ExternalLeaseState::HeldByOther,
@@ -558,6 +558,15 @@ pub fn parse_session_registry(
         snap.source_path = None;
     }
     snap
+}
+
+/// Performs a single strictly `O_RDONLY | O_NOFOLLOW` read of `path` and returns the parsed lease snapshot.
+#[must_use]
+pub fn read_session_registry_readonly(
+    path: &Path,
+    local_session_id: &str,
+) -> ExternalLeaseSnapshot {
+    read_and_parse_readonly(path).to_snapshot(local_session_id, path)
 }
 
 fn parse_registry_markdown(content: &str) -> ParsedLease {
@@ -1028,18 +1037,53 @@ fn ambiguous() -> ParsedLease {
 // Preserve a single opaque ID. Never mine a UUID, prefix or first token out of prose.
 fn extract_session_id(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if let Some(link) = raw.strip_prefix('[') {
-        let (label, target) = link.split_once("](conversation://")?;
-        let id = target
-            .strip_suffix("（`LIVE_LOCK`）")
-            .unwrap_or(target)
-            .strip_suffix(')')?;
+    if raw.matches("conversation://").count() > 1 {
+        return None;
+    }
+    let (bold_wrapped, after_link_open) = if let Some(rest) = raw.strip_prefix("**[") {
+        (true, Some(rest))
+    } else if let Some(rest) = raw.strip_prefix('[') {
+        (false, Some(rest))
+    } else {
+        (false, None)
+    };
+    if let Some(link) = after_link_open {
+        let (label_raw, after_scheme) = link.split_once("](conversation://")?;
+        let (id, after_paren) = after_scheme.split_once(')')?;
+        let label = label_raw
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(label_raw);
+        let rest = if bold_wrapped {
+            after_paren.strip_prefix("**")?
+        } else {
+            after_paren
+        };
+        let trailing = rest.trim();
+        if !trailing.is_empty() {
+            if !(trailing.starts_with('（') || trailing.starts_with('(')) {
+                return None;
+            }
+            if trailing.contains('[')
+                || trailing.contains(']')
+                || trailing.contains("conversation://")
+                || trailing.contains("http://")
+                || trailing.contains("https://")
+            {
+                return None;
+            }
+        }
         return (id == label && valid_part(id)).then(|| format!("conversation://{id}"));
     }
-    let id = if let Some(s) = raw.strip_prefix('`') {
-        s.strip_suffix('`')?
+    let unwrapped = if let Some(s) = raw.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+        s.trim()
     } else {
         raw
+    };
+    let id = if let Some(s) = unwrapped.strip_prefix('`') {
+        s.strip_suffix('`')?
+    } else {
+        unwrapped
     };
     let valid = if let Some(s) = id.strip_prefix("conversation://") {
         valid_part(s)
@@ -1047,6 +1091,83 @@ fn extract_session_id(raw: &str) -> Option<String> {
         id.split(':').all(valid_part)
     };
     (valid && !is_non_holder_token(id)).then(|| id.to_owned())
+}
+
+fn parse_standard_hyphenated_uuid(s: &str) -> Option<uuid::Uuid> {
+    if s.len() != 36 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    for &idx in &[8usize, 13, 18, 23] {
+        if bytes[idx] != b'-' {
+            return None;
+        }
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let parsed = uuid::Uuid::parse_str(s).ok()?;
+    (!parsed.is_nil()).then_some(parsed)
+}
+
+/// Only matches registry holders without a custom namespace (`conversation://<uuid>` or bare `<uuid>`).
+/// Namespaced registry holders such as `alpha:<uuid>` deliberately return `None` so bare UUIDs never match them.
+fn parse_unnamespaced_uuid(holder: &str) -> Option<uuid::Uuid> {
+    if let Some(rest) = holder.strip_prefix("conversation://") {
+        return parse_standard_hyphenated_uuid(rest);
+    }
+    if holder.contains(':') {
+        return None;
+    }
+    parse_standard_hyphenated_uuid(holder)
+}
+
+fn valid_caller_namespace(ns: &str) -> bool {
+    !ns.is_empty()
+        && !ns.eq_ignore_ascii_case("conversation")
+        && ns
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_caller_uuid(caller: &str) -> Option<uuid::Uuid> {
+    if caller.is_empty()
+        || caller
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    if let Some(rest) = caller.strip_prefix("conversation://") {
+        return parse_standard_hyphenated_uuid(rest);
+    }
+    if let Some((ns, id)) = caller.split_once(':') {
+        if !valid_caller_namespace(ns) || id.contains(':') {
+            return None;
+        }
+        return parse_standard_hyphenated_uuid(id);
+    }
+    parse_standard_hyphenated_uuid(caller)
+}
+
+fn holder_matches_caller(holder: &str, caller: &str) -> bool {
+    if caller.is_empty() {
+        return false;
+    }
+    if holder == caller {
+        return true;
+    }
+    let Some(holder_uuid) = parse_unnamespaced_uuid(holder) else {
+        return false;
+    };
+    let Some(caller_uuid) = parse_caller_uuid(caller) else {
+        return false;
+    };
+    holder_uuid == caller_uuid
 }
 
 fn valid_part(id: &str) -> bool {
@@ -1448,6 +1569,102 @@ mod g6_slot {
                 None
             )
             .state,
+            ExternalLeaseState::HeldBySelf
+        );
+    }
+}
+
+#[cfg(test)]
+mod kettu_format_tests {
+    use super::*;
+
+    const HOLDER_UUID: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn parses_kettu_fixtures_idle_live_lock_and_corrupt() {
+        let idle_doc = include_str!("../tests/fixtures/kettu_idle.md");
+        // Historical released UUID in IDLE fixture MUST NOT match as holder.
+        for caller in [
+            "kettu:22222222-2222-4222-8222-222222222222",
+            "22222222-2222-4222-8222-222222222222",
+            "kettu:11111111-2222-4333-8444-555555555555",
+        ] {
+            let snap = parse_session_registry(idle_doc, caller, None);
+            assert_eq!(snap.state, ExternalLeaseState::Unlocked);
+            assert!(snap.holder_id.is_none());
+        }
+
+        let live_doc = include_str!("../tests/fixtures/kettu_live_lock.md");
+        for valid_self in [
+            format!("kettu:{HOLDER_UUID}"),
+            format!("namespace:{HOLDER_UUID}"),
+            format!("conversation://{HOLDER_UUID}"),
+            HOLDER_UUID.to_owned(),
+            format!("kettu:{}", HOLDER_UUID.to_ascii_uppercase()),
+        ] {
+            let snap = parse_session_registry(live_doc, &valid_self, None);
+            assert_eq!(
+                snap.state,
+                ExternalLeaseState::HeldBySelf,
+                "expected HeldBySelf for caller '{valid_self}'"
+            );
+            assert_eq!(
+                snap.holder_id.as_deref(),
+                Some("conversation://11111111-2222-4333-8444-555555555555")
+            );
+        }
+
+        // Strict mismatch rejection: 1-char typo, substring, trailing suffix, whitespace, history UUID, double colon.
+        for negative in [
+            "kettu:11111111-2222-4333-8444-555555555556",
+            "11111111-2222-4333-8444-55555555555",
+            "kettu:11111111-2222-4333-8444-555555555555-extra",
+            " kettu:11111111-2222-4333-8444-555555555555",
+            "a:b:11111111-2222-4333-8444-555555555555",
+            "kettu:22222222-2222-4222-8222-222222222222",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            let snap = parse_session_registry(live_doc, negative, None);
+            assert_eq!(
+                snap.state,
+                ExternalLeaseState::HeldByOther,
+                "expected HeldByOther for negative caller '{negative}'"
+            );
+        }
+
+        let corrupt_doc = include_str!("../tests/fixtures/kettu_corrupt.md");
+        let snap_corrupt =
+            parse_session_registry(corrupt_doc, &format!("kettu:{HOLDER_UUID}"), None);
+        assert_eq!(snap_corrupt.state, ExternalLeaseState::ParseErrorFailClosed);
+    }
+
+    #[test]
+    fn rejects_spoofed_multi_link_and_preserves_namespaced_isolation() {
+        let spoofed = "\
+## 一、当前独占资源租约
+| 字段 | 当前值 |
+| --- | --- |
+| **锁状态** | `LIVE_LOCK` |
+| **持锁会话** | [11111111-2222-4333-8444-555555555555](conversation://11111111-2222-4333-8444-555555555555) [66666666-2222-4333-8444-555555555555](conversation://66666666-2222-4333-8444-555555555555) |
+";
+        let snap = parse_session_registry(spoofed, &format!("kettu:{HOLDER_UUID}"), None);
+        assert_eq!(snap.state, ExternalLeaseState::HeldByOther);
+        assert!(snap.holder_id.is_none());
+
+        // Namespaced holder in registry MUST NOT match another namespace or bare UUID.
+        let namespaced_doc = format!(
+            "## 独占资源租约\n| 字段 | 当前值 |\n| --- | --- |\n| 锁状态 | LOCKED |\n| 持锁会话 | alpha:{HOLDER_UUID} |\n"
+        );
+        assert_eq!(
+            parse_session_registry(&namespaced_doc, HOLDER_UUID, None).state,
+            ExternalLeaseState::HeldByOther
+        );
+        assert_eq!(
+            parse_session_registry(&namespaced_doc, &format!("kettu:{HOLDER_UUID}"), None).state,
+            ExternalLeaseState::HeldByOther
+        );
+        assert_eq!(
+            parse_session_registry(&namespaced_doc, &format!("alpha:{HOLDER_UUID}"), None).state,
             ExternalLeaseState::HeldBySelf
         );
     }

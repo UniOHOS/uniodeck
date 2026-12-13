@@ -22,6 +22,7 @@
 
 pub mod anomaly_logs;
 pub mod baseline_diff;
+pub mod external_flock;
 pub mod forensic_bundler;
 pub mod lease_gate;
 pub mod log_aggregator;
@@ -43,6 +44,10 @@ pub use baseline_diff::{
     DEFAULT_WARN_DEGRADATION_PCT, DiffThresholds, DiffVerdict, MetricDiffEntry, MetricPolarity,
     StageTimingDiff, classify_degradation, compute_baseline_diff, diff_builds,
     diff_builds_with_thresholds, infer_metric_polarity,
+};
+pub use external_flock::{
+    ENV_DEVICE_LOCK_PATH, ExternalFlockSnapshot, dev_major, dev_minor, inspect_external_flock,
+    inspect_external_flock_with_proc_locks, parse_proc_locks_for_inode,
 };
 pub use forensic_bundler::{
     BundleQuotaPolicy, DEFAULT_MAX_BUNDLES, DEFAULT_MAX_BUNDLES_BYTES, ExtraTextArtifact,
@@ -66,7 +71,7 @@ pub use redactor::{
 };
 pub use registry_watcher::{
     DEFAULT_REGISTRY_DEBOUNCE, FileRegistryLeaseProvider, RegistryWatcher, RegistryWatcherError,
-    parse_session_registry,
+    parse_session_registry, read_session_registry_readonly,
 };
 pub use sqlite_store::{
     AnomalyRecord, DEFAULT_MIGRATIONS, DeviceRecord, ForensicBundleRecord, LATEST_SCHEMA_VERSION,

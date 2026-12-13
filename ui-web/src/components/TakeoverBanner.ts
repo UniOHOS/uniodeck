@@ -18,8 +18,16 @@ export interface GatePresentation {
   inputAllowed: boolean;
 }
 
-export function isInputAllowedForGate(gateState: LeaseGateState, role: ClientRole): boolean {
+export function isInputAllowedForGate(
+  gateState: LeaseGateState,
+  role: ClientRole,
+  externalLeaseState?: string | null,
+): boolean {
   if (role === 'spectator') {
+    return false;
+  }
+  const normalizedExternal = externalLeaseState?.trim().toUpperCase();
+  if (normalizedExternal === 'HELD_BY_OTHER' && gateState !== 'HUMAN_OWNED') {
     return false;
   }
   return gateState === 'STANDALONE_IDLE' || gateState === 'HUMAN_OWNED';
@@ -29,10 +37,21 @@ export function describeGateState(
   gateState: LeaseGateState,
   role: ClientRole,
   locale?: Locale,
+  externalLease?: ExternalLeaseInfo,
 ): GatePresentation {
-  const inputAllowed = isInputAllowedForGate(gateState, role);
+  const inputAllowed = isInputAllowedForGate(gateState, role, externalLease?.state);
   switch (gateState) {
     case 'STANDALONE_IDLE':
+      if (externalLease?.state?.trim().toUpperCase() === 'HELD_BY_OTHER') {
+        const holder = externalLease.holder_id?.trim() || 'unknown';
+        return {
+          state: gateState,
+          badgeText: t('takeover.state.STANDALONE_IDLE', undefined, locale),
+          description: t('takeover.desc.heldByOtherSpectator', { holder }, locale),
+          tone: 'ai',
+          inputAllowed: false,
+        };
+      }
       return {
         state: gateState,
         badgeText: t('takeover.state.STANDALONE_IDLE', undefined, locale),
@@ -246,7 +265,10 @@ export class TakeoverBanner {
   }
 
   get inputAllowed(): boolean {
-    return this.gateState !== null && isInputAllowedForGate(this.gateState, this.role);
+    return (
+      this.gateState !== null &&
+      isInputAllowedForGate(this.gateState, this.role, this.externalLease?.state)
+    );
   }
 
   get isHandbackModalOpen(): boolean {
@@ -340,7 +362,7 @@ export class TakeoverBanner {
   private render(): void {
     const info = this.gateState === null
       ? { tone: 'idle', badgeText: t('takeover.waiting'), description: '', inputAllowed: false }
-      : describeGateState(this.gateState, this.role);
+      : describeGateState(this.gateState, this.role, undefined, this.externalLease);
     this.element.className = `takeover-banner tone-${info.tone}`;
     this.element.setAttribute('aria-label', t('takeover.ariaLabel'));
     this.element.dataset['gateState'] = this.gateState ?? 'UNKNOWN';
@@ -388,7 +410,13 @@ export class TakeoverBanner {
     }
 
     const canControl = this.role === 'control';
-    if (this.gateState === 'AI_ACTIVE') {
+    const heldByOtherLocked =
+      this.externalLease?.state?.trim().toUpperCase() === 'HELD_BY_OTHER' &&
+      this.gateState !== 'HUMAN_OWNED';
+    if (
+      this.gateState === 'AI_ACTIVE' ||
+      (this.gateState === 'STANDALONE_IDLE' && heldByOtherLocked)
+    ) {
       this.takeoverBtn.hidden = false;
       this.takeoverBtn.disabled = this.busy || !canControl;
       this.takeoverBtn.textContent = this.busy

@@ -534,3 +534,386 @@ async fn mcp_stdio_e2e_against_embedded_uniodeckd() {
     let _ = srv_task.await;
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_live_dev_allows_wildcard_device_status_while_offline_rejects_it() {
+    let work = test_workdir("mcp_live_wildcard");
+    let offline_state = work.path().join("offline_state");
+    let offline_daemon = start_daemon(DaemonLaunchConfig {
+        state_dir: offline_state.clone(),
+        ..DaemonLaunchConfig::default()
+    })
+    .await
+    .expect("start offline daemon");
+
+    let (mut off_tx, off_srv_rx) = tokio::io::duplex(32 * 1024);
+    let (off_srv_tx, off_rx) = tokio::io::duplex(32 * 1024);
+    let off_mcp = McpServer::new(offline_state).expect("create offline mcp");
+    let off_task =
+        tokio::spawn(async move { off_mcp.serve(BufReader::new(off_srv_rx), off_srv_tx).await });
+    let mut off_rx = BufReader::new(off_rx);
+
+    let off_wild = rpc_roundtrip(
+        &mut off_tx,
+        &mut off_rx,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "device_status",
+            "arguments": { "device_id": "*", "caller_session_id": "mcp:offline-check" }
+        }}),
+    )
+    .await;
+    assert_eq!(off_wild["result"]["isError"], Value::Bool(true));
+    let off_err: Value =
+        serde_json::from_str(off_wild["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(off_err["code"], "ERR_INVALID_PARAMS");
+    drop(off_tx);
+    let _ = off_task.await;
+    offline_daemon.shutdown().await;
+
+    // Now verify live-dev-v2 daemon allows `device_id: "*"` enumeration and reflects live_read.
+    let live_state = work.path().join("live_state");
+    let reg_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../uniodeck-core/tests/fixtures/kettu_live_lock.md");
+    let live_daemon = uniodeck_daemon::start_live_dev_daemon(DaemonLaunchConfig {
+        profile: uniodeck_daemon::DaemonProfile::LiveDev,
+        state_dir: live_state.clone(),
+        registry_path: Some(reg_path),
+        auto_discover: false,
+        hdc_bin: Some("/nonexistent-offline-hdc".to_owned()),
+        fastboot_bin: Some("/nonexistent-offline-fastboot".to_owned()),
+        ..DaemonLaunchConfig::default()
+    })
+    .await
+    .expect("start live-dev daemon");
+    let dev_id = "ohos-live-enum-01";
+    let identity = serde_json::from_value(json!({
+        "device_id": dev_id,
+        "serial": "LIVE-ENUM-001",
+        "alias": "Live Enum Device",
+        "product": "generic-ohos"
+    }))
+    .expect("identity");
+    live_daemon
+        .state
+        .devices
+        .register_physical_discovered_device(identity)
+        .await
+        .expect("register physical device");
+
+    let (mut live_tx, live_srv_rx) = tokio::io::duplex(32 * 1024);
+    let (live_srv_tx, live_rx) = tokio::io::duplex(32 * 1024);
+    let live_mcp = McpServer::new(live_state).expect("create live mcp");
+    let live_task = tokio::spawn(async move {
+        live_mcp
+            .serve(BufReader::new(live_srv_rx), live_srv_tx)
+            .await
+    });
+    let mut live_rx = BufReader::new(live_rx);
+
+    let wild_resp = rpc_roundtrip(
+        &mut live_tx,
+        &mut live_rx,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "device_status",
+            "arguments": {
+                "device_id": "*",
+                "caller_session_id": "kettu:11111111-2222-4333-8444-555555555555"
+            }
+        }}),
+    )
+    .await;
+    assert_eq!(
+        wild_resp["result"]["isError"],
+        Value::Bool(false),
+        "wild_resp error: {wild_resp}"
+    );
+    let wild_json: Value =
+        serde_json::from_str(wild_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wild_json["live_read"], Value::Bool(true));
+    let devs = wild_json["devices"].as_array().expect("devices array");
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["device_id"], dev_id);
+    assert_eq!(devs[0]["live_read"], Value::Bool(true));
+
+    drop(live_tx);
+    let _ = live_task.await;
+    live_daemon.shutdown().await;
+}
+
+#[cfg(unix)]
+struct ProcessKiller(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl Drop for ProcessKiller {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_hold_lock_autostart_fail_closed_matrix_and_success() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = test_workdir("mcp_autostart");
+    let fixtures_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../uniodeck-core/tests/fixtures");
+    let idle_reg = fixtures_dir.join("kettu_idle.md");
+    let live_reg = fixtures_dir.join("kettu_live_lock.md");
+    let corrupt_reg = fixtures_dir.join("kettu_corrupt.md");
+    let lock_file = work.path().join("isolated-device.lock");
+    let spawn_log = work.path().join("mock_spawns.log");
+
+    // Mock uniodeckd script purely in Python stdlib (never touches adb/hdc/fastboot).
+    let mock_daemon = work.path().join("mock_uniodeckd.py");
+    let mock_script = r#"#!/usr/bin/env python3
+import http.server
+import json
+import os
+import pathlib
+import sys
+import threading
+import time
+
+args = sys.argv[1:]
+spawn_log = os.environ.get("MOCK_SPAWN_LOG", "")
+if spawn_log:
+    with open(spawn_log, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\n")
+
+state_dir = pathlib.Path(os.environ["UNIODECK_STATE_DIR"])
+state_dir.mkdir(parents=True, exist_ok=True)
+human_tok = "a" * 64
+agent_tok = "b" * 64
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):
+        pass
+    def do_GET(self):
+        if self.path == "/api/v1/health":
+            body = json.dumps({
+                "ok": True,
+                "profile": "live-dev-v2",
+                "mode": "live-dev",
+                "version": "0.1.0",
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/v1/devices":
+            auth = self.headers.get("Authorization", "")
+            caller = self.headers.get("X-UnioDeck-Caller", "")
+            if auth != f"Bearer {agent_tok}" or not caller:
+                self.send_response(401)
+                self.end_headers()
+                return
+            body = json.dumps({
+                "devices": [{
+                    "device_id": "mock-live-01",
+                    "alias": "Mock Live Device",
+                    "adapter": "generic-ohos",
+                    "substate": "HMOS_ONLINE",
+                    "transport": "usb",
+                    "lease_state": "AI_ACTIVE",
+                    "simulated": False,
+                    "live_read": True,
+                }],
+                "live_read": True,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+info = {
+    "pid": os.getpid(),
+    "bind_addr": f"127.0.0.1:{port}",
+    "human_token": human_tok,
+    "agent_token": agent_tok,
+    "started_at_ms": int(time.time() * 1000),
+    "version": "0.1.0",
+}
+dj = state_dir / "daemon.json"
+fd = os.open(dj, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(info, fh)
+srv.serve_forever()
+"#;
+    fs::write(&mock_daemon, mock_script).expect("write mock daemon");
+    fs::set_permissions(&mock_daemon, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock daemon");
+    unsafe {
+        std::env::set_var("MOCK_SPAWN_LOG", &spawn_log);
+    }
+
+    async fn call_once(mcp: McpServer, args: Value) -> (bool, Value) {
+        let (mut tx, srv_rx) = tokio::io::duplex(16 * 1024);
+        let (srv_tx, rx) = tokio::io::duplex(16 * 1024);
+        let task = tokio::spawn(async move { mcp.serve(BufReader::new(srv_rx), srv_tx).await });
+        let mut rx = BufReader::new(rx);
+        let resp = rpc_roundtrip(
+            &mut tx,
+            &mut rx,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "device_status",
+                "arguments": args
+            }}),
+        )
+        .await;
+        drop(tx);
+        let _ = task.await;
+        let is_err = resp["result"]["isError"].as_bool().unwrap_or(true);
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        (is_err, payload)
+    }
+
+    // Case 1: IDLE registry without flock -> ERR_AUTOSTART_DENIED, zero spawns.
+    let s1 = work.path().join("s_idle");
+    let mcp1 = McpServer::new(s1)
+        .unwrap()
+        .with_registry_path(Some(idle_reg.clone()))
+        .with_device_lock_path(Some(lock_file.clone()))
+        .with_daemon_bin(Some(mock_daemon.clone()));
+    let (is_err, payload) = call_once(
+        mcp1,
+        json!({"device_id": "*", "caller_session_id": "kettu:11111111-2222-4333-8444-555555555555"}),
+    )
+    .await;
+    assert!(is_err);
+    assert_eq!(payload["code"], "ERR_AUTOSTART_DENIED");
+    assert!(!spawn_log.exists());
+
+    // Case 2: HeldByOther -> ERR_LEASE_HELD_BY_OTHER, zero spawns.
+    let s2 = work.path().join("s_other");
+    let mcp2 = McpServer::new(s2)
+        .unwrap()
+        .with_registry_path(Some(live_reg.clone()))
+        .with_device_lock_path(Some(lock_file.clone()))
+        .with_daemon_bin(Some(mock_daemon.clone()));
+    let (is_err, payload) = call_once(
+        mcp2,
+        json!({"device_id": "*", "caller_session_id": "kettu:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}),
+    )
+    .await;
+    assert!(is_err);
+    assert_eq!(payload["code"], "ERR_LEASE_HELD_BY_OTHER");
+    assert!(!spawn_log.exists());
+
+    // Case 3: Corrupt registry -> ERR_REGISTRY_PARSE_ERROR, zero spawns.
+    let s3 = work.path().join("s_corrupt");
+    let mcp3 = McpServer::new(s3)
+        .unwrap()
+        .with_registry_path(Some(corrupt_reg))
+        .with_device_lock_path(Some(lock_file.clone()))
+        .with_daemon_bin(Some(mock_daemon.clone()));
+    let (is_err, payload) = call_once(
+        mcp3,
+        json!({"device_id": "*", "caller_session_id": "kettu:11111111-2222-4333-8444-555555555555"}),
+    )
+    .await;
+    assert!(is_err);
+    assert_eq!(payload["code"], "ERR_REGISTRY_PARSE_ERROR");
+    assert!(!spawn_log.exists());
+
+    // Case 4: Missing/placeholder caller_session_id -> ERR_AUTOSTART_DENIED, zero spawns.
+    let s4 = work.path().join("s_nocaller");
+    let mcp4 = McpServer::new(s4)
+        .unwrap()
+        .with_registry_path(Some(live_reg.clone()))
+        .with_device_lock_path(Some(lock_file.clone()))
+        .with_daemon_bin(Some(mock_daemon.clone()));
+    let (is_err, payload) = call_once(
+        mcp4,
+        json!({"device_id": "*", "caller_session_id": "agent-readonly"}),
+    )
+    .await;
+    assert!(is_err);
+    assert_eq!(payload["code"], "ERR_AUTOSTART_DENIED");
+    assert!(!spawn_log.exists());
+
+    // Spawn real isolated child process holding an exclusive flock on `lock_file`.
+    let mut flock_child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg("import fcntl,os,sys,time; fd=os.open(sys.argv[1], os.O_CREAT|os.O_RDWR, 0o600); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print(os.getpid(), flush=True); time.sleep(30)")
+        .arg(&lock_file)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn flock holder");
+    let mut pid_line = String::new();
+    {
+        use std::io::BufRead;
+        let out = flock_child.stdout.take().expect("flock child stdout");
+        std::io::BufReader::new(out)
+            .read_line(&mut pid_line)
+            .expect("read flock pid");
+    }
+    let flock_pid: u32 = pid_line.trim().parse().expect("parse flock pid");
+    let _flock_guard = ProcessKiller(Some(flock_child));
+
+    // Case 5: IDLE registry + active external flock -> ERR_EXTERNAL_FLOCK_CONFLICT, zero spawns.
+    let s5 = work.path().join("s_flock_conflict");
+    let mcp5 = McpServer::new(s5)
+        .unwrap()
+        .with_registry_path(Some(idle_reg))
+        .with_device_lock_path(Some(lock_file.clone()))
+        .with_daemon_bin(Some(mock_daemon.clone()));
+    let (is_err, payload) = call_once(
+        mcp5,
+        json!({"device_id": "*", "caller_session_id": "kettu:11111111-2222-4333-8444-555555555555"}),
+    )
+    .await;
+    assert!(is_err);
+    assert_eq!(payload["code"], "ERR_EXTERNAL_FLOCK_CONFLICT");
+    assert!(
+        payload["holder_pids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(flock_pid))
+    );
+    assert!(!spawn_log.exists());
+
+    // Case 6: HeldBySelf (matching Kettu conversation://<uuid> with caller kettu:<uuid>) + valid flock -> autostart succeeds ONCE!
+    let s6 = work.path().join("s_success");
+    let mcp6 = McpServer::new(s6.clone())
+        .unwrap()
+        .with_registry_path(Some(live_reg))
+        .with_device_lock_path(Some(lock_file))
+        .with_daemon_bin(Some(mock_daemon))
+        .with_idle_exit_secs(Some(120));
+    let (is_err, payload) = call_once(
+        mcp6,
+        json!({"device_id": "*", "caller_session_id": "kettu:11111111-2222-4333-8444-555555555555"}),
+    )
+    .await;
+    assert!(!is_err, "HeldBySelf autostart failed: {payload}");
+    assert_eq!(payload["live_read"], Value::Bool(true));
+    assert_eq!(payload["devices"][0]["device_id"], "mock-live-01");
+
+    let log_text = fs::read_to_string(&spawn_log).expect("read spawn log");
+    let spawn_lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(spawn_lines.len(), 1);
+    assert!(spawn_lines[0].contains("--live-dev"));
+    assert!(spawn_lines[0].contains("--idle-exit-secs 120"));
+    assert!(spawn_lines[0].contains("--device-lock-path"));
+
+    // Cleanly stop mock daemon spawned process.
+    if let Ok(info) = uniodeck_daemon::read_daemon_json(&s6)
+        && let Ok(pid) = i32::try_from(info.pid)
+    {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}

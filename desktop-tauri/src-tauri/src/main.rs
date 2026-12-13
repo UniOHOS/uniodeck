@@ -24,6 +24,11 @@ fn main() -> ExitCode {
         };
     }
 
-    uniodeck_desktop_lib::run_gui();
+    let mode = if args.iter().any(|arg| arg == "--offline") {
+        uniodeck_desktop_lib::DaemonMode::OfflineSimulation
+    } else {
+        uniodeck_desktop_lib::DaemonMode::LiveDev
+    };
+    uniodeck_desktop_lib::run_gui_with_mode(mode);
     ExitCode::SUCCESS
 }

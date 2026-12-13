@@ -47,16 +47,18 @@ pub async fn run(ctx: &CliContext, args: RecoveryArgs) -> Result<String> {
         }
         RecoveryAction::Status { device_id } => {
             let snapshot = ctx.status_snapshot(&device_id, false).await?;
+            let live_read = snapshot["live_read"].as_bool().unwrap_or(false);
             let status = snapshot.get("device").unwrap_or(&snapshot);
             let payload = json!({
                 "device_id": device_id,
-                "live_read": false,
+                "live_read": live_read,
                 "substate": status["substate"],
                 "adapter": status["adapter"],
                 "local_extension": local_recovery_capabilities(),
             });
             let text = format!(
-                "live_read=false device={} substate={} adapter={}",
+                "live_read={} device={} substate={} adapter={}",
+                live_read,
                 device_id,
                 status["substate"].as_str().unwrap_or("-"),
                 status["adapter"].as_str().unwrap_or("-"),

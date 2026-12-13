@@ -136,7 +136,7 @@ describe('Auth bootstrap, URL #token scrubbing, WS first-frame auth, and Mux cod
     }
   });
 
-  it('resolves Tauri/Sidecar injected config when URL hash is absent', async () => {
+  it('resolves Tauri injected config when URL hash is absent', async () => {
     const token = 'b'.repeat(64);
     window.__UNIODECK_BOOTSTRAP__ = {
       baseUrl: 'http://127.0.0.1:47291',

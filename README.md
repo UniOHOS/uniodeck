@@ -11,10 +11,10 @@ UnioDeck follows a strict 6-layer unidirectional dependency design with a single
 
 1. `protocol/` - Fixed 16-byte stream-multiplexing header + Protobuf (`nanopb` / `prost`) control plane (`Ch0`) + zero-copy binary media/input/log streams (`Ch1..Ch6`) + cross-language golden vectors.
 2. `device-agent/` - Pure C11 OHOS musl `aarch64` PIE (`uniodeck-agent`) with vendored `Monocypher` (`Noise_IK`) and `nanopb`, supporting USB-to-Wi-Fi hot-failover and source-level Privacy Blanker.
-3. `crates/` - Single-owner Rust daemon (`uniodeckd`), 9-substate lifecycle engine, 60s compressed GOP ring buffer + zero-reencode MP4 remuxer, read-only `SESSION-REGISTRY.md` watcher + atomic `LeaseGate`, SQLite WAL cross-version baseline store, 12-tool lean MCP server (`uniodeck-mcp`), and CLI (`uniodeck`).
+3. `crates/` - Single-owner Rust daemon (`uniodeckd`, supporting dual profiles `offline-simulation-v2` and `--live-dev` / `live-dev-v2`), 9-substate lifecycle engine, 60s compressed GOP ring buffer + zero-reencode MP4 remuxer, read-only `SESSION-REGISTRY.md` watcher + `/proc/locks` flock probe + atomic `LeaseGate`, SQLite WAL cross-version baseline store, 12-tool lean MCP server (`uniodeck-mcp` with hold-lock `--live-dev` autostart), and CLI (`uniodeck`).
 4. `adapters/` - Pluggable device and HIL boundary (`generic-ohos`, optional external device adapters, and `hil` hardware-in-the-loop providers). Core layers contain zero device-specific identifiers.
-5. `integrations/` - Self-contained Antigravity plugin (Sidecar pane + lean non-eager MCP server) and Python/YAML regression SDK.
-6. `ui-web/` & `desktop-tauri/` - Shared TypeScript Web UI with polymorphic `<VideoSurface>` (WebCodecs / fMP4 / MJPEG fallback), served identically in the standalone Tauri v2 desktop app, Antigravity Sidecar, and browser.
+5. `integrations/` - Self-contained Antigravity plugin (lean 12-tool non-eager MCP server + `uniodeck` skill, no embedded Sidecar) and Python/YAML regression SDK.
+6. `ui-web/` & `desktop-tauri/` - Shared TypeScript Web UI with polymorphic `<VideoSurface>` (WebCodecs / fMP4 / MJPEG fallback), served identically in the standalone Tauri v2 desktop app (`uniodeck-desktop`, `--live-dev` by default with `--offline` fallback) and browser (`uniodeck ui`).
 
 ## License
 

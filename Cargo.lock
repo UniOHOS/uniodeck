@@ -2842,6 +2842,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uniodeck-adapters",
  "uniodeck-core",
  "uniodeck-daemon",
 ]

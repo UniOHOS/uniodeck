@@ -36,8 +36,10 @@ pub async fn run(ctx: &CliContext, args: TakeoverArgs) -> Result<String> {
     match args.action {
         TakeoverAction::Status { device_id } => {
             let val = ctx.status_snapshot(&device_id, true).await?;
+            let live_read = val["live_read"].as_bool().unwrap_or(false);
             let text = format!(
-                "live_read=false device={} gate_state={} active_atomic_ops={}",
+                "live_read={} device={} gate_state={} active_atomic_ops={}",
+                live_read,
                 device_id,
                 val["gate_state"].as_str().unwrap_or("-"),
                 val["active_atomic_ops"]

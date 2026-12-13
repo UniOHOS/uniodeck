@@ -103,19 +103,39 @@ impl CliContext {
             bail!("Expected a single device ID and explicit --caller-session-id");
         }
         let endpoint = if takeover { "takeover" } else { "status" };
+        let info = self.load_daemon()?;
+        let is_live_dev = self
+            .get_health(&info)
+            .await
+            .ok()
+            .and_then(|h| {
+                h.get("profile")
+                    .and_then(Value::as_str)
+                    .map(|p| p == "live-dev-v2")
+            })
+            .unwrap_or(false);
         let mut value = self
-            .get_json(
+            .request_json(
+                &info,
+                Method::GET,
                 &format!("/api/v1/devices/{}/{endpoint}", encode_segment(device)),
                 &[],
+                None,
+                false,
             )
             .await?;
         if !uniodeck_core::outcome::snapshot_ok(&value, device, takeover) {
             bail!("Missing or inconsistent device snapshot");
         }
+        let effective_live = if is_live_dev {
+            value["live_read"].as_bool().unwrap_or(false)
+        } else {
+            false
+        };
         if let Some(dev) = value.get_mut("device") {
-            dev["live_read"] = Value::Bool(false);
+            dev["live_read"] = Value::Bool(effective_live);
         }
-        value["live_read"] = Value::Bool(false);
+        value["live_read"] = Value::Bool(effective_live);
         Ok(value)
     }
 

@@ -17,6 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[rustfmt::skip]
 use uniodeck_core::{
     LeaseGate, LeaseGateManager, TokenConfig,
     lease_gate::managed::single_read::{

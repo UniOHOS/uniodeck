@@ -102,6 +102,7 @@ const ZH_CN = {
   'takeover.desc.idleControl': '自由操控模式已就绪，可直接使用触控与键鼠操作设备。',
   'takeover.desc.idleSpectator': '当前为只读旁观模式，已禁用触控、键盘与文本输入。',
   'takeover.desc.aiActive': 'AI 正在自动执行任务，画面当前只读；点击「一键接管控制」可立即介入。',
+  'takeover.desc.heldByOtherSpectator': '外部台账当前由其他会话 ({holder}) 持锁，已自动进入只读旁观模式；如需手动操作，请点击「一键接管控制」。',
   'takeover.desc.draining': '正在等待当前原子操作到达安全边界，完成后自动解锁人工控制...',
   'takeover.desc.humanControl': '人工接管中（AI 请求已暂停返回 HTTP 423），完成后点击「交还给 AI」。',
   'takeover.desc.humanSpectator': '其他控制端正在人工接管设备，当前旁观视图保持只读。',
@@ -353,6 +354,7 @@ const ZH_CN = {
   'verdict.WARN': '警告',
   'verdict.INCONCLUSIVE': '证据不足',
   'app.offline': '离线模拟 | 仅快照',
+  'app.liveDev': '实机开发 | 实时观测',
   'app.snapshotUnavailable': '快照不可用，请核对模拟服务与当前会话标识',
   'verdict.REGRESSION': '退化',
 
@@ -517,6 +519,8 @@ const EN: Record<TranslationKey, string> = {
     'Read-only spectator session active. All pointer, keyboard, and text inputs are disabled.',
   'takeover.desc.aiActive':
     'Autonomous task in progress. Live view is read-only until you click Take Over Control.',
+  'takeover.desc.heldByOtherSpectator':
+    'Locked by another session ({holder}) in external registry. Read-only spectator mode active; click "Take Over Control" to intervene.',
   'takeover.desc.draining':
     'Waiting for in-flight atomic device transaction to reach a safe boundary before unlocking human input...',
   'takeover.desc.humanControl':
@@ -769,6 +773,7 @@ const EN: Record<TranslationKey, string> = {
   'verdict.WARN': 'WARN',
   'verdict.INCONCLUSIVE': 'INCONCLUSIVE',
   'app.offline': 'Offline simulation | snapshots only',
+  'app.liveDev': 'Live dev | real-time',
   'app.snapshotUnavailable': 'Snapshot unavailable. Check the simulator and current session ID.',
   'verdict.REGRESSION': 'REGRESSION',
 

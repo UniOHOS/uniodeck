@@ -1,9 +1,14 @@
-# UnioDeck Local Daemon Control-Plane API Specification (v1.1)
+# UnioDeck Local Daemon Control-Plane API Specification (v1.2)
 
-## 1. Runtime State & Scoped Authentication
+## 1. Runtime State, Profiles & Scoped Authentication
 
+*   **Explicit Runtime Profiles** (bare `uniodeckd` with no mode flag ALWAYS refuses startup):
+    *   `offline-simulation-v2` (`--offline-workbench` or `--sim-device <id>`): Pure in-memory simulation; zero physical discovery, zero `hdc`/`fastboot`/serial execution; `GET /api/v1/health` returns `{"ok": true, "version": "0.1.0", "profile": "offline-simulation-v2"}`; all device snapshots carry `simulated: true` and `live_read: false`; wildcard `"*"` enumeration is rejected.
+    *   `live-dev-v2` (`--live-dev` with optional `--registry-path`, `--device-lock-path`, `--idle-exit-secs`): Physical development control plane with controlled discovery (`discovery.rs`), live `DeviceShellExecutor::Hdc`/agent/telemetry pipelines, read-only `RegistryWatcher`, and non-intrusive `/proc/locks` collaborative flock inspection; `GET /api/v1/health` returns `{"ok": true, "profile": "live-dev-v2", "mode": "live-dev", "version": "0.1.0"}`; physical devices report `simulated: false` and `live_read: true`; supports desktop human local identity (`desktop:human-<pid>`), hold-lock `uniodeck-mcp` on-demand autostart with idle-exit watchdog cleanup, and authorized device enumeration.
 *   State directory override: `UNIODECK_STATE_DIR` (default: `$HOME/.local/state/uniodeck`).
 *   Large temporary directory override: `UNIODECK_TMP_DIR` (default: `$UNIODECK_STATE_DIR/tmp`; NEVER `/tmp` or `/dev/shm`).
+*   External registry override: `UNIODECK_REGISTRY_PATH` (read-only `O_RDONLY | O_NOFOLLOW` `SESSION-REGISTRY.md` path).
+*   External advisory lock override: `UNIODECK_DEVICE_LOCK_PATH` (read-only `/proc/locks` target flock file).
 *   Runtime file: `$UNIODECK_STATE_DIR/daemon.json` (`0600` file inside `0700` directory):
     ```json
     {
@@ -16,38 +21,38 @@
     }
     ```
 *   **Role Enforcement**:
-    *   `human_token`: Offline human controls including takeover and handback. Never grants physical access.
-    *   `agent_token`: Used by `uniodeck-mcp` and `python-sdk`; mutation endpoints require `X-UnioDeck-Caller: <session_id>` and are strictly gated by `LeaseGate` + read-only `ExternalLeaseProvider`.
+    *   `human_token`: Human interactive controls including takeover, handback, and force-unlock (in `offline-simulation-v2` applies only to simulated devices; in `live-dev-v2` uses local identity such as `desktop:human-<pid>`).
+    *   `agent_token`: Used by `uniodeck-mcp` and `python-sdk`; mutation endpoints require `X-UnioDeck-Caller: <session_id>` and are strictly gated by `LeaseGate` + read-only `ExternalLeaseProvider` + read-only `/proc/locks` flock conflict detection.
 *   **HTTP Error Format** (`application/json`):
     ```json
     { "code": "ERR_PAUSED_BY_HUMAN_TAKEOVER", "message": "Human takeover active", "retryable": true }
     ```
     *   `401 Unauthorized`: Invalid or missing Bearer token, or missing/ambiguous caller on a targeted status GET.
-    *   `403 Forbidden`: `agent_token` attempting human-only endpoint or external lease held by another session (`ERR_LEASE_HELD_BY_OTHER`).
+    *   `403 Forbidden`: `agent_token` attempting human-only endpoint, external lease held by another session or parse error (`ERR_LEASE_HELD_BY_OTHER`), or unsynchronized OS advisory flock held while registry is `IDLE` (`ERR_EXTERNAL_FLOCK_CONFLICT`).
     *   `423 Locked`: AI mutation blocked by `LeaseGate` (`ERR_PAUSED_BY_HUMAN_TAKEOVER` or `ERR_DRAINING_ATOMIC`).
 
 ## 2. HTTP REST Endpoints (`/api/v1`)
 
-*   `GET /api/v1/health` (unauthenticated loopback liveness: `{"ok": true, "version": "0.1.0"}`)
-*   `GET /api/v1/devices` -> isolated snapshots only, no discovery or refresh, list of simulated devices (`device_id`, `alias`, `adapter`, `substate`, `transport`, `capabilities`, `lease_state`)
-*   `GET /api/v1/devices/{id}/status` -> single simulated device detail + telemetry snapshot with `live_read=false`
-*   `POST /api/v1/devices/{id}/capture` -> `{ "display_id": 0, "include_ui_tree": false }` -> `{ "image_path": "...", "ui_tree_path": null, "width": 1440, "height": 3200, "privacy_blanked": false, "visual_anomaly": null }`
+*   `GET /api/v1/health` (unauthenticated loopback liveness; returns `"profile": "offline-simulation-v2"` or `"profile": "live-dev-v2", "mode": "live-dev"`)
+*   `GET /api/v1/devices` -> in `offline-simulation-v2`: isolated snapshots only (`live_read=false`); in `live-dev-v2` (with valid caller/Bearer): live device list with per-device `simulated`/`live_read` status
+*   `GET /api/v1/devices/{id}/status` -> single device detail + telemetry snapshot (`live_read=false` in `offline-simulation-v2`; `live_read=true` for connected physical targets in `live-dev-v2`)
+*   `POST /api/v1/devices/{id}/capture` -> `{ "display_id": 0, "include_ui_tree": false }` -> `{ "image_path": "...", "ui_tree_path": null, "width": <pixel_w>, "height": <pixel_h>, "privacy_blanked": false, "visual_anomaly": null }` (when `privacy_blanked=true`, on-disk PNG IHDR dimensions MUST match `width`/`height`)
 *   `GET /api/v1/devices/{id}/ui-tree` -> `{ "summary": {...}, "full_json_path": "..." }`
 *   `POST /api/v1/devices/{id}/ui-act` (`LeaseGate`-gated) -> `{ "action": "tap|double_tap|long_press|swipe|key|utf8_text|clipboard_get|clipboard_set|wait_element", ... }`
 *   `POST /api/v1/devices/{id}/shell` (`LeaseGate`-gated) -> `{ "command": "...", "timeout_ms": 15000 }` -> `{ "exit_code": 0, "stdout_summary": "...", "stderr_summary": "...", "full_output_path": "..." }`
 *   `GET /api/v1/devices/{id}/logs` -> query params `sources`, `since_ms`, `until_ms`, `min_level`, `keyword`, `limit` -> `{ "count": N, "entries": [...], "spill_path": "..." }`
-*   `POST /api/v1/devices/{id}/forensic-bundle` -> `{ "window_sec": 60, "reason": "..." }` -> `{ "bundle_id": "...", "bundle_dir": "...", "summary_path": "...", "shareable_dir": "...", "raw_private_dir": "...", "sha256sums_path": "..." }`
+*   `POST /api/v1/devices/{id}/forensic-bundle` -> `{ "window_sec": 60, "reason": "..." }` -> `{ "bundle_id": "...", "bundle_dir": "...", "summary_path": "...", "shareable_dir": "...", "raw_private_dir": "...", "sha256sums_path": "...", "ring_empty_reason"?: "..." }`
 *   `POST /api/v1/devices/{id}/lifecycle` (`LeaseGate` atomic-gated) -> `{ "op": "flash_validate|flash_exec|reboot|wait_substate|stage1_read|stage1_exec|ms_bind|power_guard", ... }`
 *   `POST /api/v1/devices/{id}/takeover` (`human_token` only) -> transitions `LeaseGate` to `DRAINING_ATOMIC` / `HUMAN_OWNED`
 *   `POST /api/v1/devices/{id}/handback` (`human_token` only) -> `{ "note": "..." }` -> returns `HumanInterventionSummary`
-*   `GET /api/v1/devices/{id}/takeover` -> `{ "device_id": "...", "live_read": false, "gate_state": "STANDALONE_IDLE|AI_ACTIVE|DRAINING_ATOMIC|HUMAN_OWNED", "external_lease": {...}, "last_summary": {...} }`
+*   `GET /api/v1/devices/{id}/takeover` -> `{ "device_id": "...", "live_read": <bool>, "gate_state": "STANDALONE_IDLE|AI_ACTIVE|DRAINING_ATOMIC|HUMAN_OWNED", "external_lease": {...}, "external_flock"?: {...}, "last_summary": {...} }`
 *   `POST /api/v1/devices/{id}/regression` -> runs YAML suite, persists run in SQLite WAL
-*   `GET /api/v1/baselines/diff` -> query `device_id`, `baseline_build`, `candidate_build` -> structured diff & verdict (`PASS|WARN|REGRESSION`)
+*   `GET /api/v1/baselines/diff` -> query `device_id`, `baseline_build`, `candidate_build` -> structured diff & verdict (`PASS|WARN|REGRESSION|INCONCLUSIVE`)
 *   `GET /api/v1/hil/status` & `POST /api/v1/hil/control` -> `{ "op": "set_usb_route|set_pd_profile|read_power|emergency_cutoff", ... }`
 
 ## 3. WebSocket Endpoint (`/ws/v1/devices/{id}`)
 
-*   **Origin Validation**: Strict exact match against `http://127.0.0.1:<daemon_port>`, `http://localhost:<daemon_port>`, `tauri://localhost`, `http://tauri.localhost`, or `http://127.0.0.1:<sidecar_port>` (registered by Antigravity Sidecar env). Arbitrary loopback ports are rejected.
+*   **Origin Validation**: Strict exact match against `http://127.0.0.1:<daemon_port>`, `http://localhost:<daemon_port>`, `tauri://localhost`, `http://tauri.localhost`, or legacy explicit local UI port origins. Arbitrary loopback ports are rejected.
 *   **First-Frame Authentication (2-second timeout)**: Because standard browser WebSockets cannot set `Authorization` headers, the client MUST send an auth JSON frame within `2000 ms` of open:
     ```json
     { "type": "auth", "token": "<human_token|agent_token>", "role": "control|spectator", "codecs": ["webcodecs-h264", "mse-fmp4-h264", "mjpeg"] }
@@ -56,7 +61,7 @@
     ```json
     { "type": "auth_ok", "negotiated_video": "raw-nal|fmp4-lowlatency|mjpeg-delta", "gate_state": "...", "capabilities": {...} }
     ```
-    *   Standalone browser bootstrap: `uniodeck --caller-session-id "$UNIODECK_CALLER_SESSION_ID" ui` requires a qualified session and prints `http://127.0.0.1:<port>/#token=<human_token>&caller=<percent_encoded_session>`; `ui-web` reads `window.location.hash` on load, stores token strictly in memory, and immediately clears the URL hash via `history.replaceState`.
+    *   Standalone browser & desktop UI: `uniodeck --caller-session-id "$UNIODECK_CALLER_SESSION_ID" ui` (or standalone `uniodeck-desktop`, which defaults to `desktop:human-<pid>` in `live-dev-v2`) prints/loads `http://127.0.0.1:<port>/#token=<human_token>&caller=<percent_encoded_session>`; `ui-web` reads `window.location.hash` on load, stores token strictly in memory, and immediately clears the URL hash via `history.replaceState`.
 *   **WebSocket Multiplexing**:
     *   Text frames: JSON control/status/telemetry/log/takeover notifications.
     *   Binary frames: Exact 16-byte `mux-frame-v1` header + payload for video (`CH_VIDEO_PRIMARY`, `CH_VIDEO_SECONDARY`), audio (`CH_AUDIO`), and input (`CH_INPUT`).
@@ -143,7 +148,7 @@ Registrar declarations outside the one structured registrar field invalidate the
 
 ### Selecting an offline snapshot in the workbench
 
-Desktop and sidecar reuse requires a healthy offline-simulation-v2 profile. A live PID with unavailable or incompatible health blocks automatic replacement. Resolve the conflicting process separately. Set UNIODECK_CALLER_SESSION_ID to the current full namespace:session before launching. For CLI devices status, recovery status, takeover status and ui, supply --caller-session-id explicitly. A caller declaration alone carries no grant.
+Desktop and standalone UI bootstrap require an explicit expected profile (`offline-simulation-v2` when offline, or `live-dev-v2` by default for `--live-dev`). A live PID with unavailable or incompatible health blocks automatic replacement. Resolve the conflicting process separately. Set UNIODECK_CALLER_SESSION_ID to the current full namespace:session before launching (or rely on `desktop:human-<pid>` for local human desktop sessions in `live-dev-v2`). For CLI devices status, recovery status, takeover status and ui, supply --caller-session-id explicitly. A caller declaration alone carries no grant.
 
 Only initial bootstrap can default to the first valid device. Refresh retains the selected ID even if list order changes. An empty, denied, malformed or duplicate list, or loss of that ID, clears the workbench and requires explicit bootstrap. Select other listed devices explicitly. A WS device_status requires device.device_id, device.lease_state and device.substate. The outer ID is optional on this device-bound stream. Duplicated IDs, states and telemetry must agree. Never embed a device copy in takeover. A partial gate event may omit external_lease or gate_state but cannot omit both. Snapshots cannot claim live_read=true.
 

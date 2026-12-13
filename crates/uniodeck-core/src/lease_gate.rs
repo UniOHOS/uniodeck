@@ -3,6 +3,7 @@
 //! [`HumanInterventionSummary`].
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use uniodeck_adapters::{ExternalLeaseProvider, ExternalLeaseSnapshot, ExternalLeaseState};
 
+use crate::external_flock::{ExternalFlockSnapshot, inspect_external_flock};
 use crate::redactor::Redactor;
 
 pub mod config;
@@ -183,6 +185,12 @@ pub enum LeaseGateError {
 
     #[error("device is not currently in HUMAN_OWNED state")]
     NotHumanOwned,
+
+    #[error("external collaborative flock conflict (pids={holder_pids:?}): {reason}")]
+    ExternalFlockConflict {
+        holder_pids: Vec<u32>,
+        reason: String,
+    },
 }
 
 impl LeaseGateError {
@@ -193,7 +201,8 @@ impl LeaseGateError {
             Self::Unauthorized => 401,
             Self::HumanTokenRequired
             | Self::MissingCallerSessionId
-            | Self::LeaseHeldByOther { .. } => 403,
+            | Self::LeaseHeldByOther { .. }
+            | Self::ExternalFlockConflict { .. } => 403,
             Self::PausedByHumanTakeover | Self::DrainingAtomic { .. } => 423,
             Self::DrainTimeout { .. } => 504,
             Self::NotHumanOwned => 409,
@@ -212,6 +221,7 @@ impl LeaseGateError {
             Self::DrainingAtomic { .. } => "ERR_DRAINING_ATOMIC",
             Self::DrainTimeout { .. } => "ERR_DRAIN_TIMEOUT",
             Self::NotHumanOwned => "ERR_NOT_HUMAN_OWNED",
+            Self::ExternalFlockConflict { .. } => "ERR_EXTERNAL_FLOCK_CONFLICT",
         }
     }
 
@@ -221,6 +231,7 @@ impl LeaseGateError {
         matches!(
             self,
             Self::LeaseHeldByOther { .. }
+                | Self::ExternalFlockConflict { .. }
                 | Self::PausedByHumanTakeover
                 | Self::DrainingAtomic { .. }
                 | Self::DrainTimeout { .. }
@@ -268,6 +279,8 @@ pub struct LeaseGateStatus {
     pub gate_state: LeaseGateState,
     pub active_atomic_ops: usize,
     pub external_lease: ExternalLeaseSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_flock: Option<ExternalFlockSnapshot>,
     pub last_summary: Option<HumanInterventionSummary>,
 }
 
@@ -449,6 +462,8 @@ pub struct LeaseGate {
     authority: Option<Arc<dyn managed::Authority>>,
     tokens: TokenConfig,
     external_lease: Arc<dyn ExternalLeaseProvider>,
+    external_lock_path: Option<PathBuf>,
+    strict_external_flock_for_self: bool,
     inner: Arc<Mutex<GateInner>>,
     drain_notify: Arc<Notify>,
 }
@@ -491,6 +506,8 @@ impl LeaseGate {
             authority: None,
             tokens,
             external_lease,
+            external_lock_path: None,
+            strict_external_flock_for_self: false,
             inner: Arc::new(Mutex::new(GateInner {
                 managed: false,
                 pause_epoch: 0,
@@ -506,6 +523,18 @@ impl LeaseGate {
             })),
             drain_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Attaches an optional external advisory flock path inspected strictly read-only via `/proc/locks`.
+    #[must_use]
+    pub fn with_external_lock(
+        mut self,
+        external_lock_path: Option<PathBuf>,
+        strict_for_self: bool,
+    ) -> Self {
+        self.external_lock_path = external_lock_path.filter(|p| !p.as_os_str().is_empty());
+        self.strict_external_flock_for_self = strict_for_self;
+        self
     }
 
     /// Returns the device identifier managed by this gate.
@@ -968,6 +997,13 @@ impl LeaseGate {
                 },
             }
         };
+        let external_flock = if self.inner.lock().managed {
+            None
+        } else {
+            self.external_lock_path
+                .as_deref()
+                .map(|p| inspect_external_flock(Some(p)))
+        };
         let mut guard = self.inner.lock();
         let _ = guard.maybe_expire_human_ws();
         LeaseGateStatus {
@@ -975,6 +1011,7 @@ impl LeaseGate {
             gate_state: guard.state,
             active_atomic_ops: guard.active_atomic_ops.len(),
             external_lease,
+            external_flock,
             last_summary: guard.last_summary.clone(),
         }
     }
@@ -1031,8 +1068,46 @@ impl LeaseGate {
                 reason: format!("external lease provider error (fail-closed): {err}"),
             })?;
 
+        let flock_snap = self
+            .external_lock_path
+            .as_deref()
+            .map(|p| inspect_external_flock(Some(p)));
+
         match ext.state {
-            ExternalLeaseState::Unlocked | ExternalLeaseState::HeldBySelf => Ok(()),
+            ExternalLeaseState::Unlocked => {
+                if let Some(flock) = flock_snap
+                    && (flock.locked || flock.error.is_some())
+                {
+                    let reason = flock.error.unwrap_or_else(|| {
+                        format!(
+                            "registry is IDLE while external advisory flock is held by pids {:?}",
+                            flock.holder_pids
+                        )
+                    });
+                    return Err(LeaseGateError::ExternalFlockConflict {
+                        holder_pids: flock.holder_pids,
+                        reason,
+                    });
+                }
+                Ok(())
+            }
+            ExternalLeaseState::HeldBySelf => {
+                if let Some(flock) = flock_snap {
+                    if let Some(err_msg) = flock.error {
+                        return Err(LeaseGateError::ExternalFlockConflict {
+                            holder_pids: flock.holder_pids,
+                            reason: err_msg,
+                        });
+                    }
+                    if self.strict_external_flock_for_self && !flock.locked {
+                        return Err(LeaseGateError::ExternalFlockConflict {
+                            holder_pids: Vec::new(),
+                            reason: "strict external flock enforcement: HeldBySelf requires an active external flock".to_owned(),
+                        });
+                    }
+                }
+                Ok(())
+            }
             ExternalLeaseState::HeldByOther => Err(LeaseGateError::LeaseHeldByOther {
                 holder_id: ext.holder_id,
                 reason: ext
@@ -1056,6 +1131,8 @@ pub struct LeaseGateManager {
     tokens: TokenConfig,
     external_lease: Arc<dyn ExternalLeaseProvider>,
     config: LeaseGateConfig,
+    external_lock_path: Option<PathBuf>,
+    strict_external_flock_for_self: bool,
     gates: RwLock<HashMap<String, Arc<LeaseGate>>>,
 }
 
@@ -1073,6 +1150,8 @@ impl LeaseGateManager {
             external_lease,
             config,
             mode: LeaseMode::Managed,
+            external_lock_path: None,
+            strict_external_flock_for_self: false,
             gates: RwLock::new(HashMap::new()),
         }
     }
@@ -1090,6 +1169,18 @@ impl LeaseGateManager {
         }
     }
 
+    /// Attaches an optional external advisory flock path inspected read-only on authorization and status checks.
+    #[must_use]
+    pub fn with_external_lock(
+        mut self,
+        external_lock_path: Option<PathBuf>,
+        strict_for_self: bool,
+    ) -> Self {
+        self.external_lock_path = external_lock_path.filter(|p| !p.as_os_str().is_empty());
+        self.strict_external_flock_for_self = strict_for_self;
+        self
+    }
+
     /// Returns the [`LeaseGate`] for `device_id`, initializing a fresh `StandaloneIdle` gate if absent.
     #[must_use]
     pub fn gate_for(&self, device_id: &str) -> Arc<LeaseGate> {
@@ -1103,6 +1194,10 @@ impl LeaseGateManager {
                 self.tokens.clone(),
                 Arc::clone(&self.external_lease),
                 self.config,
+            )
+            .with_external_lock(
+                self.external_lock_path.clone(),
+                self.strict_external_flock_for_self,
             );
             gate.inner.lock().managed = self.mode == LeaseMode::Managed;
             Arc::new(gate)
@@ -1559,5 +1654,122 @@ mod g6_regression {
             }
         }
         assert_eq!(touches, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn collaborative_flock_gate_blocks_idle_conflict_and_reports_pids_on_held_by_self() {
+        use crate::registry_watcher::FileRegistryLeaseProvider;
+        use crate::test_support::test_state_subdir;
+        use std::fs;
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let dir = test_state_subdir("lease_gate_flock");
+        let reg_path = dir.path().join("SESSION-REGISTRY.md");
+        let lock_path = dir.path().join("collab.lock");
+        fs::write(&lock_path, b"").unwrap();
+        fs::write(&reg_path, include_str!("../tests/fixtures/kettu_idle.md")).unwrap();
+
+        let py_script = r#"
+import fcntl, sys
+f = open(sys.argv[1], "r+")
+fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+print("LOCKED", flush=True)
+sys.stdin.read()
+"#;
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(py_script)
+            .arg(&lock_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn flock child");
+        let child_pid = child.id();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read LOCKED");
+        assert_eq!(line.trim(), "LOCKED");
+
+        let tokens = TokenConfig::new("h_tok", "a_tok");
+        let mgr = LeaseGateManager::isolated(
+            tokens.clone(),
+            Arc::new(FileRegistryLeaseProvider::new(&reg_path)),
+            LeaseGateConfig::default(),
+        )
+        .with_external_lock(Some(lock_path.clone()), false);
+        let gate = mgr.gate_for("dev-flock");
+
+        let self_caller = CallerAuth::Agent {
+            token: tokens.agent_token.clone(),
+            caller_session_id: "kettu:11111111-2222-4333-8444-555555555555".to_owned(),
+        };
+
+        // 1. IDLE registry + active external flock MUST Fail-Closed with ERR_EXTERNAL_FLOCK_CONFLICT.
+        let err = gate.authorize_mutation(&self_caller).await.unwrap_err();
+        assert_eq!(err.http_status(), 403);
+        assert_eq!(err.error_code(), "ERR_EXTERNAL_FLOCK_CONFLICT");
+        match err {
+            LeaseGateError::ExternalFlockConflict { holder_pids, .. } => {
+                assert!(holder_pids.contains(&child_pid));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // 2. HeldBySelf + active flock allows mutation and records holder_pids in status().
+        fs::write(
+            &reg_path,
+            include_str!("../tests/fixtures/kettu_live_lock.md"),
+        )
+        .unwrap();
+        gate.authorize_mutation(&self_caller).await.unwrap();
+        let st = gate
+            .status("kettu:11111111-2222-4333-8444-555555555555")
+            .await;
+        let flock_st = st.external_flock.expect("external_flock status");
+        assert!(flock_st.locked);
+        assert!(flock_st.holder_pids.contains(&child_pid));
+
+        // 3. HeldByOther MUST still block with ERR_LEASE_HELD_BY_OTHER even when flock is held.
+        let other_caller = CallerAuth::Agent {
+            token: tokens.agent_token.clone(),
+            caller_session_id: "kettu:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned(),
+        };
+        let err_other = gate.authorize_mutation(&other_caller).await.unwrap_err();
+        assert_eq!(err_other.error_code(), "ERR_LEASE_HELD_BY_OTHER");
+
+        // 4. ParseErrorFailClosed MUST still block with ERR_LEASE_HELD_BY_OTHER.
+        fs::write(
+            &reg_path,
+            include_str!("../tests/fixtures/kettu_corrupt.md"),
+        )
+        .unwrap();
+        let err_parse = gate.authorize_mutation(&self_caller).await.unwrap_err();
+        assert_eq!(err_parse.error_code(), "ERR_LEASE_HELD_BY_OTHER");
+
+        // 5. Strict HeldBySelf validation: after flock releases, non-strict passes while strict blocks.
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        fs::write(
+            &reg_path,
+            include_str!("../tests/fixtures/kettu_live_lock.md"),
+        )
+        .unwrap();
+        gate.authorize_mutation(&self_caller).await.unwrap();
+
+        let strict_gate = LeaseGateManager::isolated(
+            tokens,
+            Arc::new(FileRegistryLeaseProvider::new(&reg_path)),
+            LeaseGateConfig::default(),
+        )
+        .with_external_lock(Some(lock_path), true)
+        .gate_for("dev-flock-strict");
+        let strict_err = strict_gate
+            .authorize_mutation(&self_caller)
+            .await
+            .unwrap_err();
+        assert_eq!(strict_err.error_code(), "ERR_EXTERNAL_FLOCK_CONFLICT");
     }
 }
