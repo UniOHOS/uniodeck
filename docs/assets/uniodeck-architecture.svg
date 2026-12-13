@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 1200 640" width="1200" height="640">
+  <title>UnioDeck Six-Layer Unidirectional Architecture</title>
+  <rect x="0" y="0" width="1200" height="640" rx="20" fill="#090D16"/>
+  <rect x="1.5" y="1.5" width="1197" height="637" rx="19" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <rect x="28" y="18" width="1144" height="64" rx="12" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="42" y="30" width="40" height="40" rx="9" fill="#090D16" stroke="#243247" stroke-width="1.5"/>
+  <circle cx="62" cy="47.2" r="7.5" fill="none" stroke="#FFFFFF" stroke-width="2.8"/>
+  <path d="M 72.0 54.5 A 12.3 12.3 0 0 1 52.0 54.5" fill="none" stroke="#0A59F7" stroke-width="2.8" stroke-linecap="round"/>
+  <text x="96.0" y="46.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="18.0" font-weight="700" text-anchor="start" fill="#FFFFFF">UnioDeck Six-Layer Unidirectional Architecture</text>
+  <text x="96.0" y="66.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.5" font-weight="400" text-anchor="start" fill="#94A3B8">127.0.0.1 loopback control plane | 13-substate lifecycle FSM | Apache-2.0</text>
+  <rect x="734" y="34" width="210" height="32" rx="16" fill="#1E1608" stroke="#D97706" stroke-width="1.5"/>
+  <text x="839.0" y="54.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.2" font-weight="700" text-anchor="middle" fill="#FBBF24">offline-simulation-v2</text>
+  <rect x="956" y="34" width="200" height="32" rx="16" fill="#081C44" stroke="#0A59F7" stroke-width="1.8"/>
+  <text x="1056.0" y="54.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.2" font-weight="700" text-anchor="middle" fill="#60A5FA">live-dev-v2 (--live-dev)</text>
+  <rect x="28" y="98.0" width="706" height="50" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.4"/>
+  <rect x="40" y="107.0" width="36" height="32" rx="7" fill="#162033" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="58.0" y="127.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L1</text>
+  <text x="88.0" y="127.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">protocol/</text>
+  <line x1="274" y1="109.0" x2="274" y2="137.0" stroke="#243247" stroke-width="1.2"/>
+  <text x="288.0" y="127.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">16B mux header | Ch0 nanopb/prost | Ch1..Ch6 &amp; vectors</text>
+  <rect x="28" y="159.0" width="706" height="50" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.4"/>
+  <rect x="40" y="168.0" width="36" height="32" rx="7" fill="#162033" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="58.0" y="188.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L2</text>
+  <text x="88.0" y="188.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">device-agent/</text>
+  <line x1="274" y1="170.0" x2="274" y2="198.0" stroke="#243247" stroke-width="1.2"/>
+  <text x="288.0" y="188.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">Pure C11 OHOS musl PIE | Noise_IK | Privacy Blanker</text>
+  <rect x="28" y="220.0" width="706" height="50" rx="10" fill="#0C1A38" stroke="#0A59F7" stroke-width="2.2"/>
+  <rect x="40" y="229.0" width="36" height="32" rx="7" fill="#0A59F7" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="58.0" y="249.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L3</text>
+  <text x="88.0" y="249.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">crates/ (uniodeckd)</text>
+  <line x1="274" y1="231.0" x2="274" y2="259.0" stroke="#243247" stroke-width="1.2"/>
+  <text x="288.0" y="249.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#E2E8F0">127.0.0.1 daemon | LeaseGate &amp; SQLite | CLI &amp; MCP</text>
+  <rect x="28" y="281.0" width="706" height="50" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.4"/>
+  <rect x="40" y="290.0" width="36" height="32" rx="7" fill="#162033" stroke="#2DD4BF" stroke-width="1.2"/>
+  <text x="58.0" y="310.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L4</text>
+  <text x="88.0" y="310.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">adapters/</text>
+  <line x1="274" y1="292.0" x2="274" y2="320.0" stroke="#243247" stroke-width="1.2"/>
+  <text x="288.0" y="310.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">Zero-hardcoding trait | generic-ohos | pluggable HIL</text>
+  <rect x="28" y="342.0" width="706" height="50" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.4"/>
+  <rect x="40" y="351.0" width="36" height="32" rx="7" fill="#162033" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="58.0" y="371.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L5</text>
+  <text x="88.0" y="371.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">integrations/</text>
+  <line x1="274" y1="353.0" x2="274" y2="381.0" stroke="#243247" stroke-width="1.2"/>
+  <text x="288.0" y="371.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">12-tool non-eager MCP (zero Sidecar) | Python SDK</text>
+  <rect x="28" y="403.0" width="706" height="50" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.4"/>
+  <rect x="40" y="412.0" width="36" height="32" rx="7" fill="#162033" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="58.0" y="432.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L6</text>
+  <text x="88.0" y="432.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">ui-web/ &amp; desktop/</text>
+  <line x1="274" y1="414.0" x2="274" y2="442.0" stroke="#243247" stroke-width="1.2"/>
+  <text x="288.0" y="432.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">Polymorphic &lt;VideoSurface&gt; | Tauri v2 &amp; Browser UI</text>
+  <line x1="58.0" y1="149.4" x2="58.0" y2="154.4" stroke="#0A59F7" stroke-width="1.6"/>
+  <polygon points="55.0,153.4 61.0,153.4 58.0,157.6" fill="#0A59F7"/>
+  <line x1="58.0" y1="210.4" x2="58.0" y2="214.8" stroke="#0A59F7" stroke-width="1.6"/>
+  <polygon points="55.0,213.8 61.0,213.8 58.0,218.0" fill="#0A59F7"/>
+  <line x1="58.0" y1="272.0" x2="58.0" y2="276.4" stroke="#0A59F7" stroke-width="1.6"/>
+  <polygon points="55.0,275.4 61.0,275.4 58.0,279.6" fill="#0A59F7"/>
+  <line x1="58.0" y1="332.4" x2="58.0" y2="337.4" stroke="#0A59F7" stroke-width="1.6"/>
+  <polygon points="55.0,336.4 61.0,336.4 58.0,340.6" fill="#0A59F7"/>
+  <line x1="58.0" y1="393.4" x2="58.0" y2="398.4" stroke="#0A59F7" stroke-width="1.6"/>
+  <polygon points="55.0,397.4 61.0,397.4 58.0,401.6" fill="#0A59F7"/>
+  <rect x="750" y="98.0" width="422" height="111" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.5"/>
+  <rect x="750" y="110.0" width="4" height="87" rx="2" fill="#F59E0B"/>
+  <text x="766.0" y="121.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">Dual Runtime Profiles (/api/v1/health)</text>
+  <text x="766.0" y="141.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#FDE68A">offline-simulation-v2: --offline-workbench / --sim-device</text>
+  <text x="766.0" y="158.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">live_read=false; zero physical probe; rejects '*' enum</text>
+  <text x="766.0" y="176.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#93C5FD">live-dev-v2: --live-dev / desktop / hold-lock MCP</text>
+  <text x="766.0" y="193.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">live_read=true; auto idle-exit; bare launch rejected</text>
+  <rect x="750" y="220.0" width="422" height="111" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.5"/>
+  <rect x="750" y="232.0" width="4" height="87" rx="2" fill="#2DD4BF"/>
+  <text x="766.0" y="243.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">Read-Only Lease &amp; Atomic LeaseGate</text>
+  <text x="766.0" y="263.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#99F6E4">O_RDONLY | O_NOFOLLOW registry + /proc/locks probe</text>
+  <text x="766.0" y="280.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">Lock conflict fails closed: 403 ERR_EXTERNAL_FLOCK_CONFLICT</text>
+  <text x="766.0" y="298.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#E2E8F0">IDLE -&gt; AI_ACTIVE -&gt; DRAINING_ATOMIC -&gt; HUMAN_OWNED</text>
+  <text x="766.0" y="315.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">Observer read-only until explicit Take Over (AI gets 423)</text>
+  <rect x="750" y="342.0" width="422" height="111" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.5"/>
+  <rect x="750" y="354.0" width="4" height="87" rx="2" fill="#0A59F7"/>
+  <text x="766.0" y="365.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">60s GOP Ring Forensics &amp; 12-Tool MCP</text>
+  <text x="766.0" y="385.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#93C5FD">&lt;=96 MiB 60s H.264/H.265 ring -&gt; zero-reencode MP4</text>
+  <text x="766.0" y="402.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">Dual bundle: shareable/ (redacted) + raw_private/ + SHA256</text>
+  <text x="766.0" y="420.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#E2E8F0">12 non-eager tools (mcp_uniodeck_ctl_*, &lt;=32 chars)</text>
+  <text x="766.0" y="437.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">File-path outputs only; 17-field baseline diff</text>
+  <rect x="28" y="470" width="1144" height="152" rx="12" fill="#0C1322" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="46.0" y="494.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="13.0" font-weight="700" text-anchor="start" fill="#FFFFFF">End-to-End Multiplexed Data, Control &amp; Lease Flow</text>
+  <rect x="52.0" y="508" width="244" height="100" rx="9" fill="#111B2E" stroke="#2B3B55" stroke-width="1.4"/>
+  <text x="66.0" y="530.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.2" font-weight="700" text-anchor="start" fill="#FFFFFF">1. Target Device</text>
+  <line x1="66.0" y1="540" x2="282.0" y2="540" stroke="#243247" stroke-width="1"/>
+  <text x="66.0" y="558.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">Fastboot / Stage-1 / Recovery / OS</text>
+  <text x="66.0" y="575.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">USB hdc fport (SO_PEERCRED)</text>
+  <text x="66.0" y="592.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">Wi-Fi Noise_IK + Privacy Blank</text>
+  <line x1="300.0" y1="558.0" x2="326.0" y2="558.0" stroke="#0A59F7" stroke-width="2.2"/>
+  <polygon points="324.0,553.5 332.0,558.0 324.0,562.5" fill="#0A59F7"/>
+  <rect x="336.0" y="508" width="244" height="100" rx="9" fill="#0B1B3B" stroke="#0A59F7" stroke-width="2.0"/>
+  <text x="350.0" y="530.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.2" font-weight="700" text-anchor="start" fill="#FFFFFF">2. uniodeckd (127.0.0.1)</text>
+  <line x1="350.0" y1="540" x2="566.0" y2="540" stroke="#243247" stroke-width="1"/>
+  <text x="350.0" y="558.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">256-bit human &amp; agent tokens</text>
+  <text x="350.0" y="575.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">Ch0..Ch6 priority mux &amp; GOP ring</text>
+  <text x="350.0" y="592.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">LeaseGate + SQLite WAL + locks</text>
+  <line x1="584.0" y1="558.0" x2="610.0" y2="558.0" stroke="#0A59F7" stroke-width="2.2"/>
+  <polygon points="608.0,553.5 616.0,558.0 608.0,562.5" fill="#0A59F7"/>
+  <rect x="620.0" y="508" width="244" height="100" rx="9" fill="#111B2E" stroke="#2B3B55" stroke-width="1.4"/>
+  <text x="634.0" y="530.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.2" font-weight="700" text-anchor="start" fill="#FFFFFF">3. Human Workbench</text>
+  <line x1="634.0" y1="540" x2="850.0" y2="540" stroke="#243247" stroke-width="1"/>
+  <text x="634.0" y="558.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck-desktop (Tauri v2)</text>
+  <text x="634.0" y="575.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck ui (#token hash auth)</text>
+  <text x="634.0" y="592.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">120Hz &lt;VideoSurface&gt; + Take Over</text>
+  <line x1="868.0" y1="558.0" x2="894.0" y2="558.0" stroke="#0A59F7" stroke-width="2.2"/>
+  <polygon points="892.0,553.5 900.0,558.0 892.0,562.5" fill="#0A59F7"/>
+  <rect x="904.0" y="508" width="244" height="100" rx="9" fill="#111B2E" stroke="#2B3B55" stroke-width="1.4"/>
+  <text x="918.0" y="530.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.2" font-weight="700" text-anchor="start" fill="#FFFFFF">4. AI &amp; Automation</text>
+  <line x1="918.0" y1="540" x2="1134.0" y2="540" stroke="#243247" stroke-width="1"/>
+  <text x="918.0" y="558.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck-mcp (12 lean tools)</text>
+  <text x="918.0" y="575.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck CLI (13 subcommands)</text>
+  <text x="918.0" y="592.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">Python/YAML SDK + HIL traits</text>
+</svg>

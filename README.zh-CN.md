@@ -1,26 +1,166 @@
-# UnioDeck 鸿蒙全态测试台
+[English](./README.md) | **简体中文**
 
-UnioDeck 是一套面向 HarmonyOS NEXT / OpenHarmony 系统移植、底层驱动排障与日常回归验收的全生命周期设备操控、实时投屏、多源日志观测、60 秒零转码取证与自动化测试平台。
+# UnioDeck 鸿蒙全态测试与取证工作台
 
-*   英文说明：[README.md](./README.md)
-*   冻结协议与控制面规范目录：[protocol/spec/](./protocol/spec/)
+**面向 HarmonyOS NEXT / OpenHarmony 系统移植、底层驱动排障与跨版本回归验收的全生命周期主机侧平台**
 
-## 双模运行档案与安全边界（`offline-simulation-v2` 与 `live-dev-v2`）
+[![CI Status](https://img.shields.io/github/actions/workflow/status/UniOHOS/uniodeck/ci.yml?branch=main&label=CI&style=flat-square&color=0A59F7)](https://github.com/UniOHOS/uniodeck/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v0.2.0-0A59F7?style=flat-square)](https://github.com/UniOHOS/uniodeck/releases/tag/v0.2.0)
+[![License](https://img.shields.io/badge/License-Apache--2.0-0A59F7?style=flat-square)](./LICENSE)
+[![Docs Portal](https://img.shields.io/badge/Docs-中文文档-090D16?style=flat-square)](https://uniohos.github.io/docs/zh/tools/uniodeck)
 
-本仓提供两套清晰隔离的运行档案（由 `/api/v1/health` 的 `profile` 字段声明）：
+<p align="center">
+  <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck 六层单向依赖架构与双模控制面" />
+</p>
 
-1. **`offline-simulation-v2`（离线模拟档，默认测试与显式隔离模拟）**：显式执行 `uniodeckd --offline-workbench` 启动空工作台，`--sim-device demo` 注册带电池模型的隔离设备；`uniodeck-desktop --offline` 回退至本档。无参启动、单独指定端口或强行附带外部台账/锁路径都会拒绝启动；`live_read` 严格为 `false`，禁止 `"*"` 枚举、禁用物理发现，写操作与状态查询必须显式提供 `caller_session_id`（`命名空间:会话`）。
-2. **`live-dev-v2`（显式 `--live-dev` 实机开发档）**：通过 `uniodeckd --live-dev`、`uniodeck daemon start --live-dev`、`uniodeck-desktop` 默认启动或 `uniodeck-mcp` 持锁按需自启拉起。仅以 `O_RDONLY | O_NOFOLLOW` 方式监听 `SESSION-REGISTRY.md`（兼容 Kettu `conversation://<uuid>`）并只读探查 `/proc/locks` 协同锁（冲突返回 `403 ERR_EXTERNAL_FLOCK_CONFLICT`）；按真实连接态返回 `live_read=true`，支持持锁 `device_status(device_id="*")` 枚举及空闲自动退出清理（`--idle-exit-secs`）。
-3. **人机通道与身份边界**：浏览器通过 `uniodeck --caller-session-id "$UNIODECK_CALLER_SESSION_ID" ui` 获取带 `#token` 片段的链接（仅持有 `human_token`）；`uniodeck-desktop` 在 `live-dev-v2` 未显式设置环境变量时自动生成 `desktop:human-<pid>` 本地人类身份，外部台账处于 `held_by_other` 且 `gate_state != HUMAN_OWNED` 时默认只读旁观，点击「人工接管」后方启用人工操控。模拟回归与基线对比继续遵循 17 字段 SHA-256 承诺与证据不足判 `INCONCLUSIVE` 约束。
+**UnioDeck** 是一款纯源码交付、跨平台的主机侧设备测试与取证工作台，统一接管设备在 **Fastboot**、**Stage-1 早期救援串口**、**Recovery** 与 **HarmonyOS / OpenHarmony 运行态**之间的全生命周期通道。系统由单一本机回环守护进程（`uniodeckd`，严格绑定 `127.0.0.1`）统筹调度，对外同等交付独立原生 **Tauri v2 桌面端**（`uniodeck-desktop`）与 **浏览器工作台**（`uniodeck ui`），并内置 **12 工具低 Token MCP 服务**（`uniodeck-mcp`）、**13 子命令无头 CLI**（`uniodeck`）及 **Python/YAML 自动化回归 SDK**。
 
-## 六层架构与交付形态
+> **冻结协议规范与公仓边界**：16 字节帧复用（`mux-frame-v1`）、`Noise_IK` 传输加密（`noise-ik-v1`）、控制面接口（`daemon-api-v1`）与 12 工具 MCP 契约（`mcp-tools-v1`）均冻结于 [`protocol/spec/`](./protocol/spec/)。本公开仓仅包含纯源码、跨语言黄金测试向量与文档（零闭源固件镜像，核心层零特定机型硬编码）。
 
-系统由单一本机控制面守护进程（`uniodeckd`，仅监听 `127.0.0.1` 并启用 256-bit 随机令牌）统一接管设备在 Fastboot、Stage-1 早期串口、Recovery 与 HarmonyOS 运行态（USB / 加密 Wi-Fi）之间的全量通道，对外提供双端一致图形入口与无头工具链：
+---
 
-1. **独立原生桌面应用（Tauri v2 `uniodeck-desktop`）与浏览器工作台（`uniodeck ui`）**：零 Antigravity Sidecar 依赖，共享同一 `ui-web` 构建与多态 `<VideoSurface>`（兼容 Arch Linux `webkit2gtk-4.1` 与 WebCodecs），支持双模自动识别与实时切换。
-2. **低 Token MCP 工作区插件（`integrations/antigravity-plugin`）**：暴露 12 个粗粒度非 eager 语义工具（全名 `<= 32` 字符，大图与日志落盘返回路径），支持在外部台账严格 `HeldBySelf` 且协同锁无冲突时按需自启 `--live-dev` 守护进程。
-3. **无头 CLI 与 Python/YAML 自动化回归 SDK**：支持全态安全刷机校验、操作录播导出、低误报异常检测（含基线 `+delta` 与 0 秒息屏提示）、SQLite WAL 跨版本基线对比以及可插拔 HIL 硬件在环接口。
+## 1. 为什么选择 UnioDeck 与核心能力
 
-## 插件化设备适配边界
+| 核心能力 | 工程实现与安全保障 |
+| :--- | :--- |
+| **双模隔离安全面** | 通过 `/api/v1/health` 明确区分 **`offline-simulation-v2`**（`--offline-workbench` / `--sim-device` 离线仿真）与 **`live-dev-v2`**（`--live-dev` 实机开发）。无参裸启 `uniodeckd` 直接 Fail-Closed 拒绝运行。 |
+| **最高 120Hz 零拷贝多态投屏** | 固定 16 字节小端优先级复用头（`Ch0..Ch6`，按 `CH_CONTROL > CH_INPUT > CH_TELEMETRY > CH_AUDIO > CH_VIDEO_* > CH_LOGS` 严格出队），支持 USB `hdc fport`（校验 `SO_PEERCRED` `uid 0/2000`）与 `Noise_IK_25519_ChaChaPoly_BLAKE2b` 加密 Wi-Fi 热切换、设备源端 `FLAG_PRIVACY_BLANK` 零像素隐私遮蔽，以及前端多态 `<VideoSurface>`（WebCodecs / WebGL2 YUV / MSE fMP4 / MJPEG）。 |
+| **60 秒零转码 GOP 环形取证** | 内存 `<= 96 MiB` 压缩 H.264/H.265 GOP 环形缓冲可在 500ms 内无损封装标准 MP4，结合线性时间（零 ReDoS）18 类 PII 日志脱敏器，一键导出双目录取证包（脱敏 `redacted_shareable/` + `0700` `raw_private/` + 双重 `SHA256SUMS`）。 |
+| **只读租约与协同锁门控** | `RegistryWatcher`（`O_RDONLY \| O_NOFOLLOW`）配合只读 `/proc/locks` 协同 `flock` 探查驱动 4 态原子 `LeaseGate`（`STANDALONE_IDLE`、`AI_ACTIVE`、`DRAINING_ATOMIC`、`HUMAN_OWNED`），冲突返回 `403 ERR_EXTERNAL_FLOCK_CONFLICT`，人工接管期间 AI 写操作立即阻断并返回 `423`。 |
+| **12 工具低 Token 非 eager MCP** | 自包含工作区插件（`integrations/antigravity-plugin`）暴露 12 个粗粒度 `mcp_uniodeck_ctl_*` 工具（全名 `23..32` 字符 `<= 64` 上限），绝不回传 Base64 大图或未截断长日志（超过 `4096 B` 自动落盘返回路径），并支持持锁 `HeldBySelf` 时按需自启 `--live-dev` 与空闲自动退出。 |
+| **双端一致工作台与诚实基线** | 原生 Tauri v2 桌面端（`uniodeck-desktop`）与浏览器入口（`uniodeck ui`）共享 `@uniodeck/ui`（零 IDE Sidecar 依赖）；SQLite WAL 跨版本对比强制 17 字段 SHA-256 结果承诺，证据不足时严格判 `INCONCLUSIVE` 防误报。 |
 
-平台核心层（协议、设备端 C11 代理、宿主机控制面、三端共享前端与 Python/YAML SDK）保持零特定机型硬编码，所有机型专有适配规则均通过 `uniodeck-adapters` Trait 以独立可选适配器形式接入。
+---
+
+## 2. 六层单向架构与工作区布局
+
+UnioDeck 从底层线协议与 C11 设备端代理向上严格保持六层单向依赖，核心层与具体机型完全解耦：
+
+| 层级 | 目录 / Crate | 职责与核心组件 |
+| :---: | :--- | :--- |
+| **L1** | [`protocol/`](./protocol/) 与 `uniodeck-proto` | Protobuf v3 控制信封（`control.proto`）、`prost` / `nanopb` 生成代码、16 字节流复用头、`Noise_IK` 握手与帧编解码、`CH_INPUT` / `CH_LOGS` / `CH_TELEMETRY` 定长二进制格式及 `34` 组跨语言黄金向量（`protocol/vectors/*.bin`）。 |
+| **L2** | [`device-agent/`](./device-agent/) | 纯 C11 OpenHarmony `aarch64` musl PIE（`uniodeck-agent`）与主机侧测试构建（`uniodeck-agent-host`）、`uitest-ext/` 扩展、嵌入式 `third_party/monocypher` 与 `third_party/nanopb`、60 秒飞行环、TOFU 信任表及源端隐私遮蔽器。 |
+| **L3** | [`crates/`](./crates/) 与 [`tests/adversarial/`](./tests/adversarial/) | Rust 控制面工作区：`uniodeck-transport`（13 变体生命周期 FSM、`hdc` 隧道、Wi-Fi 热切、哨兵 Shell）、`uniodeck-media`（Annex-B 解析、60s fMP4 环、隐私分片、视觉异常检测）、`uniodeck-core`（`LeaseGate`、`/proc/locks`、`RegistryWatcher`、脱敏器、取证打包器、SQLite WAL 与 `baseline_diff`）、`uniodeck-adapters`、`uniodeck-hil`、`uniodeck-daemon`（`uniodeckd`）、`uniodeck-mcp`（`uniodeck-mcp`）、`uniodeck-cli`（`uniodeck`）及独立受管参考宿主 `tools/managed-read/`。 |
+| **L4** | [`adapters/`](./adapters/) | 通过 `uniodeck-adapters` Trait 隔离设备专有逻辑；公开基线提供通用开源适配器 [`adapters/generic-ohos/`](./adapters/generic-ohos/)（`uniodeck-adapter-generic`）与 `helper_bridge_hap/` ArkUI 辅助桥示例。 |
+| **L5** | [`integrations/`](./integrations/) | [`integrations/antigravity-plugin/`](./integrations/antigravity-plugin/)（自包含 12 工具懒加载 MCP 插件与 `uniodeck` 规程技能）以及 [`integrations/python-sdk/`](./integrations/python-sdk/)（Python `>= 3.10` / YAML 回归执行器、录播回放与基线断言库）。 |
+| **L6** | [`ui-web/`](./ui-web/) 与 [`desktop-tauri/`](./desktop-tauri/) | 共享 TypeScript `@uniodeck/ui` 前端（Vite + WebGL2/WebCodecs/fMP4/MJPEG `<VideoSurface>`、双屏舞台、取证抽屉、接管横幅与基线对比视图），同等服务于浏览器与独立 Tauri v2 桌面端 `uniodeck-desktop`（根 Cargo workspace 通过 `exclude` 隔离以免无头 CI 强依赖桌面图形库）。 |
+
+<details>
+<summary><strong>速查：13 个 CLI 子命令（<code>uniodeck</code>）与 12 个 MCP 工具（<code>mcp_uniodeck_ctl_*</code>）</strong></summary>
+
+- **CLI 子命令（`uniodeck <subcommand>`）**：`daemon`（`status | start | selftest`）、`devices`（`list | status`）、`shell`、`capture`、`logs`、`forensic`、`flash-check`、`stage1`（`capabilities | read | exec`）、`recovery`、`takeover`（`status | acquire | handback | force-unlock`）、`baseline`（`diff | regression`）、`hil`、`ui`（`--role control | spectator`）。
+- **12 个 MCP 工具（`protocol/spec/mcp-tools-v1.md`）**：
+  - *只读 / 快照类*：`device_status`、`screen_capture`、`ui_tree`、`logs_query`、`forensic_bundle`、`baseline_diff`、`takeover_status`
+  - *受 `LeaseGate` / 原子门控约束类*：`ui_act`、`shell_exec`、`lifecycle_op`、`regression_run`、`hil_control`
+
+</details>
+
+---
+
+## 3. 30 秒快速上手
+
+以下全部步骤均基于公开源码直接运行，**无需连接物理真机**即可完成验证与离线体验。
+
+### 环境前置依赖（Ubuntu 24.04 / Linux）
+
+- Rust stable 工具链（`edition = "2024"`）、`protobuf-compiler`、`clang`、`ffmpeg`，以及用于 `@uniodeck/ui` 构建测试的 Node.js 与 `pnpm`。
+
+```bash
+git clone https://github.com/UniOHOS/uniodeck.git
+cd uniodeck
+```
+
+### 第一步：编译测试 Rust 控制面与纯 C11 主机代理
+
+```bash
+# Rust 工作区静态检查与全量单测（确定性运行 offline-simulation-v2 测试集）
+cargo check --workspace
+cargo test --workspace
+
+# 编译 Release 二进制：target/release/{uniodeckd,uniodeck,uniodeck-mcp}
+cargo build --release --bins
+
+# 纯 C11 device-agent 主机侧编译与 5 模式主机测试
+make -C device-agent host
+make -C device-agent test
+```
+
+### 第二步：零硬件启动离线仿真工作台（`offline-simulation-v2`）
+
+请始终将状态目录与临时目录置于 NVMe/本地磁盘（严禁使用 `/tmp` 或 `/dev/shm`），并在启动离线模拟前解除外部台账环境变量继承：
+
+```bash
+export UNIODECK_STATE_DIR="$HOME/.local/state/uniodeck-demo"
+export UNIODECK_TMP_DIR="$UNIODECK_STATE_DIR/tmp"
+mkdir -p "$UNIODECK_STATE_DIR" "$UNIODECK_TMP_DIR"
+
+# 1. 运行内置回环自检
+./target/release/uniodeckd --selftest
+
+# 2. 启动带模拟电池设备的离线回环守护进程
+env -u UNIODECK_REGISTRY_PATH ./target/release/uniodeckd \
+  --offline-workbench --sim-device demo &
+DAEMON_PID=$!
+
+# 3. 查询守护进程档案、模拟设备遥测与浏览器引导链接
+./target/release/uniodeck daemon status
+./target/release/uniodeck --caller-session-id demo:quickstart devices status demo
+./target/release/uniodeck --caller-session-id demo:quickstart ui
+
+# 4. 优雅停止示例守护进程
+kill "$DAEMON_PID"
+```
+
+### 第三步：校验共享 Web 前端（`@uniodeck/ui`）
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter @uniodeck/ui typecheck
+pnpm --filter @uniodeck/ui test
+pnpm --filter @uniodeck/ui build
+```
+
+> **连接真机开发模式（`live-dev-v2`）**：在配置 `hdc` 连接目标设备（并可选通过 `--registry-path` / `--device-lock-path` 挂载只读外部台账与锁文件）后，运行 `uniodeckd --live-dev` 或 `uniodeck daemon start --live-dev` 即可启用实机通道。桌面端 `desktop-tauri/src-tauri` 需在安装系统 WebKitGTK 与 Tauri 依赖后通过 `pnpm --filter uniodeck-desktop tauri build --no-bundle` 单独打包。
+
+---
+
+## 4. 双模安全边界与 `LeaseGate` 租约门控
+
+当前激活的运行档案由 `GET /api/v1/health` 的 `profile` 字段明确声明：
+
+| 对比维度 | `offline-simulation-v2` | `live-dev-v2` |
+| :--- | :--- | :--- |
+| **启动入口** | `uniodeckd --offline-workbench`、`uniodeckd --sim-device <id>`、`uniodeck-desktop --offline` 及工作区单测 | `uniodeckd --live-dev`、`uniodeck daemon start --live-dev`、`uniodeck-desktop`（默认）或 `uniodeck-mcp` 持锁按需自启 |
+| **实机访问与 `"*"` 枚举** | `live_read=false`；彻底禁用物理设备探测（`hdc`/`fastboot`/串口）；严格拒绝 `"*"` 通配枚举 | 对已连接物理目标返回 `live_read=true`；持锁会话允许 `device_status(device_id="*")` 枚举并支持 `--idle-exit-secs` 空闲自退 |
+| **外部台账与 `/proc/locks`** | 禁止挂载 `--registry-path` 或 `--device-lock-path` | 严格以 `O_RDONLY \| O_NOFOLLOW` 只读监听外部 `SESSION-REGISTRY.md`，并只读探查 `/proc/locks` 协同锁（锁冲突返回 `403 ERR_EXTERNAL_FLOCK_CONFLICT`） |
+| **调用方与令牌作用域** | 必须显式提供 `caller_session_id`（`命名空间:会话`）；前端绝不接触 `agent_token` | `uniodeck-desktop` 未传环境变量时自动生成 `desktop:human-<pid>`；浏览器 URL 通过 `#token=<human_token>&caller=<namespace:session>` 传参并由前端经 `history.replaceState` 立即清除 |
+| **人工接管与旁观保护** | 离线演练 `LeaseGate` 状态转换（`423 ERR_PAUSED_BY_HUMAN_TAKEOVER`）与 `HumanInterventionSummary` | 当外部台账显示 `held_by_other` 且未处于 `HUMAN_OWNED` 时，界面默认保持只读旁观，点击 **Take Over（人工接管）** 后方解锁输入操控 |
+
+- **运行态凭据与存储安全**：`$UNIODECK_STATE_DIR/daemon.json` 在 `0700` 目录内以 `0600` 权限原子落盘，隔离存储 256-bit `human_token` 与 `agent_token`；`UNIODECK_STATE_DIR` 与 `UNIODECK_TMP_DIR` 严禁指向 `/tmp` 或 `/dev/shm`。
+- **插件化设备适配边界**：全部平台核心层保持零特定机型硬编码，机型专有能力通过 `uniodeck-adapters` Trait 以独立可选适配器形式接入。
+
+---
+
+## 5. UniOHOS 生态协同
+
+`UniOHOS/uniodeck` 在 UniOHOS 双组织架构中承担主机侧调试、实时观测与回归门禁职责：
+
+| 协同仓库 | 生态协作方式 |
+| :--- | :--- |
+| [`UniOHOS/docs`](https://github.com/UniOHOS/docs) | 双语 VitePress 社区文档门户（[中文版 UnioDeck 指南](https://uniohos.github.io/docs/zh/tools/uniodeck) \| [English Guide](https://uniohos.github.io/docs/tools/uniodeck)）。 |
+| [`UniOHOS/core`](https://github.com/UniOHOS/core) | 目标端 OpenHarmony 运行时框架（`early-bringup`、`sidecar-runtime`、`hybris-bridge`、`device-parts`），由 `uniodeckd` 统一承接其 `Ch5` 多源日志（`hilog`/`kmsg`/`avc`）与 `Ch6` 遥测流。 |
+| [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery) | 图形化 Recovery 与 `fastbootd` 对应组件，配合 `uniodeck flash-check`、`uniodeck recovery` 与 13 变体生命周期状态机完成安全校验与刷机恢复观测。 |
+| [`UniOHOS/builder`](https://github.com/UniOHOS/builder) | 声明式 `device.yaml` 校验与本地 BYOF 合成工具链，构建产物通过 `uniodeck baseline regression` 与 `diff` 进行跨版本性能/崩溃回归验收。 |
+| [`UniOHOS/devices`](https://github.com/UniOHOS/devices) 与 [`UniOHOS/.github`](https://github.com/UniOHOS/.github) | 已适配设备索引仓库以及社区合规政策（`LEGAL.md`、`CONTRIBUTING.md`、`DEVICE-GUIDELINES.md`、公共复用 CI）。 |
+
+---
+
+## 6. 许可证与合规声明
+
+- **核心平台许可证**：[Apache License, Version 2.0](./LICENSE)。
+- **嵌入第三方许可兼容组件**：
+  - [`third_party/monocypher/`](./third_party/monocypher/LICENCE.md)：采用 `CC0-1.0 OR BSD-2-Clause` 双重许可（用于 `device-agent/` 的 `Noise_IK_25519_ChaChaPoly_BLAKE2b` 实现）。
+  - [`third_party/nanopb/`](./third_party/nanopb/LICENSE.txt)：采用 `zlib` 许可证（用于 C11 `device-agent/` 静态内存 Protobuf v3 编解码）。
+- **纯源码发布与二进制白名单**：公开仓库严格遵循纯源码发布原则，仅允许经 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 白名单校验的协议测试向量与图标资产入库。
+- **贡献与 DCO 1.1 签名要求**：所有提交与 Pull Request 必须附带合法的 Developer Certificate of Origin 原创声明签署行（`git commit -s` 自动附加 `Signed-off-by: Name <email>`）；提交前请先阅读 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md) 与 [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md)。
+- **非关联声明**：UniOHOS 为独立开源社区项目，不隶属于任何芯片厂商或设备厂商；文中品牌与系统名称仅用于标识技术兼容范围。
