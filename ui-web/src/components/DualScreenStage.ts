@@ -1,0 +1,2089 @@
+// Dual-display VideoSurface stage with centered modern phone bezel,
+// floating hardware dock, 24-byte CH_INPUT mapping, OHOS keycodes,
+// pointer-capture touch ripples, stream controls, and strict read-only lock.
+
+import {
+  INPUT_MOD_ALT,
+  INPUT_MOD_CTRL,
+  INPUT_MOD_META,
+  INPUT_MOD_SHIFT,
+  InputEventKind,
+  type CapabilityManifest,
+  type DeviceTier,
+  type InputEventRecord,
+  type MuxFrame,
+  type NegotiatedVideoMode,
+  type PrivacyState,
+  type StreamControlOptions,
+  type TransportState,
+  type WsStreamControlAckMessage,
+} from '../api/client';
+import { onLocaleChange, t, type Locale, type TranslationKey } from '../i18n';
+import { VideoSurface } from '../video/VideoSurface';
+
+// Official HarmonyOS MultimodalInput keycodes (aligned with oh_key_code.h).
+export const DOM_CODE_TO_OHOS_KEYCODE: Readonly<Record<string, number>> = {
+  Digit0: 2000,
+  Digit1: 2001,
+  Digit2: 2002,
+  Digit3: 2003,
+  Digit4: 2004,
+  Digit5: 2005,
+  Digit6: 2006,
+  Digit7: 2007,
+  Digit8: 2008,
+  Digit9: 2009,
+  KeyA: 2017,
+  KeyB: 2018,
+  KeyC: 2019,
+  KeyD: 2020,
+  KeyE: 2021,
+  KeyF: 2022,
+  KeyG: 2023,
+  KeyH: 2024,
+  KeyI: 2025,
+  KeyJ: 2026,
+  KeyK: 2027,
+  KeyL: 2028,
+  KeyM: 2029,
+  KeyN: 2030,
+  KeyO: 2031,
+  KeyP: 2032,
+  KeyQ: 2033,
+  KeyR: 2034,
+  KeyS: 2035,
+  KeyT: 2036,
+  KeyU: 2037,
+  KeyV: 2038,
+  KeyW: 2039,
+  KeyX: 2040,
+  KeyY: 2041,
+  KeyZ: 2042,
+  Enter: 2054,
+  NumpadEnter: 2054,
+  Backspace: 2055,
+  Space: 2050,
+  Escape: 2070,
+  Tab: 2049,
+  ArrowUp: 2012,
+  ArrowDown: 2013,
+  ArrowLeft: 2014,
+  ArrowRight: 2015,
+  Delete: 2071,
+  Comma: 2043,
+  Period: 2044,
+  Minus: 2057,
+  Equal: 2058,
+  BracketLeft: 2059,
+  BracketRight: 2060,
+  Backslash: 2061,
+  Semicolon: 2062,
+  Quote: 2063,
+  Slash: 2064,
+  Backquote: 2056,
+  Home: 1,
+  Back: 2,
+  VolumeUp: 16,
+  VolumeDown: 17,
+  Power: 18,
+  ContextMenu: 2067,
+};
+
+export function mapKeyboardEventToOhosKeycode(event: KeyboardEvent): number {
+  const byCode = DOM_CODE_TO_OHOS_KEYCODE[event.code];
+  if (byCode !== undefined) {
+    return byCode;
+  }
+  if (event.key === 'Enter') return 2054;
+  if (event.key === 'Backspace') return 2055;
+  if (event.key === 'Escape') return 2070;
+  if (event.key === ' ') return 2050;
+  if (event.key === 'Tab') return 2049;
+  if (event.key === 'Delete') return 2071;
+  return 0;
+}
+
+// Backward-compatible export alias retained for existing callers.
+export const mapKeyboardEventToLinuxKeycode = mapKeyboardEventToOhosKeycode;
+
+export function extractModifierMask(event: {
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+}): number {
+  let mask = 0;
+  if (event.shiftKey) mask |= INPUT_MOD_SHIFT;
+  if (event.ctrlKey) mask |= INPUT_MOD_CTRL;
+  if (event.altKey) mask |= INPUT_MOD_ALT;
+  if (event.metaKey) mask |= INPUT_MOD_META;
+  return mask;
+}
+
+export function mapClientPointToDisplay(
+  clientX: number,
+  clientY: number,
+  rect: DOMRect,
+  displayWidth: number,
+  displayHeight: number,
+): { x: number; y: number } {
+  const safeW = rect.width > 0 ? rect.width : 1;
+  const safeH = rect.height > 0 ? rect.height : 1;
+  const relX = Math.min(1, Math.max(0, (clientX - rect.left) / safeW));
+  const relY = Math.min(1, Math.max(0, (clientY - rect.top) / safeH));
+  return {
+    x: Math.min(Math.max(0, displayWidth - 1), Math.round(relX * (displayWidth - 1))),
+    y: Math.min(Math.max(0, displayHeight - 1), Math.round(relY * (displayHeight - 1))),
+  };
+}
+
+export type TransportLinkKind = 'usb' | 'wifi' | 'portable' | 'devtap' | 'off';
+
+export interface ResolvedTransportLink {
+  kind: TransportLinkKind;
+  label: string;
+  tone: TransportLinkKind;
+}
+
+function makeLinkResult(kind: TransportLinkKind, locale?: Locale): ResolvedTransportLink {
+  const keyMap: Readonly<Record<TransportLinkKind, TranslationKey>> = {
+    usb: 'transport.usb',
+    wifi: 'transport.wifi',
+    portable: 'transport.portable',
+    devtap: 'transport.devtap',
+    off: 'transport.standby',
+  };
+  return {
+    kind,
+    tone: kind,
+    label: t(keyMap[kind], undefined, locale),
+  };
+}
+
+export function resolveTransportLinkLabel(opts: {
+  transport?: TransportState | string;
+  tier?: DeviceTier;
+  ack?: WsStreamControlAckMessage;
+  locale?: Locale;
+}): ResolvedTransportLink {
+  const hintParts = [
+    opts.ack?.capture_backend,
+    opts.ack?.link_mode,
+    opts.ack?.transport,
+    opts.ack?.active_link,
+    typeof opts.transport === 'string' ? opts.transport : opts.transport?.active_link,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim().toLowerCase());
+
+  const combined = hintParts.join(' ');
+  const activeLink =
+    typeof opts.transport === 'object' && opts.transport !== null
+      ? opts.transport.active_link.toLowerCase()
+      : undefined;
+
+  // Priority 1: DevTap direct high-privilege tap
+  if (
+    combined.includes('devtap') ||
+    combined.includes('dev_tap') ||
+    combined.includes('dev-tap') ||
+    activeLink === 'dev_tap'
+  ) {
+    return makeLinkResult('devtap', opts.locale);
+  }
+
+  // Priority 2: Encrypted Wi-Fi (agent_wifi / wifi_noise_ik / wifi)
+  if (
+    combined.includes('agent_wifi') ||
+    combined.includes('wifi_noise_ik') ||
+    combined.includes('noise_ik') ||
+    combined.includes('noise') ||
+    combined.includes('wifi') ||
+    activeLink === 'wifi' ||
+    activeLink === 'wifi_noise_ik' ||
+    activeLink === 'agent_wifi'
+  ) {
+    return makeLinkResult('wifi', opts.locale);
+  }
+
+  // Priority 3: High-speed USB agent (agent_usb / usb_uds) MUST NEVER downgrade to Portable 2A
+  if (
+    combined.includes('agent_usb') ||
+    combined.includes('usb_uds') ||
+    combined.includes('uds') ||
+    activeLink === 'usb_uds' ||
+    activeLink === 'agent_usb'
+  ) {
+    return makeLinkResult('usb', opts.locale);
+  }
+
+  // Priority 4: Explicit portable_2a / portable fallback
+  if (combined.includes('portable_2a') || combined.includes('portable') || combined.includes('2a')) {
+    return makeLinkResult('portable', opts.locale);
+  }
+
+  // Priority 5: Generic 'usb' link without explicit uds/agent hint -> refine by tier
+  if (activeLink === 'usb' || combined.includes('usb')) {
+    if (opts.tier === 'TIER_DEV_NATIVE_1') {
+      return makeLinkResult('devtap', opts.locale);
+    }
+    if (opts.tier === 'TIER_PORTABLE_2A') {
+      return makeLinkResult('portable', opts.locale);
+    }
+    return makeLinkResult('usb', opts.locale);
+  }
+
+  // Priority 6: Tier-only fallback before link hint arrives
+  if (opts.tier === 'TIER_DEV_NATIVE_1') {
+    return makeLinkResult('devtap', opts.locale);
+  }
+  if (opts.tier === 'TIER_PORTABLE_2A') {
+    return makeLinkResult('portable', opts.locale);
+  }
+
+  return makeLinkResult('off', opts.locale);
+}
+
+export type StageToastTone = 'info' | 'warn' | 'ok';
+
+export interface DualScreenStageOptions {
+  onInput?: (record: InputEventRecord) => void;
+  onDisplayFocusChange?: (displayId: 0 | 1) => void;
+  onStreamControl?: (opts: StreamControlOptions) => void;
+  onRequestIdr?: (displayId: 0 | 1) => void;
+  onAudioToggle?: (enabled: boolean) => Promise<boolean> | boolean | void;
+  onSurfaceFps?: (displayId: 0 | 1, fps: number) => void;
+  onPasteText?: (text: string) => Promise<void> | void;
+}
+
+const POINTER_MOVE_THROTTLE_MS = 8;
+const STAGE_TOAST_DURATION_MS = 2500;
+const ALT_N_DOUBLE_TAP_WINDOW_MS = 1800;
+const KEYCODE_RECENT_APPS = 2078;
+const KEYCODE_NOTIFICATION_SHADE = 2800;
+const KEYCODE_CONTROL_CENTER = 2801;
+
+type VirtualGestureMode = 'none' | 'pinch' | 'parallel';
+
+interface ActivePointerState {
+  slot: number;
+  virtualSlot: number | null;
+  virtualMode: VirtualGestureMode;
+  virtualModifiers: number;
+  displayId: 0 | 1;
+  lastSentAt: number;
+  lastSentX: number;
+  lastSentY: number;
+  lastSentVirtualX: number;
+  lastSentVirtualY: number;
+  pendingMove: { primary: InputEventRecord; virtual: InputEventRecord | null } | null;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof Element)) {
+    return false;
+  }
+  const tag = target.tagName.toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  if (target instanceof HTMLElement && target.isContentEditable) {
+    return true;
+  }
+  const ce = target.getAttribute('contenteditable');
+  return ce !== null && ce !== 'false';
+}
+
+function clampDisplayCoord(val: number, maxExclusive: number): number {
+  const maxVal = Math.max(0, maxExclusive - 1);
+  return Math.min(maxVal, Math.max(0, Math.round(val)));
+}
+
+function computeVirtualSecondPoint(
+  mode: Exclude<VirtualGestureMode, 'none'>,
+  pt: { x: number; y: number },
+  width: number,
+  height: number,
+): { x: number; y: number } {
+  if (mode === 'pinch') {
+    const cx = width / 2;
+    const cy = height / 2;
+    return {
+      x: clampDisplayCoord(2 * cx - pt.x, width),
+      y: clampDisplayCoord(2 * cy - pt.y, height),
+    };
+  }
+  const offsetX = Math.round(width * 0.14);
+  return {
+    x: clampDisplayCoord(pt.x + offsetX, width),
+    y: clampDisplayCoord(pt.y, height),
+  };
+}
+
+function computeVirtualSecondVisualPos(
+  mode: Exclude<VirtualGestureMode, 'none'>,
+  relX: number,
+  relY: number,
+  rect: DOMRect,
+): { x: number; y: number } {
+  const safeW = Math.max(0, rect.width);
+  const safeH = Math.max(0, rect.height);
+  if (mode === 'pinch') {
+    return {
+      x: Math.min(safeW, Math.max(0, safeW - relX)),
+      y: Math.min(safeH, Math.max(0, safeH - relY)),
+    };
+  }
+  return {
+    x: Math.min(safeW, Math.max(0, relX + Math.round(safeW * 0.14))),
+    y: Math.min(safeH, Math.max(0, relY)),
+  };
+}
+
+function makeVirtualDotKey(pointerId: number): number {
+  return -(pointerId + 1000);
+}
+
+interface ShortcutRowSpec {
+  keyLabel: TranslationKey;
+  descLabel: TranslationKey;
+}
+
+const MOUSE_SHORTCUT_ROWS: readonly ShortcutRowSpec[] = [
+  { keyLabel: 'stage.shortcuts.mLeft', descLabel: 'stage.shortcuts.mLeftDesc' },
+  { keyLabel: 'stage.shortcuts.mRight', descLabel: 'stage.shortcuts.mRightDesc' },
+  { keyLabel: 'stage.shortcuts.mMiddle', descLabel: 'stage.shortcuts.mMiddleDesc' },
+  { keyLabel: 'stage.shortcuts.mSide', descLabel: 'stage.shortcuts.mSideDesc' },
+  { keyLabel: 'stage.shortcuts.mCtrlDrag', descLabel: 'stage.shortcuts.mCtrlDragDesc' },
+  { keyLabel: 'stage.shortcuts.mShiftDrag', descLabel: 'stage.shortcuts.mShiftDragDesc' },
+];
+
+const KEYBOARD_SHORTCUT_ROWS: readonly ShortcutRowSpec[] = [
+  { keyLabel: 'stage.shortcuts.kEsc', descLabel: 'stage.shortcuts.kEscDesc' },
+  { keyLabel: 'stage.shortcuts.kAltH', descLabel: 'stage.shortcuts.kAltHDesc' },
+  { keyLabel: 'stage.shortcuts.kAltB', descLabel: 'stage.shortcuts.kAltBDesc' },
+  { keyLabel: 'stage.shortcuts.kAltS', descLabel: 'stage.shortcuts.kAltSDesc' },
+  { keyLabel: 'stage.shortcuts.kAltP', descLabel: 'stage.shortcuts.kAltPDesc' },
+  { keyLabel: 'stage.shortcuts.kAltVol', descLabel: 'stage.shortcuts.kAltVolDesc' },
+  { keyLabel: 'stage.shortcuts.kAltN', descLabel: 'stage.shortcuts.kAltNDesc' },
+  { keyLabel: 'stage.shortcuts.kCtrlV', descLabel: 'stage.shortcuts.kCtrlVDesc' },
+  { keyLabel: 'stage.shortcuts.kHelp', descLabel: 'stage.shortcuts.kHelpDesc' },
+];
+
+interface QuickKeyBinding {
+  btn: HTMLButtonElement;
+  labelKey: TranslationKey;
+  titleKey: TranslationKey;
+}
+
+export class DualScreenStage {
+  readonly element: HTMLElement;
+  readonly primarySurface: VideoSurface;
+  readonly secondarySurface: VideoSurface;
+  readonly toastElement: HTMLDivElement;
+
+  private readonly stageGridEl: HTMLDivElement;
+  private readonly primaryPane: HTMLDivElement;
+  private readonly secondaryPane: HTMLDivElement;
+  private readonly lockPillEl: HTMLSpanElement;
+  private readonly lockTextEl: HTMLSpanElement;
+  private readonly streamMetricsEl: HTMLSpanElement;
+  private readonly lockscreenPreviewPillEl: HTMLSpanElement;
+  private readonly transportBadgeEl: HTMLSpanElement;
+  private readonly privacyMaskBtn: HTMLButtonElement;
+  private readonly secondaryToggleBtn: HTMLButtonElement;
+  private readonly requestIdrBtn: HTMLButtonElement;
+  private readonly audioToggleBtn: HTMLButtonElement;
+  private readonly shortcutsToggleBtn: HTMLButtonElement;
+  private readonly shortcutsPopoverEl: HTMLDivElement;
+  private readonly shortcutsTitleEl: HTMLDivElement;
+  private readonly shortcutsCloseBtn: HTMLButtonElement;
+  private readonly shortcutsBodyEl: HTMLDivElement;
+  private readonly hwDockEl: HTMLDivElement;
+  private readonly quickActionButtons: HTMLButtonElement[] = [];
+  private readonly quickKeyBindings: QuickKeyBinding[] = [];
+  private readonly options: DualScreenStageOptions;
+  private readonly unsubscribeLocale: () => void;
+  private readonly onWindowKeydown: (event: KeyboardEvent) => void;
+  private readonly onDocumentPointerdown: (event: Event) => void;
+
+  private interactive = true;
+  private lockReason = '';
+  private activeDisplayId: 0 | 1 = 0;
+  private secondarySupported = false;
+  private secondaryVisible = false;
+  private shortcutsOpen = false;
+  private audioEnabled = false;
+  private privacyMaskEnabled = false;
+  private audioLoopbackAvailable: boolean | null = null;
+  private currentTransport: TransportState | string | undefined;
+  private currentTier: DeviceTier | undefined;
+  private lastStreamAck: WsStreamControlAckMessage | undefined;
+  private currentStreamSource = '';
+  private currentCodec = '';
+  private lastAltNAtMs = 0;
+
+  private activePointers = new Map<number, ActivePointerState>();
+  private pointerDots = new Map<number, HTMLSpanElement>();
+  private pinchAnchorDots = new Map<0 | 1, HTMLSpanElement>();
+  private rippleLayers = new Map<0 | 1, HTMLDivElement>();
+  private rippleTimers = new Set<ReturnType<typeof setTimeout>>();
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private buttonPressTimers = new Set<ReturnType<typeof setTimeout>>();
+  private handledKeyEvents = new WeakSet<KeyboardEvent>();
+
+  constructor(options: DualScreenStageOptions = {}) {
+    this.options = options;
+
+    this.element = document.createElement('section');
+    this.element.className = 'dual-stage';
+    this.element.dataset['inputLocked'] = 'false';
+
+    // Top compact toolbar (status + stream metrics + privacy preview + display/keyframe/audio actions)
+    const toolbar = document.createElement('div');
+    toolbar.className = 'stage-toolbar';
+
+    const leftTools = document.createElement('div');
+    leftTools.className = 'stage-toolbar-group';
+
+    this.lockPillEl = document.createElement('span');
+    this.lockPillEl.className = 'input-policy-pill input-policy-open';
+    const liveDot = document.createElement('span');
+    liveDot.className = 'status-dot';
+    liveDot.setAttribute('aria-hidden', 'true');
+    this.lockTextEl = document.createElement('span');
+    this.lockPillEl.append(liveDot, this.lockTextEl);
+
+    this.streamMetricsEl = document.createElement('span');
+    this.streamMetricsEl.className = 'stage-stream-metrics';
+
+    this.lockscreenPreviewPillEl = document.createElement('span');
+    this.lockscreenPreviewPillEl.className = 'stage-lockscreen-preview-pill';
+    this.lockscreenPreviewPillEl.dataset['lockscreenPreview'] = 'false';
+    this.lockscreenPreviewPillEl.hidden = true;
+
+    // Synchronized transport metadata retained for accessibility and diagnostics;
+    // DeviceBar owns the visible channel pill to prevent top/stage duplication.
+    this.transportBadgeEl = document.createElement('span');
+    this.transportBadgeEl.className = 'transport-link-badge stage-transport-sr link-tone-off';
+
+    leftTools.append(
+      this.lockPillEl,
+      this.streamMetricsEl,
+      this.lockscreenPreviewPillEl,
+      this.transportBadgeEl,
+    );
+
+    const rightTools = document.createElement('div');
+    rightTools.className = 'stage-toolbar-group';
+
+    this.privacyMaskBtn = document.createElement('button');
+    this.privacyMaskBtn.type = 'button';
+    this.privacyMaskBtn.className = 'btn btn-ghost btn-xs';
+    this.privacyMaskBtn.dataset['privacyMaskToggle'] = 'true';
+    this.privacyMaskBtn.dataset['privacyMaskEnabled'] = 'false';
+    this.privacyMaskBtn.addEventListener('click', () => {
+      const nextMask = !this.privacyMaskEnabled;
+      this.setLocalPrivacyMaskEnabled(nextMask);
+      this.options.onStreamControl?.({
+        primary: true,
+        secondary: this.secondaryVisible,
+        audio: this.audioLoopbackAvailable === false ? false : this.audioEnabled,
+        lockscreen_preview: !nextMask,
+      });
+    });
+
+    this.secondaryToggleBtn = document.createElement('button');
+    this.secondaryToggleBtn.type = 'button';
+    this.secondaryToggleBtn.className = 'btn btn-ghost btn-xs';
+    this.secondaryToggleBtn.dataset['action'] = 'toggle-secondary';
+    this.secondaryToggleBtn.addEventListener('click', () => {
+      const nextVisible = !this.secondaryVisible;
+      this.setSecondaryVisible(nextVisible);
+      this.emitStreamControl();
+    });
+
+    this.requestIdrBtn = document.createElement('button');
+    this.requestIdrBtn.type = 'button';
+    this.requestIdrBtn.className = 'btn btn-ghost btn-xs';
+    this.requestIdrBtn.dataset['action'] = 'request-idr';
+    this.requestIdrBtn.addEventListener('click', () => {
+      this.options.onRequestIdr?.(this.activeDisplayId);
+    });
+
+    this.audioToggleBtn = document.createElement('button');
+    this.audioToggleBtn.type = 'button';
+    this.audioToggleBtn.className = 'btn btn-ghost btn-xs';
+    this.audioToggleBtn.dataset['audioAvailable'] = 'unknown';
+    this.audioToggleBtn.addEventListener('click', () => {
+      void this.handleAudioToggleClick();
+    });
+
+    this.shortcutsToggleBtn = document.createElement('button');
+    this.shortcutsToggleBtn.type = 'button';
+    this.shortcutsToggleBtn.className = 'btn btn-ghost btn-xs';
+    this.shortcutsToggleBtn.dataset['action'] = 'toggle-shortcuts';
+    this.shortcutsToggleBtn.setAttribute('aria-expanded', 'false');
+    this.shortcutsToggleBtn.addEventListener('click', (event: MouseEvent) => {
+      event.stopPropagation();
+      this.setShortcutsOpen(!this.shortcutsOpen);
+    });
+
+    rightTools.append(
+      this.privacyMaskBtn,
+      this.secondaryToggleBtn,
+      this.requestIdrBtn,
+      this.audioToggleBtn,
+      this.shortcutsToggleBtn,
+    );
+    toolbar.append(leftTools, rightTools);
+
+    // Center stage grid (phone bezel centered horizontally and vertically)
+    this.stageGridEl = document.createElement('div');
+    this.stageGridEl.className = 'stage-grid';
+
+    this.toastElement = document.createElement('div');
+    this.toastElement.className = 'stage-toast stage-toast-info';
+    this.toastElement.hidden = true;
+    this.toastElement.setAttribute('role', 'status');
+    this.toastElement.setAttribute('aria-live', 'polite');
+
+    // Floating Apple Liquid Glass shortcut cheat sheet popover
+    this.shortcutsPopoverEl = document.createElement('div');
+    this.shortcutsPopoverEl.className = 'stage-shortcuts-popover';
+    this.shortcutsPopoverEl.dataset['shortcutsPopover'] = 'true';
+    this.shortcutsPopoverEl.setAttribute('role', 'dialog');
+    this.shortcutsPopoverEl.hidden = true;
+
+    const shortcutsHead = document.createElement('div');
+    shortcutsHead.className = 'stage-shortcuts-head';
+
+    this.shortcutsTitleEl = document.createElement('div');
+    this.shortcutsTitleEl.className = 'stage-shortcuts-title';
+
+    this.shortcutsCloseBtn = document.createElement('button');
+    this.shortcutsCloseBtn.type = 'button';
+    this.shortcutsCloseBtn.className = 'btn btn-ghost btn-xs stage-shortcuts-close';
+    this.shortcutsCloseBtn.dataset['action'] = 'close-shortcuts';
+    this.shortcutsCloseBtn.textContent = '×';
+    this.shortcutsCloseBtn.addEventListener('click', () => {
+      this.setShortcutsOpen(false);
+    });
+    shortcutsHead.append(this.shortcutsTitleEl, this.shortcutsCloseBtn);
+
+    this.shortcutsBodyEl = document.createElement('div');
+    this.shortcutsBodyEl.className = 'stage-shortcuts-body';
+
+    this.shortcutsPopoverEl.append(shortcutsHead, this.shortcutsBodyEl);
+
+    this.primarySurface = new VideoSurface({
+      displayId: 0,
+      initialWidth: 1080,
+      initialHeight: 2400,
+      hideOverlayHud: true,
+      onStatsChange: () => {
+        this.syncStreamMetrics();
+      },
+      onFpsChange: (fps) => {
+        this.options.onSurfaceFps?.(0, fps);
+      },
+      onLockscreenPreviewChange: () => {
+        this.syncLockscreenPreviewPill();
+      },
+      onWakeScreen: () => {
+        this.emitKeyTap(18);
+      },
+    });
+    this.secondarySurface = new VideoSurface({
+      displayId: 1,
+      initialWidth: 1920,
+      initialHeight: 1080,
+      hideOverlayHud: true,
+      onStatsChange: () => {
+        this.syncStreamMetrics();
+      },
+      onFpsChange: (fps) => {
+        this.options.onSurfaceFps?.(1, fps);
+      },
+      onLockscreenPreviewChange: () => {
+        this.syncLockscreenPreviewPill();
+      },
+    });
+
+    // Local human control stage defaults to lockscreen preview visible (mask off).
+    this.primarySurface.setLocalPrivacyMaskEnabled(false);
+    this.secondarySurface.setLocalPrivacyMaskEnabled(false);
+
+    this.primaryPane = this.createSurfacePane(this.primarySurface, 0);
+    this.secondaryPane = this.createSurfacePane(this.secondarySurface, 1);
+    this.secondaryPane.hidden = true;
+
+    this.stageGridEl.append(
+      this.toastElement,
+      this.shortcutsPopoverEl,
+      this.primaryPane,
+      this.secondaryPane,
+    );
+
+    // Bottom centered floating capsule hardware shortcut dock
+    const dockWrap = document.createElement('div');
+    dockWrap.className = 'stage-hw-dock-wrap';
+
+    this.hwDockEl = document.createElement('div');
+    this.hwDockEl.className = 'stage-hw-dock';
+    this.hwDockEl.setAttribute('role', 'toolbar');
+
+    const navKeys: Array<{
+      id: string;
+      labelKey: TranslationKey;
+      titleKey: TranslationKey;
+      keycode: number;
+    }> = [
+      { id: 'back', labelKey: 'stage.hw.back', titleKey: 'stage.hw.backTitle', keycode: 2 },
+      { id: 'home', labelKey: 'stage.hw.home', titleKey: 'stage.hw.homeTitle', keycode: 1 },
+      {
+        id: 'recent',
+        labelKey: 'stage.hw.recent',
+        titleKey: 'stage.hw.recentTitle',
+        keycode: KEYCODE_RECENT_APPS,
+      },
+    ];
+    const sideKeys: Array<{
+      id: string;
+      labelKey: TranslationKey;
+      titleKey: TranslationKey;
+      keycode: number;
+    }> = [
+      { id: 'vol-down', labelKey: 'stage.hw.volDown', titleKey: 'stage.hw.volDownTitle', keycode: 17 },
+      { id: 'vol-up', labelKey: 'stage.hw.volUp', titleKey: 'stage.hw.volUpTitle', keycode: 16 },
+      { id: 'power', labelKey: 'stage.hw.power', titleKey: 'stage.hw.powerTitle', keycode: 18 },
+    ];
+
+    const addHwBtn = (item: {
+      id: string;
+      labelKey: TranslationKey;
+      titleKey: TranslationKey;
+      keycode: number;
+    }) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hw-dock-btn';
+      btn.dataset['keycode'] = String(item.keycode);
+      btn.dataset['hwAction'] = item.id;
+      btn.addEventListener('click', () => {
+        this.emitKeyTap(item.keycode);
+      });
+      this.quickActionButtons.push(btn);
+      this.quickKeyBindings.push({ btn, labelKey: item.labelKey, titleKey: item.titleKey });
+      this.hwDockEl.appendChild(btn);
+    };
+
+    for (const item of navKeys) {
+      addHwBtn(item);
+    }
+
+    const div1 = document.createElement('span');
+    div1.className = 'hw-dock-divider';
+    div1.setAttribute('aria-hidden', 'true');
+    this.hwDockEl.appendChild(div1);
+
+    for (const item of sideKeys) {
+      addHwBtn(item);
+    }
+
+    const div2 = document.createElement('span');
+    div2.className = 'hw-dock-divider';
+    div2.setAttribute('aria-hidden', 'true');
+    this.hwDockEl.appendChild(div2);
+
+    const abortTouchBtn = document.createElement('button');
+    abortTouchBtn.type = 'button';
+    abortTouchBtn.className = 'hw-dock-btn hw-dock-btn-danger';
+    abortTouchBtn.dataset['hwAction'] = 'abort-touch';
+    abortTouchBtn.addEventListener('click', () => {
+      this.clearAllPointerDots();
+      this.clearAllActivePointers();
+      this.triggerButtonPressFeedback(abortTouchBtn);
+      this.emitInput({
+        eventKind: InputEventKind.ABORT_ALL_TOUCH,
+        displayId: this.activeDisplayId,
+        pointerOrSlot: 0,
+        xOrKeycode: 0,
+        yOrScancode: 0,
+        pressureOrDeltaX: 0,
+        deltaY: 0,
+        modifiers: 0,
+      });
+      this.showToast(t('stage.toast.touchesCleared'), 'ok');
+    });
+    this.quickActionButtons.push(abortTouchBtn);
+    this.quickKeyBindings.push({
+      btn: abortTouchBtn,
+      labelKey: 'stage.hw.abortTouch',
+      titleKey: 'stage.hw.abortTouchTitle',
+    });
+    this.hwDockEl.appendChild(abortTouchBtn);
+
+    dockWrap.appendChild(this.hwDockEl);
+    this.element.append(toolbar, this.stageGridEl, dockWrap);
+
+    this.onWindowKeydown = (event: KeyboardEvent) => {
+      const paneFocused =
+        document.activeElement === this.primaryPane ||
+        document.activeElement === this.secondaryPane;
+      this.tryHandleShortcut(event, paneFocused);
+    };
+    window.addEventListener('keydown', this.onWindowKeydown, true);
+
+    this.onDocumentPointerdown = (event: Event) => {
+      if (!this.shortcutsOpen) {
+        return;
+      }
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (this.shortcutsPopoverEl.contains(target) || this.shortcutsToggleBtn.contains(target))
+      ) {
+        return;
+      }
+      this.setShortcutsOpen(false);
+    };
+    document.addEventListener('pointerdown', this.onDocumentPointerdown);
+
+    this.applyLocale();
+    this.unsubscribeLocale = onLocaleChange(() => {
+      this.applyLocale();
+    });
+  }
+
+  get isShortcutsOpen(): boolean {
+    return this.shortcutsOpen;
+  }
+
+  setShortcutsOpen(open: boolean): void {
+    this.shortcutsOpen = Boolean(open);
+    this.shortcutsPopoverEl.hidden = !this.shortcutsOpen;
+    this.shortcutsToggleBtn.classList.toggle('active', this.shortcutsOpen);
+    this.shortcutsToggleBtn.setAttribute('aria-expanded', String(this.shortcutsOpen));
+  }
+
+  get isInteractive(): boolean {
+    return this.interactive;
+  }
+
+  get isSecondaryVisible(): boolean {
+    return this.secondaryVisible;
+  }
+
+  get isAudioEnabled(): boolean {
+    return this.audioEnabled;
+  }
+
+  get isPrivacyMaskEnabled(): boolean {
+    return this.privacyMaskEnabled;
+  }
+
+  get activeDisplay(): 0 | 1 {
+    return this.activeDisplayId;
+  }
+
+  showToast(message: string, tone: StageToastTone = 'info'): void {
+    const text = message.trim();
+    if (!text) {
+      return;
+    }
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toastElement.textContent = text;
+    this.toastElement.dataset['tone'] = tone;
+    this.toastElement.className = `stage-toast stage-toast-${tone} is-visible`;
+    this.toastElement.hidden = false;
+    this.toastTimer = setTimeout(() => {
+      this.toastElement.classList.remove('is-visible');
+      this.toastElement.hidden = true;
+      this.toastTimer = null;
+    }, STAGE_TOAST_DURATION_MS);
+  }
+
+  setLocalPrivacyMaskEnabled(enabled: boolean): void {
+    this.privacyMaskEnabled = Boolean(enabled);
+    this.primarySurface.setLocalPrivacyMaskEnabled(this.privacyMaskEnabled);
+    this.secondarySurface.setLocalPrivacyMaskEnabled(this.privacyMaskEnabled);
+    this.syncPrivacyMaskButton();
+    this.syncLockscreenPreviewPill();
+  }
+
+  setPrimaryDisplayPowerState(dpmsOn: boolean, brightness: number): void {
+    this.primarySurface.setDisplayPowerState(dpmsOn, brightness);
+  }
+
+  resetPrimaryDisplayPowerState(): void {
+    this.primarySurface.resetDisplayPowerState();
+    this.currentStreamSource = '';
+    this.currentCodec = '';
+    this.syncStreamMetrics();
+    this.syncTransportBadge();
+  }
+
+  async initializeDecoders(serverHint?: NegotiatedVideoMode): Promise<NegotiatedVideoMode> {
+    const primaryMode = await this.primarySurface.initialize(serverHint);
+    await this.secondarySurface.initialize(serverHint);
+    return primaryMode;
+  }
+
+  setStreamMode(mode: NegotiatedVideoMode, codec?: string, streamSource?: string): void {
+    if (codec !== undefined) {
+      this.currentCodec = codec.trim();
+    } else if (mode === 'mjpeg-delta') {
+      this.currentCodec = '';
+    }
+    if (streamSource !== undefined) {
+      this.currentStreamSource = streamSource.trim();
+    }
+    this.primarySurface.setStreamMode(mode, codec);
+    this.secondarySurface.setStreamMode(mode, codec);
+    this.syncStreamMetrics();
+    this.syncTransportBadge();
+  }
+
+  setCapabilities(manifest?: CapabilityManifest): void {
+    if (!manifest) {
+      this.secondarySupported = false;
+      this.audioLoopbackAvailable = null;
+      this.currentTier = undefined;
+      this.syncSecondaryToggleVisibility();
+      this.syncAudioButton();
+      this.syncTransportBadge();
+      return;
+    }
+
+    this.currentTier = manifest.tier;
+    this.secondarySupported = Boolean(manifest.display_secondary);
+    if (manifest.primary_width > 0 && manifest.primary_height > 0) {
+      this.primarySurface.setExpectedResolution(manifest.primary_width, manifest.primary_height);
+    }
+    if (manifest.secondary_width > 0 && manifest.secondary_height > 0) {
+      this.secondarySurface.setExpectedResolution(
+        manifest.secondary_width,
+        manifest.secondary_height,
+      );
+    }
+
+    this.audioLoopbackAvailable = manifest.audio_loopback;
+    if (!manifest.audio_loopback && this.audioEnabled) {
+      this.audioEnabled = false;
+      void this.options.onAudioToggle?.(false);
+    }
+    this.syncSecondaryToggleVisibility();
+    this.syncAudioButton();
+    this.syncTransportBadge();
+  }
+
+  setTransportState(transport?: TransportState | string, tier?: DeviceTier): void {
+    this.currentTransport = transport;
+    if (transport !== undefined) {
+      // Fresh device_status transport supersedes stale stream_control_ack transport hints.
+      this.lastStreamAck = undefined;
+    }
+    if (tier !== undefined) {
+      this.currentTier = tier;
+    }
+    this.syncTransportBadge();
+  }
+
+  applyStreamControlAck(ack: WsStreamControlAckMessage): void {
+    this.lastStreamAck = ack;
+    if (typeof ack.secondary === 'boolean') {
+      this.setSecondaryVisible(ack.secondary);
+    }
+    if (typeof ack.audio === 'boolean' && this.audioLoopbackAvailable !== false) {
+      this.audioEnabled = ack.audio;
+      this.syncAudioButton();
+    }
+    if (typeof ack.lockscreen_preview === 'boolean') {
+      this.setLocalPrivacyMaskEnabled(!ack.lockscreen_preview);
+    }
+    this.syncTransportBadge();
+  }
+
+  setAudioEnabled(enabled: boolean): void {
+    if (this.audioLoopbackAvailable === false) {
+      this.audioEnabled = false;
+    } else {
+      this.audioEnabled = enabled;
+    }
+    this.syncAudioButton();
+  }
+
+  setInteractive(allowed: boolean, reason = ''): void {
+    this.interactive = allowed;
+    this.lockReason = reason;
+    this.element.dataset['inputLocked'] = allowed ? 'false' : 'true';
+    this.syncLockPill();
+    this.primarySurface.setWakeButtonEnabled(allowed);
+
+    for (const btn of this.quickActionButtons) {
+      btn.disabled = !allowed;
+    }
+
+    if (!allowed) {
+      this.clearAllActivePointers();
+      this.clearAllPointerDots();
+    }
+  }
+
+  setSecondaryVisible(visible: boolean): void {
+    this.secondaryVisible = visible;
+    this.secondaryPane.hidden = !visible;
+    this.stageGridEl.classList.toggle('dual-active', visible);
+    this.secondaryToggleBtn.classList.toggle('active', visible);
+    this.secondaryToggleBtn.textContent = visible
+      ? t('stage.hideSecondary')
+      : t('stage.showSecondary');
+    this.syncSecondaryToggleVisibility();
+  }
+
+  private syncSecondaryToggleVisibility(): void {
+    this.secondaryToggleBtn.hidden = !this.secondarySupported && !this.secondaryVisible;
+  }
+
+  handleVideoFrame(displayId: 0 | 1, frame: MuxFrame): void {
+    if (displayId === 1) {
+      if (!this.secondaryVisible) {
+        this.setSecondaryVisible(true);
+      }
+      this.secondarySurface.handleMuxFrame(frame);
+    } else {
+      this.primarySurface.handleMuxFrame(frame);
+    }
+  }
+
+  setPrivacyState(state: PrivacyState): void {
+    this.primarySurface.setPrivacyState(state);
+    this.secondarySurface.setPrivacyState(state);
+    this.syncLockscreenPreviewPill();
+  }
+
+  dispose(): void {
+    window.removeEventListener('keydown', this.onWindowKeydown, true);
+    document.removeEventListener('pointerdown', this.onDocumentPointerdown);
+    this.unsubscribeLocale();
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    for (const timer of this.buttonPressTimers) {
+      clearTimeout(timer);
+    }
+    this.buttonPressTimers.clear();
+    for (const timer of this.rippleTimers) {
+      clearTimeout(timer);
+    }
+    this.rippleTimers.clear();
+    this.clearAllActivePointers();
+    this.clearAllPointerDots();
+    this.primarySurface.dispose();
+    this.secondarySurface.dispose();
+  }
+
+  private applyLocale(): void {
+    this.syncLockPill();
+    this.syncStreamMetrics();
+    this.syncLockscreenPreviewPill();
+    this.syncTransportBadge();
+    this.syncPrivacyMaskButton();
+    this.secondaryToggleBtn.textContent = this.secondaryVisible
+      ? t('stage.hideSecondary')
+      : t('stage.showSecondary');
+    this.requestIdrBtn.textContent = t('stage.requestIdr');
+    this.requestIdrBtn.title = t('stage.requestIdrTitle');
+    this.shortcutsToggleBtn.textContent = t('stage.shortcutsBtn');
+    this.shortcutsToggleBtn.title = t('stage.shortcutsBtnTitle');
+    this.renderShortcutsPopover();
+    this.syncAudioButton();
+    this.hwDockEl.setAttribute('aria-label', t('stage.hwDockAria'));
+    for (const item of this.quickKeyBindings) {
+      item.btn.textContent = t(item.labelKey);
+      item.btn.title = t(item.titleKey);
+    }
+  }
+
+  private renderShortcutsPopover(): void {
+    this.shortcutsTitleEl.textContent = t('stage.shortcuts.title');
+    this.shortcutsCloseBtn.setAttribute('aria-label', t('stage.shortcuts.close'));
+    this.shortcutsPopoverEl.setAttribute('aria-label', t('stage.shortcuts.title'));
+
+    const buildSection = (titleKey: TranslationKey, rows: readonly ShortcutRowSpec[]) => {
+      const section = document.createElement('div');
+      section.className = 'stage-shortcuts-section';
+
+      const heading = document.createElement('div');
+      heading.className = 'stage-shortcuts-heading';
+      heading.textContent = t(titleKey);
+      section.appendChild(heading);
+
+      const list = document.createElement('div');
+      list.className = 'stage-shortcuts-list';
+      for (const spec of rows) {
+        const row = document.createElement('div');
+        row.className = 'stage-shortcut-row';
+
+        const kbd = document.createElement('kbd');
+        kbd.className = 'stage-shortcut-kbd';
+        kbd.textContent = t(spec.keyLabel);
+
+        const desc = document.createElement('span');
+        desc.className = 'stage-shortcut-desc';
+        desc.textContent = t(spec.descLabel);
+
+        row.append(kbd, desc);
+        list.appendChild(row);
+      }
+      section.appendChild(list);
+      return section;
+    };
+
+    this.shortcutsBodyEl.replaceChildren(
+      buildSection('stage.shortcuts.secMouse', MOUSE_SHORTCUT_ROWS),
+      buildSection('stage.shortcuts.secKeys', KEYBOARD_SHORTCUT_ROWS),
+    );
+  }
+
+  private isConsumedShortcutKey(event: KeyboardEvent): boolean {
+    if (
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.code === 'Escape' || event.key === 'Escape')
+    ) {
+      return true;
+    }
+    if (event.code === 'F1' || event.key === 'F1') {
+      return true;
+    }
+    if (
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      (event.key === '?' || (event.code === 'Slash' && event.shiftKey))
+    ) {
+      return true;
+    }
+    if (event.altKey && !event.ctrlKey && !event.metaKey) {
+      const k = event.key.toLowerCase();
+      if (
+        event.code === 'KeyH' ||
+        k === 'h' ||
+        event.code === 'KeyB' ||
+        k === 'b' ||
+        event.code === 'KeyS' ||
+        k === 's' ||
+        event.code === 'KeyP' ||
+        k === 'p' ||
+        event.code === 'KeyN' ||
+        k === 'n' ||
+        event.code === 'ArrowUp' ||
+        event.key === 'ArrowUp' ||
+        event.code === 'ArrowDown' ||
+        event.key === 'ArrowDown'
+      ) {
+        return true;
+      }
+    }
+    if (
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.code === 'KeyV' || event.key.toLowerCase() === 'v')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private tryHandleShortcut(event: KeyboardEvent, paneFocused: boolean): boolean {
+    if (this.handledKeyEvents.has(event)) {
+      return true;
+    }
+
+    // 0) Escape ALWAYS closes the Shortcut Cheat Sheet popover when open, regardless of focus.
+    if (
+      this.shortcutsOpen &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.code === 'Escape' || event.key === 'Escape' || event.key === 'Esc')
+    ) {
+      this.handledKeyEvents.add(event);
+      event.preventDefault();
+      event.stopPropagation();
+      this.setShortcutsOpen(false);
+      return true;
+    }
+
+    if (isEditableElement(document.activeElement) || isEditableElement(event.target)) {
+      return false;
+    }
+
+    // 1) Escape sends Back when interactive and popover is closed.
+    if (
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.code === 'Escape' || event.key === 'Escape' || event.key === 'Esc')
+    ) {
+      if (!this.interactive) {
+        return false;
+      }
+      this.handledKeyEvents.add(event);
+      event.preventDefault();
+      this.emitKeyTap(2);
+      return true;
+    }
+
+    // 2) F1 or ? toggles Shortcut Cheat Sheet popover.
+    if (
+      event.code === 'F1' ||
+      event.key === 'F1' ||
+      (!event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        (event.key === '?' || (event.code === 'Slash' && event.shiftKey)))
+    ) {
+      this.handledKeyEvents.add(event);
+      event.preventDefault();
+      this.setShortcutsOpen(!this.shortcutsOpen);
+      return true;
+    }
+
+    if (!this.interactive) {
+      return false;
+    }
+
+    // 3) Alt + key scrcpy navigation & system shortcuts.
+    if (event.altKey && !event.ctrlKey && !event.metaKey) {
+      const k = event.key.toLowerCase();
+      if (event.code === 'KeyH' || k === 'h') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        this.emitKeyTap(1);
+        return true;
+      }
+      if (event.code === 'KeyB' || k === 'b') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        this.emitKeyTap(2);
+        return true;
+      }
+      if (event.code === 'KeyS' || k === 's') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        this.emitKeyTap(KEYCODE_RECENT_APPS);
+        return true;
+      }
+      if (event.code === 'KeyP' || k === 'p') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        this.emitKeyTap(18);
+        return true;
+      }
+      if (event.code === 'ArrowUp' || event.key === 'ArrowUp') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        this.emitKeyTap(16);
+        return true;
+      }
+      if (event.code === 'ArrowDown' || event.key === 'ArrowDown') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        this.emitKeyTap(17);
+        return true;
+      }
+      if (event.code === 'KeyN' || k === 'n') {
+        this.handledKeyEvents.add(event);
+        event.preventDefault();
+        const now = performance.now();
+        if (this.lastAltNAtMs > 0 && now - this.lastAltNAtMs <= ALT_N_DOUBLE_TAP_WINDOW_MS) {
+          this.lastAltNAtMs = 0;
+          this.emitKeyTap(KEYCODE_CONTROL_CENTER);
+        } else {
+          this.lastAltNAtMs = now;
+          this.emitKeyTap(KEYCODE_NOTIFICATION_SHADE);
+        }
+        return true;
+      }
+    }
+
+    // 4) Ctrl + V pastes host clipboard text directly to phone when stage pane is focused.
+    if (
+      paneFocused &&
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.code === 'KeyV' || event.key.toLowerCase() === 'v')
+    ) {
+      this.handledKeyEvents.add(event);
+      event.preventDefault();
+      void this.triggerHostClipboardPaste();
+      return true;
+    }
+
+    return false;
+  }
+
+  private async triggerHostClipboardPaste(): Promise<void> {
+    const readText = navigator.clipboard?.readText;
+    if (typeof readText !== 'function') {
+      return;
+    }
+    try {
+      const text = await readText.call(navigator.clipboard);
+      if (text && this.interactive) {
+        await this.options.onPasteText?.(text);
+      }
+    } catch {
+      // Ignore clipboard permission denials cleanly.
+    }
+  }
+
+  private syncStreamMetrics(): void {
+    const surface =
+      this.activeDisplayId === 1 && this.secondaryVisible
+        ? this.secondarySurface
+        : this.primarySurface;
+    const stats = surface.getStats();
+    const h264HwActive = this.currentStreamSource.toLowerCase().includes('h264');
+    const baseModeLabel =
+      stats.mode === 'raw-nal'
+        ? t('video.modeWebCodecs')
+        : stats.mode === 'fmp4-lowlatency'
+          ? t('video.modeMse')
+          : stats.mode === 'yuv420p-webgl'
+            ? t('video.modeWebGl')
+            : h264HwActive
+              ? t('video.modeCanvas')
+              : t('video.modeMjpeg');
+    const modeLabel = h264HwActive ? `${baseModeLabel} (${t('video.h264Hw')})` : baseModeLabel;
+    const roundedFps = Math.round(stats.fps);
+    this.streamMetricsEl.dataset['decoderMode'] = stats.mode;
+    this.streamMetricsEl.dataset['h264Active'] = h264HwActive ? 'true' : 'false';
+    if (this.currentStreamSource) {
+      this.streamMetricsEl.dataset['streamSource'] = this.currentStreamSource;
+    } else {
+      delete this.streamMetricsEl.dataset['streamSource'];
+    }
+    if (this.currentCodec) {
+      this.streamMetricsEl.dataset['codec'] = this.currentCodec;
+    } else {
+      delete this.streamMetricsEl.dataset['codec'];
+    }
+    this.streamMetricsEl.textContent =
+      roundedFps > 0
+        ? `${modeLabel} | ${stats.width}x${stats.height} | ${t('stage.desktopFps', { fps: roundedFps })}`
+        : `${modeLabel} | ${stats.width}x${stats.height}`;
+  }
+
+  private syncPrivacyMaskButton(): void {
+    this.privacyMaskBtn.dataset['privacyMaskEnabled'] = String(this.privacyMaskEnabled);
+    this.privacyMaskBtn.classList.toggle('active', this.privacyMaskEnabled);
+    this.privacyMaskBtn.classList.toggle('btn-mask-on', this.privacyMaskEnabled);
+    this.privacyMaskBtn.textContent = this.privacyMaskEnabled
+      ? t('stage.privacyMaskOn')
+      : t('stage.privacyMaskOff');
+    this.privacyMaskBtn.title = this.privacyMaskEnabled
+      ? t('stage.privacyMaskOnTitle')
+      : t('stage.privacyMaskOffTitle');
+  }
+
+  private syncLockscreenPreviewPill(): void {
+    const active =
+      this.primarySurface.isLockscreenPreviewActive ||
+      this.secondarySurface.isLockscreenPreviewActive;
+    this.lockscreenPreviewPillEl.hidden = !active;
+    this.lockscreenPreviewPillEl.dataset['lockscreenPreview'] = active ? 'true' : 'false';
+    this.lockscreenPreviewPillEl.textContent = t('stage.lockscreenPreviewPill');
+    this.lockscreenPreviewPillEl.title = t('stage.lockscreenPreviewTitle');
+  }
+
+  private syncLockPill(): void {
+    this.lockPillEl.className = `input-policy-pill ${
+      this.interactive ? 'input-policy-open' : 'input-policy-locked'
+    }`;
+    this.lockTextEl.textContent = this.interactive
+      ? t('stage.inputLive')
+      : t('stage.inputLocked');
+    this.lockPillEl.title =
+      this.lockReason ||
+      (this.interactive ? t('stage.inputLiveTitle') : t('stage.inputLockedTitle'));
+  }
+
+  private async handleAudioToggleClick(): Promise<void> {
+    if (this.audioLoopbackAvailable === false) {
+      return;
+    }
+    const desired = !this.audioEnabled;
+    let effective = desired;
+    if (this.options.onAudioToggle) {
+      try {
+        const res = await this.options.onAudioToggle(desired);
+        if (typeof res === 'boolean') {
+          effective = res;
+        }
+      } catch {
+        effective = false;
+      }
+    }
+    this.audioEnabled = effective;
+    this.syncAudioButton();
+    this.emitStreamControl();
+  }
+
+  private emitStreamControl(): void {
+    this.options.onStreamControl?.({
+      primary: true,
+      secondary: this.secondaryVisible,
+      audio: this.audioLoopbackAvailable === false ? false : this.audioEnabled,
+    });
+  }
+
+  private syncAudioButton(): void {
+    if (this.audioLoopbackAvailable === false) {
+      this.audioToggleBtn.disabled = true;
+      this.audioToggleBtn.classList.remove('active');
+      this.audioToggleBtn.classList.add('btn-audio-na');
+      this.audioToggleBtn.textContent = t('stage.audioNa');
+      this.audioToggleBtn.dataset['audioAvailable'] = 'false';
+      this.audioToggleBtn.title = t('stage.audioNaTitle');
+      return;
+    }
+    this.audioToggleBtn.disabled = false;
+    this.audioToggleBtn.classList.remove('btn-audio-na');
+    this.audioToggleBtn.classList.toggle('active', this.audioEnabled);
+    this.audioToggleBtn.textContent = this.audioEnabled
+      ? t('stage.audioOn')
+      : t('stage.audioOff');
+    this.audioToggleBtn.dataset['audioAvailable'] =
+      this.audioLoopbackAvailable === true ? 'true' : 'unknown';
+    this.audioToggleBtn.title = this.audioEnabled
+      ? t('stage.audioOnTitle')
+      : t('stage.audioOffTitle');
+  }
+
+  private syncTransportBadge(): void {
+    const resolved = resolveTransportLinkLabel({
+      transport: this.currentTransport,
+      tier: this.currentTier,
+      ack: this.lastStreamAck,
+    });
+    this.transportBadgeEl.className = `transport-link-badge stage-transport-sr link-tone-${resolved.tone}`;
+    this.transportBadgeEl.textContent = resolved.label;
+    this.transportBadgeEl.dataset['transportLink'] = resolved.label;
+    this.transportBadgeEl.dataset['transportKind'] = resolved.kind;
+    const h264Active = this.currentStreamSource.toLowerCase().includes('h264');
+    this.transportBadgeEl.dataset['h264Active'] = h264Active ? 'true' : 'false';
+    if (this.currentStreamSource) {
+      this.transportBadgeEl.dataset['streamSource'] = this.currentStreamSource;
+    } else {
+      delete this.transportBadgeEl.dataset['streamSource'];
+    }
+    const detailParts: string[] = [];
+    if (h264Active) {
+      detailParts.push(t('video.h264Hw'));
+    }
+    if (this.lastStreamAck?.detail) {
+      detailParts.push(this.lastStreamAck.detail);
+    }
+    const detail = detailParts.length > 0 ? ` (${detailParts.join(', ')})` : '';
+    this.transportBadgeEl.title = t('transport.tooltip', { label: resolved.label, detail });
+  }
+
+  private createSurfacePane(surface: VideoSurface, displayId: 0 | 1): HTMLDivElement {
+    const pane = document.createElement('div');
+    pane.className = `screen-pane screen-pane-${displayId === 0 ? 'primary' : 'secondary'}`;
+    pane.tabIndex = 0;
+    pane.dataset['displayId'] = String(displayId);
+
+    const rippleLayer = document.createElement('div');
+    rippleLayer.className = 'touch-ripple-layer';
+    rippleLayer.setAttribute('aria-hidden', 'true');
+    surface.element.appendChild(rippleLayer);
+    this.rippleLayers.set(displayId, rippleLayer);
+
+    if (displayId === 0) {
+      const bezel = document.createElement('div');
+      bezel.className = 'phone-bezel';
+      bezel.append(surface.element);
+      pane.appendChild(bezel);
+    } else {
+      const bezel = document.createElement('div');
+      bezel.className = 'secondary-bezel';
+      bezel.appendChild(surface.element);
+      pane.appendChild(bezel);
+    }
+
+    const target = surface.element;
+
+    target.addEventListener('dragstart', (event: Event) => {
+      event.preventDefault();
+    });
+    target.addEventListener('selectstart', (event: Event) => {
+      event.preventDefault();
+    });
+    target.addEventListener('contextmenu', (event: Event) => {
+      event.preventDefault();
+    });
+    target.addEventListener('auxclick', (event: MouseEvent) => {
+      if (event.button === 1 || event.button === 2 || event.button === 3 || event.button === 4) {
+        event.preventDefault();
+      }
+    });
+    target.addEventListener('mousedown', (event: MouseEvent) => {
+      if (event.button === 1 || event.button === 2 || event.button === 3 || event.button === 4) {
+        event.preventDefault();
+      }
+    });
+
+    target.addEventListener('pointerdown', (event: PointerEvent) => {
+      // Unconditionally block native browser drag ghost image and text selection.
+      event.preventDefault();
+      if (!this.interactive) {
+        return;
+      }
+      this.focusDisplay(displayId);
+      pane.focus();
+
+      const rect = target.getBoundingClientRect();
+
+      // scrcpy-grade mouse button bindings (never emit TOUCH_DOWN for non-left buttons).
+      if (event.button === 2) {
+        this.spawnTouchRipple(displayId, event.clientX - rect.left, event.clientY - rect.top);
+        if (surface.isScreenOffOverlayVisible) {
+          this.emitKeyTap(18);
+        } else {
+          this.emitKeyTap(2);
+        }
+        return;
+      }
+      if (event.button === 1) {
+        this.emitKeyTap(1);
+        return;
+      }
+      if (event.button === 3) {
+        this.emitKeyTap(2);
+        return;
+      }
+      if (event.button === 4) {
+        this.emitKeyTap(KEYCODE_RECENT_APPS);
+        return;
+      }
+
+      try {
+        target.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore pointer capture errors in headless/jsdom environments.
+      }
+
+      const { width, height } = surface.resolution;
+      const pt = mapClientPointToDisplay(event.clientX, event.clientY, rect, width, height);
+      const virtualMode: VirtualGestureMode = event.ctrlKey
+        ? 'pinch'
+        : event.shiftKey
+          ? 'parallel'
+          : 'none';
+      const baseMods = extractModifierMask(event);
+      const effectiveMods =
+        virtualMode === 'pinch'
+          ? baseMods | INPUT_MOD_CTRL
+          : virtualMode === 'parallel'
+            ? baseMods | INPUT_MOD_SHIFT
+            : baseMods;
+      const virtualPt =
+        virtualMode !== 'none' ? computeVirtualSecondPoint(virtualMode, pt, width, height) : null;
+      const { slot, virtualSlot } = this.allocateSlot(
+        event.pointerId,
+        displayId,
+        pt.x,
+        pt.y,
+        virtualMode,
+        effectiveMods,
+        virtualPt,
+      );
+
+      const relX = event.clientX - rect.left;
+      const relY = event.clientY - rect.top;
+      this.spawnTouchRipple(displayId, relX, relY);
+      this.upsertPointerDot(displayId, event.pointerId, relX, relY);
+
+      const pressure = Math.max(1, Math.round((event.pressure || 0.5) * 1000));
+      this.emitInput({
+        eventKind: InputEventKind.TOUCH_DOWN,
+        displayId,
+        pointerOrSlot: slot,
+        xOrKeycode: pt.x,
+        yOrScancode: pt.y,
+        pressureOrDeltaX: pressure,
+        deltaY: 0,
+        modifiers: effectiveMods,
+      });
+
+      if (virtualMode !== 'none' && virtualSlot !== null && virtualPt !== null) {
+        const vVis = computeVirtualSecondVisualPos(virtualMode, relX, relY, rect);
+        this.upsertPointerDot(displayId, makeVirtualDotKey(event.pointerId), vVis.x, vVis.y, true);
+        if (virtualMode === 'pinch') {
+          this.showPinchAnchorDot(displayId, rect.width / 2, rect.height / 2);
+        }
+        this.emitInput({
+          eventKind: InputEventKind.TOUCH_DOWN,
+          displayId,
+          pointerOrSlot: virtualSlot,
+          xOrKeycode: virtualPt.x,
+          yOrScancode: virtualPt.y,
+          pressureOrDeltaX: pressure,
+          deltaY: 0,
+          modifiers: effectiveMods,
+        });
+      }
+    });
+
+    target.addEventListener('pointermove', (event: PointerEvent) => {
+      if (!this.interactive) {
+        return;
+      }
+      const active = this.activePointers.get(event.pointerId);
+      if (!active || active.displayId !== displayId) {
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      const { width, height } = surface.resolution;
+      const pt = mapClientPointToDisplay(event.clientX, event.clientY, rect, width, height);
+      const clampedRelX = Math.min(rect.width, Math.max(0, event.clientX - rect.left));
+      const clampedRelY = Math.min(rect.height, Math.max(0, event.clientY - rect.top));
+
+      // Always update local pointer dot(s) immediately for zero visual latency.
+      this.upsertPointerDot(displayId, event.pointerId, clampedRelX, clampedRelY);
+      let virtualPt: { x: number; y: number } | null = null;
+      if (active.virtualMode !== 'none' && active.virtualSlot !== null) {
+        virtualPt = computeVirtualSecondPoint(active.virtualMode, pt, width, height);
+        const vVis = computeVirtualSecondVisualPos(active.virtualMode, clampedRelX, clampedRelY, rect);
+        this.upsertPointerDot(displayId, makeVirtualDotKey(event.pointerId), vVis.x, vVis.y, true);
+      }
+
+      const primaryChanged = pt.x !== active.lastSentX || pt.y !== active.lastSentY;
+      const virtualChanged =
+        virtualPt !== null &&
+        (virtualPt.x !== active.lastSentVirtualX || virtualPt.y !== active.lastSentVirtualY);
+      if (!primaryChanged && !virtualChanged && !active.pendingMove) {
+        return;
+      }
+
+      const pressure = Math.max(1, Math.round((event.pressure || 0.5) * 1000));
+      const effectiveMods =
+        active.virtualMode !== 'none'
+          ? extractModifierMask(event) | active.virtualModifiers
+          : extractModifierMask(event);
+      const moveRecord: InputEventRecord = {
+        eventKind: InputEventKind.TOUCH_MOVE,
+        displayId,
+        pointerOrSlot: active.slot,
+        xOrKeycode: pt.x,
+        yOrScancode: pt.y,
+        pressureOrDeltaX: pressure,
+        deltaY: 0,
+        modifiers: effectiveMods,
+      };
+      const virtualMoveRecord: InputEventRecord | null =
+        virtualPt !== null && active.virtualSlot !== null
+          ? {
+              eventKind: InputEventKind.TOUCH_MOVE,
+              displayId,
+              pointerOrSlot: active.virtualSlot,
+              xOrKeycode: virtualPt.x,
+              yOrScancode: virtualPt.y,
+              pressureOrDeltaX: pressure,
+              deltaY: 0,
+              modifiers: effectiveMods,
+            }
+          : null;
+
+      const now = performance.now();
+      const elapsed = active.lastSentAt > 0 ? now - active.lastSentAt : POINTER_MOVE_THROTTLE_MS;
+      if (elapsed >= POINTER_MOVE_THROTTLE_MS) {
+        if (active.flushTimer !== null) {
+          clearTimeout(active.flushTimer);
+          active.flushTimer = null;
+        }
+        active.pendingMove = null;
+        if (primaryChanged || virtualChanged) {
+          active.lastSentAt = now;
+          active.lastSentX = pt.x;
+          active.lastSentY = pt.y;
+          this.emitInput(moveRecord);
+          if (virtualMoveRecord && virtualPt) {
+            active.lastSentVirtualX = virtualPt.x;
+            active.lastSentVirtualY = virtualPt.y;
+            this.emitInput(virtualMoveRecord);
+          }
+        }
+        return;
+      }
+
+      active.pendingMove = { primary: moveRecord, virtual: virtualMoveRecord };
+      if (active.flushTimer === null) {
+        const waitMs = Math.max(1, Math.ceil(POINTER_MOVE_THROTTLE_MS - elapsed));
+        active.flushTimer = setTimeout(() => {
+          active.flushTimer = null;
+          const pending = active.pendingMove;
+          active.pendingMove = null;
+          if (!this.interactive || !pending || this.activePointers.get(event.pointerId) !== active) {
+            return;
+          }
+          const pChanged =
+            pending.primary.xOrKeycode !== active.lastSentX ||
+            pending.primary.yOrScancode !== active.lastSentY;
+          const vChanged =
+            pending.virtual !== null &&
+            (pending.virtual.xOrKeycode !== active.lastSentVirtualX ||
+              pending.virtual.yOrScancode !== active.lastSentVirtualY);
+          if (pChanged || vChanged) {
+            active.lastSentAt = performance.now();
+            active.lastSentX = pending.primary.xOrKeycode;
+            active.lastSentY = pending.primary.yOrScancode;
+            this.emitInput(pending.primary);
+            if (pending.virtual) {
+              active.lastSentVirtualX = pending.virtual.xOrKeycode;
+              active.lastSentVirtualY = pending.virtual.yOrScancode;
+              this.emitInput(pending.virtual);
+            }
+          }
+        }, waitMs);
+      }
+    });
+
+    const endPointer = (event: PointerEvent) => {
+      const active = this.activePointers.get(event.pointerId);
+      if (!active || active.displayId !== displayId) {
+        return;
+      }
+      if (active.flushTimer !== null) {
+        clearTimeout(active.flushTimer);
+        active.flushTimer = null;
+      }
+      const pending = active.pendingMove;
+      active.pendingMove = null;
+      this.activePointers.delete(event.pointerId);
+      this.removePointerDot(event.pointerId);
+      if (active.virtualSlot !== null) {
+        this.removePointerDot(makeVirtualDotKey(event.pointerId));
+      }
+      if (active.virtualMode === 'pinch') {
+        this.maybeRemovePinchAnchorDot(displayId);
+      }
+      try {
+        if (target.hasPointerCapture?.(event.pointerId)) {
+          target.releasePointerCapture?.(event.pointerId);
+        }
+      } catch {
+        // Ignore release errors.
+      }
+      if (!this.interactive) {
+        return;
+      }
+      const { width, height } = surface.resolution;
+      const pt = mapClientPointToDisplay(
+        event.clientX,
+        event.clientY,
+        target.getBoundingClientRect(),
+        width,
+        height,
+      );
+      const effectiveMods =
+        active.virtualMode !== 'none'
+          ? extractModifierMask(event) | active.virtualModifiers
+          : extractModifierMask(event);
+      const virtualPt =
+        active.virtualMode !== 'none' && active.virtualSlot !== null
+          ? computeVirtualSecondPoint(active.virtualMode, pt, width, height)
+          : null;
+      const pressure = Math.max(1, Math.round((event.pressure || 0.5) * 1000));
+
+      // Guarantee final drag coordinate(s) are flushed before TOUCH_UP.
+      const primaryMoved = pt.x !== active.lastSentX || pt.y !== active.lastSentY;
+      const virtualMoved =
+        virtualPt !== null &&
+        (virtualPt.x !== active.lastSentVirtualX || virtualPt.y !== active.lastSentVirtualY);
+      if (primaryMoved || virtualMoved) {
+        this.emitInput({
+          eventKind: InputEventKind.TOUCH_MOVE,
+          displayId,
+          pointerOrSlot: active.slot,
+          xOrKeycode: pt.x,
+          yOrScancode: pt.y,
+          pressureOrDeltaX: pressure,
+          deltaY: 0,
+          modifiers: effectiveMods,
+        });
+        if (virtualPt !== null && active.virtualSlot !== null) {
+          this.emitInput({
+            eventKind: InputEventKind.TOUCH_MOVE,
+            displayId,
+            pointerOrSlot: active.virtualSlot,
+            xOrKeycode: virtualPt.x,
+            yOrScancode: virtualPt.y,
+            pressureOrDeltaX: pressure,
+            deltaY: 0,
+            modifiers: effectiveMods,
+          });
+        }
+      } else if (pending) {
+        const pDiff =
+          pending.primary.xOrKeycode !== active.lastSentX ||
+          pending.primary.yOrScancode !== active.lastSentY;
+        const vDiff =
+          pending.virtual !== null &&
+          (pending.virtual.xOrKeycode !== active.lastSentVirtualX ||
+            pending.virtual.yOrScancode !== active.lastSentVirtualY);
+        if (pDiff || vDiff) {
+          this.emitInput(pending.primary);
+          if (pending.virtual) {
+            this.emitInput(pending.virtual);
+          }
+        }
+      }
+
+      this.emitInput({
+        eventKind: InputEventKind.TOUCH_UP,
+        displayId,
+        pointerOrSlot: active.slot,
+        xOrKeycode: pt.x,
+        yOrScancode: pt.y,
+        pressureOrDeltaX: 0,
+        deltaY: 0,
+        modifiers: effectiveMods,
+      });
+      if (virtualPt !== null && active.virtualSlot !== null) {
+        this.emitInput({
+          eventKind: InputEventKind.TOUCH_UP,
+          displayId,
+          pointerOrSlot: active.virtualSlot,
+          xOrKeycode: virtualPt.x,
+          yOrScancode: virtualPt.y,
+          pressureOrDeltaX: 0,
+          deltaY: 0,
+          modifiers: effectiveMods,
+        });
+      }
+    };
+
+    target.addEventListener('pointerup', endPointer);
+    target.addEventListener('pointercancel', endPointer);
+
+    target.addEventListener(
+      'wheel',
+      (event: WheelEvent) => {
+        if (!this.interactive) {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        const { width, height } = surface.resolution;
+        const pt = mapClientPointToDisplay(
+          event.clientX,
+          event.clientY,
+          target.getBoundingClientRect(),
+          width,
+          height,
+        );
+        this.emitInput({
+          eventKind: InputEventKind.SCROLL,
+          displayId,
+          pointerOrSlot: 0,
+          xOrKeycode: pt.x,
+          yOrScancode: pt.y,
+          pressureOrDeltaX: Math.round(event.deltaX),
+          deltaY: Math.round(event.deltaY),
+          modifiers: extractModifierMask(event),
+        });
+      },
+      { passive: false },
+    );
+
+    pane.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (this.tryHandleShortcut(event, true)) {
+        return;
+      }
+      if (!this.interactive) {
+        event.preventDefault();
+        return;
+      }
+      const keycode = mapKeyboardEventToOhosKeycode(event);
+      if (keycode <= 0) {
+        return;
+      }
+      event.preventDefault();
+      this.emitInput({
+        eventKind: InputEventKind.KEY_DOWN,
+        displayId,
+        pointerOrSlot: 0,
+        xOrKeycode: keycode,
+        yOrScancode: 0,
+        pressureOrDeltaX: 0,
+        deltaY: 0,
+        modifiers: extractModifierMask(event),
+      });
+    });
+
+    pane.addEventListener('keyup', (event: KeyboardEvent) => {
+      if (!this.interactive || this.isConsumedShortcutKey(event)) {
+        return;
+      }
+      const keycode = mapKeyboardEventToOhosKeycode(event);
+      if (keycode <= 0) {
+        return;
+      }
+      event.preventDefault();
+      this.emitInput({
+        eventKind: InputEventKind.KEY_UP,
+        displayId,
+        pointerOrSlot: 0,
+        xOrKeycode: keycode,
+        yOrScancode: 0,
+        pressureOrDeltaX: 0,
+        deltaY: 0,
+        modifiers: extractModifierMask(event),
+      });
+    });
+
+    return pane;
+  }
+
+  private spawnTouchRipple(displayId: 0 | 1, relX: number, relY: number): void {
+    const layer = this.rippleLayers.get(displayId);
+    if (!layer) {
+      return;
+    }
+    const ripple = document.createElement('span');
+    ripple.className = 'touch-ripple';
+    ripple.style.left = `${Math.round(relX)}px`;
+    ripple.style.top = `${Math.round(relY)}px`;
+    layer.appendChild(ripple);
+
+    const cleanup = () => {
+      ripple.remove();
+    };
+    ripple.addEventListener('animationend', cleanup, { once: true });
+    const timer = setTimeout(() => {
+      this.rippleTimers.delete(timer);
+      cleanup();
+    }, 420);
+    this.rippleTimers.add(timer);
+  }
+
+  private upsertPointerDot(
+    displayId: 0 | 1,
+    pointerId: number,
+    relX: number,
+    relY: number,
+    isVirtual = false,
+  ): void {
+    const layer = this.rippleLayers.get(displayId);
+    if (!layer) {
+      return;
+    }
+    let dot = this.pointerDots.get(pointerId);
+    if (!dot) {
+      dot = document.createElement('span');
+      dot.className = isVirtual ? 'touch-pointer-dot touch-pointer-dot-virtual' : 'touch-pointer-dot';
+      layer.appendChild(dot);
+      this.pointerDots.set(pointerId, dot);
+    }
+    dot.style.left = `${Math.round(relX)}px`;
+    dot.style.top = `${Math.round(relY)}px`;
+  }
+
+  private showPinchAnchorDot(displayId: 0 | 1, relX: number, relY: number): void {
+    const layer = this.rippleLayers.get(displayId);
+    if (!layer) {
+      return;
+    }
+    let anchor = this.pinchAnchorDots.get(displayId);
+    if (!anchor) {
+      anchor = document.createElement('span');
+      anchor.className = 'touch-pinch-anchor';
+      layer.appendChild(anchor);
+      this.pinchAnchorDots.set(displayId, anchor);
+    }
+    anchor.style.left = `${Math.round(relX)}px`;
+    anchor.style.top = `${Math.round(relY)}px`;
+  }
+
+  private maybeRemovePinchAnchorDot(displayId: 0 | 1): void {
+    for (const active of this.activePointers.values()) {
+      if (active.displayId === displayId && active.virtualMode === 'pinch') {
+        return;
+      }
+    }
+    const anchor = this.pinchAnchorDots.get(displayId);
+    if (anchor) {
+      anchor.remove();
+      this.pinchAnchorDots.delete(displayId);
+    }
+  }
+
+  private removePointerDot(pointerId: number): void {
+    const dot = this.pointerDots.get(pointerId);
+    if (dot) {
+      dot.remove();
+      this.pointerDots.delete(pointerId);
+    }
+  }
+
+  private clearAllPointerDots(): void {
+    for (const dot of this.pointerDots.values()) {
+      dot.remove();
+    }
+    this.pointerDots.clear();
+    for (const anchor of this.pinchAnchorDots.values()) {
+      anchor.remove();
+    }
+    this.pinchAnchorDots.clear();
+  }
+
+  private clearAllActivePointers(): void {
+    for (const active of this.activePointers.values()) {
+      if (active.flushTimer !== null) {
+        clearTimeout(active.flushTimer);
+        active.flushTimer = null;
+      }
+      active.pendingMove = null;
+    }
+    this.activePointers.clear();
+  }
+
+  private triggerButtonPressFeedback(btn: HTMLButtonElement): void {
+    btn.classList.add('is-pressed');
+    const timer = setTimeout(() => {
+      this.buttonPressTimers.delete(timer);
+      btn.classList.remove('is-pressed');
+    }, 220);
+    this.buttonPressTimers.add(timer);
+  }
+
+  private allocateSlot(
+    pointerId: number,
+    displayId: 0 | 1,
+    x: number,
+    y: number,
+    virtualMode: VirtualGestureMode,
+    virtualModifiers: number,
+    virtualPt: { x: number; y: number } | null,
+  ): { slot: number; virtualSlot: number | null } {
+    const existing = this.activePointers.get(pointerId);
+    if (existing) {
+      if (existing.flushTimer !== null) {
+        clearTimeout(existing.flushTimer);
+        existing.flushTimer = null;
+      }
+      existing.displayId = displayId;
+      existing.lastSentAt = 0;
+      existing.lastSentX = x;
+      existing.lastSentY = y;
+      existing.virtualMode = virtualMode;
+      existing.virtualModifiers = virtualModifiers;
+      existing.lastSentVirtualX = virtualPt?.x ?? 0;
+      existing.lastSentVirtualY = virtualPt?.y ?? 0;
+      existing.pendingMove = null;
+      if (virtualMode !== 'none' && existing.virtualSlot === null) {
+        existing.virtualSlot = this.findFreeSlot(existing.slot);
+      } else if (virtualMode === 'none') {
+        existing.virtualSlot = null;
+      }
+      return { slot: existing.slot, virtualSlot: existing.virtualSlot };
+    }
+
+    const slot = this.findFreeSlot();
+    const virtualSlot = virtualMode !== 'none' ? this.findFreeSlot(slot) : null;
+    this.activePointers.set(pointerId, {
+      slot,
+      virtualSlot,
+      virtualMode,
+      virtualModifiers,
+      displayId,
+      lastSentAt: 0,
+      lastSentX: x,
+      lastSentY: y,
+      lastSentVirtualX: virtualPt?.x ?? 0,
+      lastSentVirtualY: virtualPt?.y ?? 0,
+      pendingMove: null,
+      flushTimer: null,
+    });
+    return { slot, virtualSlot };
+  }
+
+  private findFreeSlot(excludeSlot?: number): number {
+    const usedSlots = new Set<number>();
+    for (const v of this.activePointers.values()) {
+      usedSlots.add(v.slot);
+      if (v.virtualSlot !== null) {
+        usedSlots.add(v.virtualSlot);
+      }
+    }
+    if (excludeSlot !== undefined) {
+      usedSlots.add(excludeSlot);
+    }
+    let slot = 0;
+    while (usedSlots.has(slot) && slot < 9) {
+      slot += 1;
+    }
+    return slot;
+  }
+
+  private focusDisplay(displayId: 0 | 1): void {
+    if (this.activeDisplayId !== displayId) {
+      this.activeDisplayId = displayId;
+      this.syncStreamMetrics();
+      this.options.onDisplayFocusChange?.(displayId);
+    }
+  }
+
+  private emitKeyTap(keycode: number): void {
+    if (!this.interactive) {
+      return;
+    }
+    this.emitInput({
+      eventKind: InputEventKind.KEY_DOWN,
+      displayId: this.activeDisplayId,
+      pointerOrSlot: 0,
+      xOrKeycode: keycode,
+      yOrScancode: 0,
+      pressureOrDeltaX: 0,
+      deltaY: 0,
+      modifiers: 0,
+    });
+    this.emitInput({
+      eventKind: InputEventKind.KEY_UP,
+      displayId: this.activeDisplayId,
+      pointerOrSlot: 0,
+      xOrKeycode: keycode,
+      yOrScancode: 0,
+      pressureOrDeltaX: 0,
+      deltaY: 0,
+      modifiers: 0,
+    });
+  }
+
+  private emitInput(record: InputEventRecord): void {
+    if (!this.interactive) {
+      void this.lockReason;
+      return;
+    }
+    this.options.onInput?.(record);
+  }
+}

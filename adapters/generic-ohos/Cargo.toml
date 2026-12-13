@@ -1,0 +1,26 @@
+[package]
+name = "uniodeck-adapter-generic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniodeck-adapters.workspace = true
+uniodeck-proto.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tempfile.workspace = true

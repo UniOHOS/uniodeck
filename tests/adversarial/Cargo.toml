@@ -1,0 +1,32 @@
+[package]
+name = "uniodeck-adversarial-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+hex.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uniodeck-adapter-generic.workspace = true
+uniodeck-adapters.workspace = true
+uniodeck-core.workspace = true
+uniodeck-daemon.workspace = true
+uniodeck-hil.workspace = true
+uniodeck-mcp.workspace = true
+uniodeck-media.workspace = true
+uniodeck-proto.workspace = true
+uniodeck-transport.workspace = true

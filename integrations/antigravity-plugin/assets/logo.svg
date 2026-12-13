@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>UnioDeck</title>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="#141923" stroke="#2D384B" stroke-width="2.5"/>
+  <!-- Secondary / telemetry deck panel -->
+  <rect x="62" y="34" width="38" height="54" rx="7" fill="#1C2636" stroke="#38BDF8" stroke-width="2.5"/>
+  <path d="M70 57 L76 57 L80 49 L85 65 L89 57 L93 57" fill="none" stroke="#2DD4BF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="70" y1="73" x2="92" y2="73" stroke="#64748B" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="70" y1="80" x2="84" y2="80" stroke="#64748B" stroke-width="2.5" stroke-linecap="round"/>
+  <!-- Primary device display panel -->
+  <rect x="28" y="28" width="42" height="66" rx="8" fill="#1F2937" stroke="#E6EDF3" stroke-width="3"/>
+  <rect x="34" y="37" width="30" height="44" rx="3" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
+  <circle cx="49" cy="87.5" r="2.2" fill="#E6EDF3"/>
+  <!-- Unified deck dock base -->
+  <path d="M36 101 L92 101" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
+  <!-- Live link status indicator -->
+  <circle cx="91" cy="43" r="3.5" fill="#2DD4BF"/>
+</svg>

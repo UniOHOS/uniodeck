@@ -1,0 +1,11 @@
+{
+  "name": "uniodeck-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "ui:typecheck": "pnpm --filter @uniodeck/ui typecheck",
+    "ui:test": "pnpm --filter @uniodeck/ui test",
+    "ui:build": "pnpm --filter @uniodeck/ui build",
+    "desktop:build": "pnpm --filter uniodeck-desktop tauri build --no-bundle"
+  }
+}
