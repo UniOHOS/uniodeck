@@ -14,6 +14,7 @@ pub mod http_api;
 pub mod lifecycle_exec;
 pub mod live_collector;
 pub mod live_streamer;
+pub mod physical_optical;
 pub mod regression_runner;
 pub mod ws_hub;
 
@@ -45,6 +46,11 @@ pub use device_manager::{
 };
 pub use h264_mjpeg_bridge::BridgeOutputFormat;
 pub use http_api::build_router;
+pub use physical_optical::{
+    FfmpegOpticalSource, MemoryFixtureSource, OpticalCalibrationDto, OpticalCalibrationRequest,
+    OpticalSnapshotRequest, OpticalSnapshotResponse, PhysicalCameraInfo, PhysicalCaptureSource,
+    PhysicalOpticalManager,
+};
 pub use ws_hub::{WS_AUTH_TIMEOUT, WS_SERVER_PING_INTERVAL, negotiate_video_mode};
 
 /// Shared Axum application state.

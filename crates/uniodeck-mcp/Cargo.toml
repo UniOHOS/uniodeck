@@ -29,3 +29,5 @@ uniodeck-daemon.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+uniodeck-media.workspace = true
+uniodeck-proto.workspace = true

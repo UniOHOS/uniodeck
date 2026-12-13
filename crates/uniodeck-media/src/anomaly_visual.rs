@@ -388,7 +388,7 @@ fn dual_fnv1a_128(data: &[u8]) -> (u64, u64) {
     (h1, h2)
 }
 
-fn detect_four_color_horizontal_bars(
+pub(crate) fn detect_four_color_horizontal_bars(
     frame: &PixelFrame<'_>,
     config: &VisualDetectorConfig,
 ) -> Option<VisualAnomaly> {

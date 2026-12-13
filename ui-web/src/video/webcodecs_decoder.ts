@@ -52,6 +52,7 @@ export interface WebCodecsProbeResult {
 
 export interface VideoDecoderHooks {
   onFrameRendered?: (width: number, height: number, ptsUs: bigint) => void;
+  onFrameTiming?: (decodeRenderMs: number) => void;
   onFirstVisualFrame?: () => void;
   onFrameDropped?: (delta: number, total: number) => void;
   onError?: (err: Error) => void;

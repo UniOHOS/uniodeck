@@ -1,8 +1,10 @@
 //! HTTP REST control-plane routes (`/api/v1/*`) and static `ui-web/dist/` hosting matching
 //! `protocol/spec/daemon-api-v1.md`.
 
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -10,6 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
 use uniodeck_core::{BaselineDiffError, CallerAuth, LeaseGateError, LeaseGateState, LogQuery};
@@ -22,6 +25,10 @@ use crate::auth::{
 };
 use crate::device_manager::{
     DaemonProfile, DeviceManagerError, RegressionRequestDto, UiActRequestDto,
+};
+use crate::physical_optical::{
+    OpticalCalibrationRequest, OpticalSnapshotRequest, ensure_optical_capture_allowed,
+    spawn_ffmpeg_mjpeg_stream,
 };
 use crate::ws_hub::ws_device_handler;
 
@@ -60,6 +67,28 @@ pub fn build_router(state: Arc<AppState>, ui_dist_dir: Option<PathBuf>) -> Route
         .route("/api/v1/baselines/diff", get(baselines_diff_handler))
         .route("/api/v1/hil/status", get(hil_status_handler))
         .route("/api/v1/hil/control", post(hil_control_handler))
+        .route(
+            "/api/v1/physical/cameras",
+            get(list_physical_cameras_handler),
+        )
+        .route(
+            "/api/v1/devices/{id}/physical/calibration",
+            get(get_physical_calibration_handler)
+                .post(post_physical_calibration_handler)
+                .delete(delete_physical_calibration_handler),
+        )
+        .route(
+            "/api/v1/devices/{id}/physical/snapshot",
+            post(post_physical_snapshot_handler),
+        )
+        .route(
+            "/api/v1/devices/{id}/physical/frame",
+            get(get_physical_frame_handler),
+        )
+        .route(
+            "/api/v1/devices/{id}/physical/stream",
+            get(get_physical_stream_handler),
+        )
         .route("/ws/v1/devices/{id}", get(ws_device_handler))
         .with_state(state);
 
@@ -127,7 +156,7 @@ async fn cors_origin_middleware(
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, OPTIONS"),
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -198,6 +227,12 @@ fn map_manager_error(err: DeviceManagerError) -> ApiError {
             other.to_string(),
             true,
         ),
+        DeviceManagerError::PrivacyProtected(msg) => {
+            ApiError::new(StatusCode::FORBIDDEN, "ERR_PRIVACY_PROTECTED", msg, false)
+        }
+        DeviceManagerError::OpticalUnavailable(msg) => {
+            ApiError::not_found("ERR_OPTICAL_CAMERA_UNAVAILABLE", msg)
+        }
         other => ApiError::internal(other.to_string()),
     }
 }
@@ -208,17 +243,33 @@ async fn health_handler(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     validate_origin_header(&headers, &state.origin_allowlist)?;
+    let stall_count = state
+        .devices
+        .registered_device_ids()
+        .into_iter()
+        .filter(|id| {
+            state
+                .devices
+                .get_device(id)
+                .is_ok_and(|dev| dev.physical_display_health_snapshot().stall_detected)
+        })
+        .count();
+    let stall_detected = stall_count > 0;
     let body = match state.devices.runtime_mode() {
         DaemonProfile::OfflineSimulation => serde_json::json!({
             "ok": true,
             "version": DAEMON_VERSION,
             "profile": "offline-simulation-v2",
+            "physical_stall_detected": stall_detected,
+            "physical_display_stall_count": stall_count,
         }),
         DaemonProfile::LiveDev => serde_json::json!({
             "ok": true,
             "profile": "live-dev-v2",
             "mode": "live-dev",
             "version": DAEMON_VERSION,
+            "physical_stall_detected": stall_detected,
+            "physical_display_stall_count": stall_count,
         }),
     };
     Ok(Json(body))
@@ -1088,4 +1139,261 @@ const fn log_source_upper(src: LogSource) -> &'static str {
         LogSource::Agent => "AGENT",
         LogSource::AdapterDiag => "ADAPTER_DIAG",
     }
+}
+
+/// `GET /api/v1/physical/cameras`
+async fn list_physical_cameras_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let cameras = state.devices.list_physical_cameras().await;
+    Ok(Json(serde_json::json!({ "cameras": cameras })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PhysicalCameraQuery {
+    camera_id: Option<String>,
+}
+
+/// `GET /api/v1/devices/{id}/physical/calibration`
+async fn get_physical_calibration_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(q): Query<PhysicalCameraQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let calibration = state
+        .devices
+        .get_physical_calibration(&device_id, q.camera_id.as_deref())
+        .await
+        .map_err(map_manager_error)?;
+    Ok(Json(serde_json::json!({
+        "calibrated": calibration.is_some(),
+        "calibration": calibration,
+    })))
+}
+
+/// `POST /api/v1/devices/{id}/physical/calibration`
+async fn post_physical_calibration_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<OpticalCalibrationRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let calibration = state
+        .devices
+        .save_physical_calibration(&device_id, req)
+        .await
+        .map_err(map_manager_error)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "calibrated": true,
+        "calibration": calibration,
+    })))
+}
+
+/// `DELETE /api/v1/devices/{id}/physical/calibration`
+async fn delete_physical_calibration_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(q): Query<PhysicalCameraQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let removed = state
+        .devices
+        .delete_physical_calibration(&device_id, q.camera_id.as_deref())
+        .await
+        .map_err(map_manager_error)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "removed": removed,
+    })))
+}
+
+/// `POST /api/v1/devices/{id}/physical/snapshot`
+async fn post_physical_snapshot_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+    payload: Option<Json<OpticalSnapshotRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let req = payload.map(|Json(v)| v).unwrap_or_default();
+    let res = state
+        .devices
+        .capture_physical_snapshot(&device_id, &req)
+        .await
+        .map_err(map_manager_error)?;
+    let val = serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(val))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PhysicalFrameQuery {
+    camera_id: Option<String>,
+    #[serde(default)]
+    rectified: bool,
+    #[serde(default = "default_stream_fps")]
+    fps: u8,
+}
+
+const fn default_stream_fps() -> u8 {
+    5
+}
+
+/// `GET /api/v1/devices/{id}/physical/frame`
+async fn get_physical_frame_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(q): Query<PhysicalFrameQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let png_bytes = state
+        .devices
+        .capture_physical_frame_png(&device_id, q.camera_id.as_deref(), q.rectified)
+        .await
+        .map_err(map_manager_error)?;
+
+    let mut resp = Response::new(axum::body::Body::from(png_bytes));
+    let hdrs = resp.headers_mut();
+    hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+const OPTICAL_MJPEG_BOUNDARY: &str = "uniodeck_opt_frame";
+
+fn format_multipart_part(content_type: &str, payload: &[u8]) -> Bytes {
+    let header_str = format!(
+        "--{OPTICAL_MJPEG_BOUNDARY}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    );
+    let mut out = Vec::with_capacity(header_str.len() + payload.len() + 2);
+    out.extend_from_slice(header_str.as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(b"\r\n");
+    Bytes::from(out)
+}
+
+/// `GET /api/v1/devices/{id}/physical/stream` (on-demand low-FPS MJPEG/multipart preview stream).
+/// Dropping the HTTP response stream immediately decrements subscriber count and kills any child
+/// `ffmpeg` process.
+async fn get_physical_stream_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(q): Query<PhysicalFrameQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let dev = state
+        .devices
+        .get_device(&device_id)
+        .map_err(map_manager_error)?;
+    ensure_optical_capture_allowed(&dev).map_err(map_manager_error)?;
+
+    let optical = Arc::clone(state.devices.optical());
+    let camera = optical
+        .resolve_camera(q.camera_id.as_deref())
+        .await
+        .map_err(map_manager_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "ERR_OPTICAL_CAMERA_UNAVAILABLE",
+                "no host USB/UVC optical camera available",
+            )
+        })?;
+
+    let fps = q.fps.clamp(1, 10);
+    let rectified = q.rectified;
+    let src = optical.source();
+    let subscription = optical.subscribe_stream();
+
+    let body = if !rectified && src.supports_ffmpeg_stream() {
+        let (fmt, input_target) = src
+            .resolve_ffmpeg_input(&camera.camera_id)
+            .await
+            .ok_or_else(|| {
+                ApiError::not_found(
+                    "ERR_OPTICAL_CAMERA_UNAVAILABLE",
+                    "optical camera input vanished before stream start",
+                )
+            })?;
+        let rx = spawn_ffmpeg_mjpeg_stream(fmt, input_target, fps, subscription.stop_receiver());
+        let stream = futures_util::stream::unfold(
+            (rx, subscription, dev),
+            |(mut rx, sub, dev)| async move {
+                if ensure_optical_capture_allowed(&dev).is_err() {
+                    return None;
+                }
+                match rx.recv().await {
+                    Some(jpeg_bytes) => {
+                        let part = format_multipart_part("image/jpeg", &jpeg_bytes);
+                        Some((Ok::<Bytes, Infallible>(part), (rx, sub, dev)))
+                    }
+                    None => None,
+                }
+            },
+        );
+        axum::body::Body::from_stream(stream)
+    } else {
+        let period = Duration::from_millis((1000 / u64::from(fps)).max(100));
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let cam_id = camera.camera_id;
+        let stream = futures_util::stream::unfold(
+            (
+                ticker,
+                subscription,
+                optical,
+                dev,
+                device_id,
+                cam_id,
+                rectified,
+            ),
+            |(mut ticker, sub, optical, dev, device_id, cam_id, rectified)| async move {
+                ticker.tick().await;
+                if *sub.stop_receiver().borrow() {
+                    return None;
+                }
+                let png = optical
+                    .capture_frame_png_bytes(&device_id, &dev, Some(&cam_id), rectified)
+                    .await
+                    .ok()?;
+                let part = format_multipart_part("image/png", &png);
+                Some((
+                    Ok::<Bytes, Infallible>(part),
+                    (ticker, sub, optical, dev, device_id, cam_id, rectified),
+                ))
+            },
+        );
+        axum::body::Body::from_stream(stream)
+    };
+
+    let mut resp = Response::new(body);
+    let hdrs = resp.headers_mut();
+    let content_type = format!("multipart/x-mixed-replace; boundary={OPTICAL_MJPEG_BOUNDARY}");
+    if let Ok(val) = HeaderValue::from_str(&content_type) {
+        hdrs.insert(header::CONTENT_TYPE, val);
+    }
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
 }

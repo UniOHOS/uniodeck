@@ -53,6 +53,8 @@ function extractRawCodecString(codecOrMime: string): string {
   return trimmed.replace(/^["']|["']$/g, '');
 }
 
+export type VideoLoadingStage = 'connecting' | 'starting-agent' | 'waiting-keyframe' | 'ready';
+
 export interface VideoSurfaceStats {
   mode: NegotiatedVideoMode;
   width: number;
@@ -60,6 +62,9 @@ export interface VideoSurfaceStats {
   frameWidth: number;
   frameHeight: number;
   fps: number;
+  bitrateKbps: number;
+  frameIntervalMs: number;
+  decodeRenderMs: number;
   decodedFrames: number;
   droppedFrames: number;
   privacyBlanked: boolean;
@@ -256,6 +261,16 @@ export class VideoSurface {
   private decodedFrames = 0;
   private droppedFrames = 0;
   private fps = 0;
+  private bitrateKbps = 0;
+  private frameIntervalMs = 0;
+  private decodeRenderMs = 0;
+  private lastRenderAtMs: number | null = null;
+  private readonly inboundRateSamples: Array<{ atMs: number; bytes: number }> = [];
+  private loadingStage: VideoLoadingStage = 'ready';
+  private yuvVisualReady = false;
+  private readonly loadingOverlayElement: HTMLDivElement;
+  private readonly loadingTitleEl: HTMLDivElement;
+  private readonly loadingDetailEl: HTMLDivElement;
   private fpsWindowStart: number | null = null;
   private fpsWindowFrames = 0;
 
@@ -303,6 +318,26 @@ export class VideoSurface {
     this.videoElement.autoplay = true;
     this.videoElement.hidden = true;
     this.element.appendChild(this.videoElement);
+
+    // Cold-start loading overlay hidden immediately upon first frame, screen-off, or privacy curtain.
+    this.loadingOverlayElement = document.createElement('div');
+    this.loadingOverlayElement.className = 'video-loading-overlay';
+    this.loadingOverlayElement.hidden = true;
+    this.loadingOverlayElement.setAttribute('role', 'status');
+    this.loadingOverlayElement.setAttribute('aria-live', 'polite');
+
+    const loadingSpinner = document.createElement('div');
+    loadingSpinner.className = 'video-loading-spinner';
+    loadingSpinner.setAttribute('aria-hidden', 'true');
+
+    this.loadingTitleEl = document.createElement('div');
+    this.loadingTitleEl.className = 'video-loading-title';
+
+    this.loadingDetailEl = document.createElement('div');
+    this.loadingDetailEl.className = 'video-loading-detail';
+
+    this.loadingOverlayElement.append(loadingSpinner, this.loadingTitleEl, this.loadingDetailEl);
+    this.element.appendChild(this.loadingOverlayElement);
 
     // Friendly display-off overlay with one-click Power wake button.
     this.screenOffOverlayElement = document.createElement('div');
@@ -468,7 +503,31 @@ export class VideoSurface {
   resetDisplayPowerState(): void {
     this.displayDpmsOn = null;
     this.displayBrightness = null;
+    this.yuvVisualReady = false;
+    this.hasCanvasStillFrame = false;
+    this.fmp4VisualReady = false;
+    this.decodedFrames = 0;
+    this.fps = 0;
+    this.bitrateKbps = 0;
+    this.frameIntervalMs = 0;
+    this.decodeRenderMs = 0;
+    this.lastRenderAtMs = null;
+    this.inboundRateSamples.length = 0;
     this.syncScreenOffOverlay();
+    this.syncLoadingOverlay();
+    this.syncHudMetrics();
+    this.options.onStatsChange?.(this.getStats());
+  }
+
+  setLoadingStage(stage: VideoLoadingStage): void {
+    this.loadingStage = stage;
+    if (stage === 'connecting') {
+      this.decodedFrames = 0;
+      this.yuvVisualReady = false;
+      this.hasCanvasStillFrame = false;
+      this.fmp4VisualReady = false;
+    }
+    this.syncLoadingOverlay();
   }
 
   setWakeButtonEnabled(enabled: boolean): void {
@@ -511,6 +570,9 @@ export class VideoSurface {
       frameWidth: this.frameWidth,
       frameHeight: this.frameHeight,
       fps: this.fps,
+      bitrateKbps: this.bitrateKbps,
+      frameIntervalMs: this.frameIntervalMs,
+      decodeRenderMs: this.decodeRenderMs,
       decodedFrames: this.decodedFrames,
       droppedFrames: this.droppedFrames,
       privacyBlanked: this.isPrivacyBlanked,
@@ -523,6 +585,13 @@ export class VideoSurface {
     return {
       width: this.frameWidth > 0 ? this.frameWidth : this.logicalWidth,
       height: this.frameHeight > 0 ? this.frameHeight : this.logicalHeight,
+    };
+  }
+
+  get stageFitDimensions(): { width: number; height: number } {
+    return {
+      width: this.logicalWidth,
+      height: this.logicalHeight,
     };
   }
 
@@ -686,17 +755,27 @@ export class VideoSurface {
       );
     } else if (mode === 'yuv420p-webgl') {
       this.fmp4VisualReady = false;
+      this.yuvVisualReady = false;
       delete this.videoElement.dataset['warmingUp'];
-      this.canvasElement.hidden = true;
+      const keepStillCanvas = this.hasCanvasStillFrame && !this.isPrivacyBlanked;
+      this.canvasElement.hidden = !keepStillCanvas;
       this.videoElement.hidden = true;
-      this.webglCanvasElement.hidden = this.isPrivacyBlanked;
+      this.webglCanvasElement.hidden = this.isPrivacyBlanked || keepStillCanvas;
       this.hudModeEl.textContent = t('video.modeWebGl');
       this.decoder = new WebGlYuvVideoDecoder(this.webglCanvasElement, {
         onFrameRendered: (w: number, h: number, _ptsUs: bigint) => {
           if (this.activeMode !== 'yuv420p-webgl' || this.isPrivacyBlanked) {
             return;
           }
+          if (!this.yuvVisualReady) {
+            this.yuvVisualReady = true;
+            this.hasCanvasStillFrame = false;
+            this.syncPrivacyCurtain();
+          }
           this.recordRenderedFrame(w, h);
+        },
+        onFrameTiming: (decodeMs: number) => {
+          this.recordFrameTiming(decodeMs);
         },
         onFrameDropped: (delta: number) => {
           this.recordDroppedFrames(delta);
@@ -731,6 +810,12 @@ export class VideoSurface {
           this.hasCanvasStillFrame = true;
           this.canvasStillPending = false;
           this.recordRenderedFrame(w, h);
+        },
+        onFrameTiming: (decodeMs: number) => {
+          this.recordFrameTiming(decodeMs);
+        },
+        onFrameDropped: (delta: number) => {
+          this.recordDroppedFrames(delta);
         },
         onError: () => {
           if (mjpegRef && this.pendingStillDecoder === mjpegRef) {
@@ -796,6 +881,20 @@ export class VideoSurface {
     }
 
     if (frame.payload.byteLength > 0) {
+      const sampleAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.inboundRateSamples.push({ atMs: sampleAt, bytes: frame.payload.byteLength });
+      const cutoff = sampleAt - 2_000;
+      while (this.inboundRateSamples.length > 0 && this.inboundRateSamples[0]!.atMs < cutoff) {
+        this.inboundRateSamples.shift();
+      }
+      if (this.inboundRateSamples.length >= 2) {
+        const firstAt = this.inboundRateSamples[0]!.atMs;
+        const spanMs = sampleAt - firstAt;
+        if (spanMs >= 150) {
+          const totalBytes = this.inboundRateSamples.reduce((acc, s) => acc + s.bytes, 0);
+          this.bitrateKbps = Math.round((totalBytes * 8) / spanMs);
+        }
+      }
       if (sniffImageMimeType(frame.payload) !== null) {
         if (this.activeMode !== 'mjpeg-delta') {
           this.activateMode('mjpeg-delta');
@@ -926,6 +1025,7 @@ export class VideoSurface {
     this.screenOffTitleEl.textContent = t('stage.screenOff.title');
     this.screenOffDescEl.textContent = t('stage.screenOff.desc');
     this.screenOffWakeBtn.textContent = t('stage.screenOff.wakeBtn');
+    this.syncLoadingOverlay();
     this.syncPrivacyCurtainCopy();
   }
 
@@ -1033,8 +1133,9 @@ export class VideoSurface {
     } else if (this.activeMode === 'yuv420p-webgl') {
       delete this.videoElement.dataset['warmingUp'];
       this.videoElement.hidden = true;
-      this.canvasElement.hidden = true;
-      this.webglCanvasElement.hidden = false;
+      const keepStillCanvas = !this.yuvVisualReady && this.hasCanvasStillFrame;
+      this.canvasElement.hidden = !keepStillCanvas;
+      this.webglCanvasElement.hidden = keepStillCanvas;
     } else if (this.activeMode === 'fmp4-lowlatency') {
       this.webglCanvasElement.hidden = true;
       const keepStillCanvasVisible =
@@ -1070,6 +1171,29 @@ export class VideoSurface {
     const showOverlay = isScreenOff && !this.isPrivacyBlanked;
     this.screenOffOverlayElement.hidden = !showOverlay;
     this.element.dataset['screenOff'] = showOverlay ? 'true' : 'false';
+    this.syncLoadingOverlay();
+  }
+
+  private syncLoadingOverlay(): void {
+    const isScreenOff = this.displayDpmsOn === false && this.displayBrightness === 0;
+    const visible =
+      this.loadingStage !== 'ready' &&
+      this.decodedFrames === 0 &&
+      !this.hasCanvasStillFrame &&
+      !this.isPrivacyBlanked &&
+      !isScreenOff;
+    this.loadingOverlayElement.hidden = !visible;
+    this.element.dataset['loadingStage'] = visible ? this.loadingStage : 'ready';
+    if (!visible) {
+      return;
+    }
+    this.loadingTitleEl.textContent =
+      this.loadingStage === 'connecting'
+        ? t('video.loadingConnecting')
+        : this.loadingStage === 'starting-agent'
+          ? t('video.loadingStartingAgent')
+          : t('video.loadingWaitingKeyframe');
+    this.loadingDetailEl.textContent = t('video.loadingDetail');
   }
 
   private syncHudMetrics(): void {
@@ -1080,8 +1204,34 @@ export class VideoSurface {
         : `${this.logicalWidth}x${this.logicalHeight}`;
   }
 
+  private recordFrameTiming(decodeRenderMs: number): void {
+    if (!Number.isFinite(decodeRenderMs) || decodeRenderMs < 0) {
+      return;
+    }
+    this.decodeRenderMs =
+      this.decodeRenderMs > 0
+        ? Math.round((this.decodeRenderMs * 0.7 + decodeRenderMs * 0.3) * 100) / 100
+        : Math.round(decodeRenderMs * 100) / 100;
+    this.options.onStatsChange?.(this.getStats());
+  }
+
   private recordRenderedFrame(width: number, height: number): void {
     this.decodedFrames += 1;
+    if (this.loadingStage !== 'ready') {
+      this.loadingStage = 'ready';
+    }
+    this.syncLoadingOverlay();
+    const renderAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (this.lastRenderAtMs !== null) {
+      const gap = renderAt - this.lastRenderAtMs;
+      if (gap >= 2 && gap <= 2500) {
+        this.frameIntervalMs =
+          this.frameIntervalMs > 0
+            ? Math.round((this.frameIntervalMs * 0.7 + gap * 0.3) * 10) / 10
+            : Math.round(gap * 10) / 10;
+      }
+    }
+    this.lastRenderAtMs = renderAt;
     if (width > 0 && height > 0) {
       const prevFrameW = this.frameWidth;
       const prevFrameH = this.frameHeight;

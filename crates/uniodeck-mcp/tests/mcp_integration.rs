@@ -124,7 +124,7 @@ async fn mcp_stdio_e2e_against_embedded_uniodeckd() {
     assert_eq!(ping_resp["id"], 2);
     assert!(ping_resp["result"].is_object());
 
-    // 2. tools/list: exact 12 tools, all qualified names <= 32 (and <= 64).
+    // 2. tools/list: exact 13 tools, all qualified names <= 40 (and <= 64).
     let list_resp = rpc_roundtrip(
         &mut client_to_srv,
         &mut client_rx,
@@ -134,7 +134,7 @@ async fn mcp_stdio_e2e_against_embedded_uniodeckd() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for t in tools {
         let name = t["name"].as_str().expect("tool name");
         let full = qualified_tool_name(name);
@@ -919,4 +919,366 @@ srv.serve_forever()
             libc::kill(pid, libc::SIGTERM);
         }
     }
+}
+
+#[tokio::test]
+async fn mcp_device_status_and_forensic_bundle_surface_physical_display_health() {
+    use uniodeck_core::{LogLevel, LogSource};
+
+    let work = test_workdir("mcp_l1_physical_health");
+    let state_dir = work.path().join("live_state");
+    let reg_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../uniodeck-core/tests/fixtures/kettu_live_lock.md");
+    let live_daemon = uniodeck_daemon::start_live_dev_daemon(DaemonLaunchConfig {
+        profile: uniodeck_daemon::DaemonProfile::LiveDev,
+        state_dir: state_dir.clone(),
+        registry_path: Some(reg_path),
+        auto_discover: false,
+        hdc_bin: Some("/nonexistent-offline-hdc".to_owned()),
+        fastboot_bin: Some("/nonexistent-offline-fastboot".to_owned()),
+        ..DaemonLaunchConfig::default()
+    })
+    .await
+    .expect("start live-dev daemon");
+
+    let dev_id = "phys-mcp-l1-01";
+    let identity = serde_json::from_value(json!({
+        "device_id": dev_id,
+        "serial": "MCPSECRET12345",
+        "alias": "MCP L1 Probe Target",
+        "product": "generic-ohos"
+    }))
+    .expect("identity");
+    let dev = live_daemon
+        .state
+        .devices
+        .register_physical_discovered_device(identity)
+        .await
+        .expect("register physical device");
+
+    dev.sync_kmsg_capability(true);
+    dev.record_inbound_primary_video_frame_bytes(28_000);
+    tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+    dev.record_inbound_primary_video_frame_bytes(28_000);
+
+    let _ = dev.push_device_log(
+        1_500_000,
+        1_500,
+        LogSource::Kmsg,
+        LogLevel::Error,
+        "[DPU-E][dsi_tmg_te_det_sel_force_update] target=MCPSECRET12345 need_restart_dpu_display"
+            .to_owned(),
+    );
+    let _ = dev.push_device_log(
+        1_800_000,
+        1_800,
+        LogSource::Kmsg,
+        LogLevel::Error,
+        "[DPU-E][dsi_hw_check_ulps_state] need_enter_hw_ulps: cannot enter".to_owned(),
+    );
+
+    let (mut client_tx, srv_rx) = tokio::io::duplex(32 * 1024);
+    let (srv_tx, rx) = tokio::io::duplex(32 * 1024);
+    let mcp = McpServer::new(state_dir).expect("create mcp");
+    let srv_task = tokio::spawn(async move { mcp.serve(BufReader::new(srv_rx), srv_tx).await });
+    let mut client_rx = BufReader::new(rx);
+    let caller = "kettu:11111111-2222-4333-8444-555555555555";
+
+    let single_resp = rpc_roundtrip(
+        &mut client_tx,
+        &mut client_rx,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "device_status",
+            "arguments": { "device_id": dev_id, "caller_session_id": caller }
+        }}),
+    )
+    .await;
+    assert_eq!(single_resp["result"]["isError"], Value::Bool(false));
+    let single_text = single_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("device_status text");
+    assert!(single_text.len() <= MAX_MCP_INLINE_BYTES);
+    assert!(!single_text.contains("MCPSECRET12345"));
+    let single_json: Value = serde_json::from_str(single_text).expect("parse device_status");
+    assert_eq!(single_json["devices"][0]["physical_stall_detected"], true);
+    assert_eq!(
+        single_json["devices"][0]["physical_display_health"]["status"],
+        "physical_display_stall"
+    );
+    assert_eq!(
+        single_json["devices"][0]["physical_display_health"]["suspected_layer"],
+        "kernel_dpu_dsi"
+    );
+    assert!(
+        single_json["devices"][0]["stream_stats"]["inbound_frames_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+
+    let wild_resp = rpc_roundtrip(
+        &mut client_tx,
+        &mut client_rx,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "device_status",
+            "arguments": { "device_id": "*", "caller_session_id": caller }
+        }}),
+    )
+    .await;
+    assert_eq!(wild_resp["result"]["isError"], Value::Bool(false));
+    let wild_text = wild_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("wildcard text");
+    assert!(wild_text.len() <= MAX_MCP_INLINE_BYTES);
+    let wild_json: Value = serde_json::from_str(wild_text).expect("parse wildcard");
+    assert_eq!(wild_json["devices"][0]["physical_stall_detected"], true);
+
+    let fb_resp = rpc_roundtrip(
+        &mut client_tx,
+        &mut client_rx,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "forensic_bundle",
+            "arguments": { "device_id": dev_id, "window_sec": 60, "reason": "mcp_l1_probe" }
+        }}),
+    )
+    .await;
+    assert_eq!(fb_resp["result"]["isError"], Value::Bool(false));
+    let fb_text = fb_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("fb text");
+    assert!(fb_text.len() <= MAX_MCP_INLINE_BYTES);
+    assert!(!fb_text.contains("MCPSECRET12345"));
+    let fb_json: Value = serde_json::from_str(fb_text).expect("parse fb");
+    assert_eq!(fb_json["physical_stall_detected"], true);
+    assert_eq!(
+        fb_json["physical_display_health"]["status"],
+        "physical_display_stall"
+    );
+
+    drop(client_tx);
+    let _ = srv_task.await;
+    live_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_physical_snapshot_tool_e2e_zero_base64_and_bounded_payload() {
+    use std::sync::Arc;
+    use uniodeck_daemon::{MemoryFixtureSource, PhysicalCameraInfo, PrivacyStateDto};
+    use uniodeck_media::{NormalizedPoint, OpticalCornerQuad, OwnedRgbFrame, solve_homography_4pt};
+    use uniodeck_proto::{DPMS_PRIMARY_ON, TelemetrySnapshot};
+
+    let work = test_workdir("mcp_l3_optical");
+    let state_dir = work.path().join("state");
+
+    let cfg = DaemonLaunchConfig {
+        state_dir: state_dir.clone(),
+        ..DaemonLaunchConfig::default()
+    };
+    let daemon = start_daemon(cfg).await.expect("start embedded daemon");
+    let dev_id = "ohos-mcp-l3-01";
+    let identity = serde_json::from_value(json!({
+        "device_id": dev_id,
+        "serial": "SIM-MCP-L3-01",
+        "alias": "MCP L3 Optical Target",
+        "product": "generic-ohos"
+    }))
+    .expect("identity");
+    let dev = daemon
+        .state
+        .devices
+        .register_offline_model(identity)
+        .await
+        .expect("register device");
+    dev.update_telemetry(
+        TelemetrySnapshot {
+            dpms_flags: DPMS_PRIMARY_ON,
+            brightness_primary: 1200,
+            ..TelemetrySnapshot::default()
+        },
+        1_000_000,
+    );
+
+    let (mut client_tx, srv_rx) = tokio::io::duplex(64 * 1024);
+    let (srv_tx, rx) = tokio::io::duplex(64 * 1024);
+    let mcp = McpServer::new(state_dir.clone()).expect("create mcp");
+    let srv_task = tokio::spawn(async move { mcp.serve(BufReader::new(srv_rx), srv_tx).await });
+    let mut client_rx = BufReader::new(rx);
+
+    // 1. Without host camera, physical_snapshot degrades honestly without failing.
+    let unavail = rpc_roundtrip(
+        &mut client_tx,
+        &mut client_rx,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "physical_snapshot",
+            "arguments": { "device_id": dev_id, "compare_virtual": true }
+        }}),
+    )
+    .await;
+    assert_eq!(unavail["result"]["isError"], Value::Bool(false));
+    let unavail_text = unavail["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(unavail_text.len() <= MAX_MCP_INLINE_BYTES);
+    assert!(!contains_base64_image(unavail_text));
+    let unavail_json: Value = serde_json::from_str(unavail_text).unwrap();
+    assert_eq!(unavail_json["ok"], true);
+    assert_eq!(unavail_json["available"], false);
+    assert_eq!(unavail_json["calibrated"], false);
+
+    // 2. Attach MemoryFixtureSource + oblique frame + calibration.
+    let fixture = Arc::new(MemoryFixtureSource::new(vec![PhysicalCameraInfo {
+        camera_id: "cam-mcp-0".to_owned(),
+        fingerprint: "mcp-fixture-0".to_owned(),
+        name: "MCP Fixture Camera".to_owned(),
+        backend: "memory_fixture".to_owned(),
+        device_path: "fixture://mcp0".to_owned(),
+        available: true,
+    }]));
+    daemon.state.devices.set_physical_capture_source(
+        Arc::clone(&fixture) as Arc<dyn uniodeck_daemon::PhysicalCaptureSource>
+    );
+
+    let virt_w = 120u32;
+    let virt_h = 240u32;
+    let mut vdata = vec![24u8; (virt_w * virt_h * 3) as usize];
+    for y in 0..virt_h as usize {
+        for x in 0..virt_w as usize {
+            let off = (y * virt_w as usize + x) * 3;
+            if (20..70).contains(&y) && (16..104).contains(&x) {
+                vdata[off] = 240;
+                vdata[off + 1] = 240;
+                vdata[off + 2] = 244;
+            } else if (90..190).contains(&y) && (16..104).contains(&x) {
+                vdata[off] = 20;
+                vdata[off + 1] = 160;
+                vdata[off + 2] = 140;
+            }
+            if x < 3 || x >= virt_w as usize - 3 || y < 3 || y >= virt_h as usize - 3 {
+                vdata[off] = 250;
+                vdata[off + 1] = 250;
+                vdata[off + 2] = 250;
+            }
+        }
+    }
+    let virt_frame = OwnedRgbFrame::new(virt_w, virt_h, vdata).unwrap();
+    let quad = OpticalCornerQuad {
+        tl: NormalizedPoint::new(0.24, 0.12),
+        tr: NormalizedPoint::new(0.72, 0.16),
+        br: NormalizedPoint::new(0.76, 0.88),
+        bl: NormalizedPoint::new(0.21, 0.83),
+    };
+    let cam_w = 320u32;
+    let cam_h = 320u32;
+    let mut cam_buf = vec![30u8; (cam_w * cam_h * 3) as usize];
+    let cam_to_scr = solve_homography_4pt(
+        [
+            (quad.tl.x * 319.0, quad.tl.y * 319.0),
+            (quad.tr.x * 319.0, quad.tr.y * 319.0),
+            (quad.br.x * 319.0, quad.br.y * 319.0),
+            (quad.bl.x * 319.0, quad.bl.y * 319.0),
+        ],
+        [(0.0, 0.0), (119.0, 0.0), (119.0, 239.0), (0.0, 239.0)],
+    )
+    .unwrap();
+    for y in 0..cam_h as usize {
+        for x in 0..cam_w as usize {
+            if let Ok((u, v)) = cam_to_scr.project(x as f64, y as f64)
+                && (0.0..=119.0).contains(&u)
+                && (0.0..=239.0).contains(&v)
+            {
+                let sx = (u.round() as usize).min(119);
+                let sy = (v.round() as usize).min(239);
+                let soff = (sy * 120 + sx) * 3;
+                let doff = (y * 320 + x) * 3;
+                cam_buf[doff..doff + 3].copy_from_slice(&virt_frame.data[soff..soff + 3]);
+            }
+        }
+    }
+    let cam_frame = OwnedRgbFrame::new(cam_w, cam_h, cam_buf).unwrap();
+    fixture.set_frames("cam-mcp-0", vec![cam_frame]);
+    dev.set_virtual_rgb_frame_for_optical(Some(virt_frame));
+
+    daemon
+        .state
+        .devices
+        .save_physical_calibration(
+            dev_id,
+            uniodeck_daemon::OpticalCalibrationRequest {
+                camera_id: Some("cam-mcp-0".to_owned()),
+                quad,
+                target_width: Some(120),
+                target_height: Some(240),
+            },
+        )
+        .await
+        .expect("save calibration");
+
+    let snap_resp = rpc_roundtrip(
+        &mut client_tx,
+        &mut client_rx,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "physical_snapshot",
+            "arguments": { "device_id": dev_id, "camera_id": "cam-mcp-0", "compare_virtual": true, "display_id": 0 }
+        }}),
+    )
+    .await;
+    assert_eq!(snap_resp["result"]["isError"], Value::Bool(false));
+    let snap_text = snap_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(snap_text.len() <= MAX_MCP_INLINE_BYTES);
+    assert!(!contains_base64_image(snap_text));
+    assert!(!snap_text.contains("/tmp/"));
+    assert!(!snap_text.contains("/dev/shm/"));
+
+    let snap_json: Value = serde_json::from_str(snap_text).unwrap();
+    assert_eq!(snap_json["ok"], true);
+    assert_eq!(snap_json["available"], true);
+    assert_eq!(snap_json["calibrated"], true);
+    assert_eq!(snap_json["verdict"], "match");
+    assert_eq!(snap_json["physical_anomaly_detected"], false);
+    assert!(snap_json["metrics"]["norm_ssim"].as_f64().unwrap() >= 0.90);
+
+    for key in [
+        "raw_image_path",
+        "rectified_image_path",
+        "virtual_image_path",
+    ] {
+        let path = PathBuf::from(snap_json[key].as_str().expect("path string"));
+        assert!(path.is_file(), "{key} missing: {}", path.display());
+        assert!(path.starts_with(&state_dir));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    // 3. Privacy active blocks MCP physical_snapshot cleanly with zero extra camera reads.
+    let before_priv = fixture.capture_call_count();
+    dev.set_privacy_state(PrivacyStateDto {
+        blanked: true,
+        flag_secure: true,
+        lockscreen_active: false,
+        password_input_focused: false,
+        reason: Some("flag_secure".to_owned()),
+        updated_at_ms: 2_000_000,
+    });
+    let blocked = rpc_roundtrip(
+        &mut client_tx,
+        &mut client_rx,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "physical_snapshot",
+            "arguments": { "device_id": dev_id }
+        }}),
+    )
+    .await;
+    assert_eq!(blocked["result"]["isError"], Value::Bool(true));
+    let blocked_json: Value =
+        serde_json::from_str(blocked["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(blocked_json["code"], "ERR_PRIVACY_PROTECTED");
+    assert_eq!(fixture.capture_call_count(), before_priv);
+
+    drop(client_tx);
+    let _ = srv_task.await;
+    daemon.shutdown().await;
 }

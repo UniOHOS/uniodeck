@@ -4,11 +4,13 @@
 //! - Zero-byte `FLAG_PRIVACY_BLANK` clip splitter (`clip_01.mp4`, ...) + `redaction_timeline.json` + Tier 2A opt-in guard ([`privacy_splitter`])
 //! - Tier 2A MJPEG passthrough and dynamic-downsampling ring with honest coverage reports ([`mjpeg_stream`])
 //! - Telemetry-correlated low-false-positive visual anomaly detector ([`anomaly_visual`])
+//! - Pure-Rust L3 perspective rectification & exposure-robust virtual-vs-physical inspection ([`physical_optical`])
 
 pub mod annexb;
 pub mod anomaly_visual;
 pub mod fmp4_ring;
 pub mod mjpeg_stream;
+pub mod physical_optical;
 pub mod privacy_splitter;
 
 pub use annexb::{
@@ -33,6 +35,14 @@ pub use fmp4_ring::{
 pub use mjpeg_stream::{
     DEFAULT_MAX_MJPEG_RING_BYTES, DEFAULT_MJPEG_WINDOW_US, MjpegCoverageReport, MjpegError,
     MjpegFrame, MjpegPushResult, MjpegRingBuffer, validate_jpeg,
+};
+pub use physical_optical::{
+    DEFAULT_COMPARE_LONG_EDGE, DEFAULT_MIN_QUAD_AREA_RATIO, DEFAULT_OPTICAL_FREEZE_SUSTAIN_MS,
+    Homography3x3, MAX_RECTIFY_DIMENSION, NormalizedPoint, OpticalComparisonMetrics,
+    OpticalCornerQuad, OpticalDetectorConfig, OpticalError, OpticalInspectionMetrics,
+    OpticalInspectionReport, OpticalVerdict, OwnedRgbFrame, PhysicalOpticalInspector,
+    RectifiedFrame, compare_frames_exposure_robust, rectify_perspective_rgb888,
+    solve_homography_4pt,
 };
 pub use privacy_splitter::{
     ExportedClipMeta, PrivacyAwareRingRecorder, PrivacySplitExportResult, PrivacySplitterError,

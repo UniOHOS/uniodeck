@@ -41,7 +41,7 @@
   <text x="58.0" y="371.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L5</text>
   <text x="88.0" y="371.5" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">integrations/</text>
   <line x1="274" y1="353.0" x2="274" y2="381.0" stroke="#243247" stroke-width="1.2"/>
-  <text x="288.0" y="371.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">12-tool non-eager MCP (zero Sidecar) | Python SDK</text>
+  <text x="288.0" y="371.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="11.4" font-weight="400" text-anchor="start" fill="#CBD5E1">13-tool non-eager MCP (zero Sidecar) | Python SDK</text>
   <rect x="28" y="403.0" width="706" height="50" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.4"/>
   <rect x="40" y="412.0" width="36" height="32" rx="7" fill="#162033" stroke="#60A5FA" stroke-width="1.2"/>
   <text x="58.0" y="432.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" text-anchor="middle" fill="#FFFFFF">L6</text>
@@ -74,10 +74,10 @@
   <text x="766.0" y="315.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">Observer read-only until explicit Take Over (AI gets 423)</text>
   <rect x="750" y="342.0" width="422" height="111" rx="10" fill="#0F172A" stroke="#243247" stroke-width="1.5"/>
   <rect x="750" y="354.0" width="4" height="87" rx="2" fill="#0A59F7"/>
-  <text x="766.0" y="365.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">60s GOP Ring Forensics &amp; 12-Tool MCP</text>
+  <text x="766.0" y="365.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.8" font-weight="700" text-anchor="start" fill="#FFFFFF">60s GOP Ring Forensics &amp; 13-Tool MCP</text>
   <text x="766.0" y="385.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#93C5FD">&lt;=96 MiB 60s H.264/H.265 ring -&gt; zero-reencode MP4</text>
   <text x="766.0" y="402.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">Dual bundle: shareable/ (redacted) + raw_private/ + SHA256</text>
-  <text x="766.0" y="420.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#E2E8F0">12 non-eager tools (mcp_uniodeck_ctl_*, &lt;=32 chars)</text>
+  <text x="766.0" y="420.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="10.4" font-weight="600" text-anchor="start" fill="#E2E8F0">13 non-eager tools (mcp_uniodeck_ctl_*, &lt;=34 chars)</text>
   <text x="766.0" y="437.5" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.6" font-weight="400" text-anchor="start" fill="#CBD5E1">File-path outputs only; 17-field baseline diff</text>
   <rect x="28" y="470" width="1144" height="152" rx="12" fill="#0C1322" stroke="#1E293B" stroke-width="1.5"/>
   <text x="46.0" y="494.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="13.0" font-weight="700" text-anchor="start" fill="#FFFFFF">End-to-End Multiplexed Data, Control &amp; Lease Flow</text>
@@ -108,7 +108,7 @@
   <rect x="904.0" y="508" width="244" height="100" rx="9" fill="#111B2E" stroke="#2B3B55" stroke-width="1.4"/>
   <text x="918.0" y="530.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="12.2" font-weight="700" text-anchor="start" fill="#FFFFFF">4. AI &amp; Automation</text>
   <line x1="918.0" y1="540" x2="1134.0" y2="540" stroke="#243247" stroke-width="1"/>
-  <text x="918.0" y="558.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck-mcp (12 lean tools)</text>
+  <text x="918.0" y="558.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck-mcp (13 lean tools)</text>
   <text x="918.0" y="575.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">uniodeck CLI (13 subcommands)</text>
   <text x="918.0" y="592.0" font-family="'Inter', 'DejaVu Sans', 'Noto Sans', sans-serif" font-size="10.5" font-weight="400" text-anchor="start" fill="#CBD5E1">Python/YAML SDK + HIL traits</text>
 </svg>

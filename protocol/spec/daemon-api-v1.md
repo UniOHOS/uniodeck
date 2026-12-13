@@ -33,15 +33,22 @@
 
 ## 2. HTTP REST Endpoints (`/api/v1`)
 
-*   `GET /api/v1/health` (unauthenticated loopback liveness; returns `"profile": "offline-simulation-v2"` or `"profile": "live-dev-v2", "mode": "live-dev"`)
-*   `GET /api/v1/devices` -> in `offline-simulation-v2`: isolated snapshots only (`live_read=false`); in `live-dev-v2` (with valid caller/Bearer): live device list with per-device `simulated`/`live_read` status
-*   `GET /api/v1/devices/{id}/status` -> single device detail + telemetry snapshot (`live_read=false` in `offline-simulation-v2`; `live_read=true` for connected physical targets in `live-dev-v2`)
+*   `GET /api/v1/health` (unauthenticated loopback liveness; returns `"profile": "offline-simulation-v2"` or `"profile": "live-dev-v2", "mode": "live-dev"`, plus `"physical_stall_detected": bool` and `"physical_display_stall_count": u64`)
+*   `GET /api/v1/devices` -> in `offline-simulation-v2`: isolated snapshots only (`live_read=false`); in `live-dev-v2` (with valid caller/Bearer): live device list with per-device `simulated`/`live_read`, `physical_display_health`, and `physical_stall_detected`
+*   `GET /api/v1/devices/{id}/status` -> single device detail + telemetry snapshot (`live_read=false` in `offline-simulation-v2`; `live_read=true` for connected physical targets in `live-dev-v2`) + L1 `physical_display_health` (`status`: `unverified | healthy | degraded | physical_display_stall`, `stall_detected`, `suspected_layer`: `none | kernel_dpu_dsi | composer_vdi | render_service_physical | unknown`, counters, `reasons`, `recent_evidence`), `physical_stall_detected`, and `stream_stats` (`inbound_bitrate_kbps`, `frame_interval_ms_x10`)
 *   `POST /api/v1/devices/{id}/capture` -> `{ "display_id": 0, "include_ui_tree": false }` -> `{ "image_path": "...", "ui_tree_path": null, "width": <pixel_w>, "height": <pixel_h>, "privacy_blanked": false, "visual_anomaly": null }` (when `privacy_blanked=true`, on-disk PNG IHDR dimensions MUST match `width`/`height`)
 *   `GET /api/v1/devices/{id}/ui-tree` -> `{ "summary": {...}, "full_json_path": "..." }`
 *   `POST /api/v1/devices/{id}/ui-act` (`LeaseGate`-gated) -> `{ "action": "tap|double_tap|long_press|swipe|key|utf8_text|clipboard_get|clipboard_set|wait_element", ... }`
 *   `POST /api/v1/devices/{id}/shell` (`LeaseGate`-gated) -> `{ "command": "...", "timeout_ms": 15000 }` -> `{ "exit_code": 0, "stdout_summary": "...", "stderr_summary": "...", "full_output_path": "..." }`
 *   `GET /api/v1/devices/{id}/logs` -> query params `sources`, `since_ms`, `until_ms`, `min_level`, `keyword`, `limit` -> `{ "count": N, "entries": [...], "spill_path": "..." }`
-*   `POST /api/v1/devices/{id}/forensic-bundle` -> `{ "window_sec": 60, "reason": "..." }` -> `{ "bundle_id": "...", "bundle_dir": "...", "summary_path": "...", "shareable_dir": "...", "raw_private_dir": "...", "sha256sums_path": "...", "ring_empty_reason"?: "..." }`
+*   `POST /api/v1/devices/{id}/forensic-bundle` -> `{ "window_sec": 60, "reason": "..." }` -> `{ "bundle_id": "...", "bundle_dir": "...", "summary_path": "...", "shareable_dir": "...", "raw_private_dir": "...", "sha256sums_path": "...", "physical_display_health": {...}, "physical_stall_detected": bool, "physical_optical_summary"?: {...}, "ring_empty_reason"?: "..." }` (also archives `physical_display_health.json` and optional `physical_optical_loopback.json` in `raw_private/` and `redacted_shareable/` and appends summary sections to `SUMMARY.md`)
+*   `GET /api/v1/physical/cameras` -> `{ "cameras": [{ camera_id, fingerprint, name, backend, device_path, available }] }` (strictly read-only `/sys/class/video4linux` sysfs scan; returns `[]` when no camera is attached)
+*   `GET /api/v1/devices/{id}/physical/calibration` -> `{ "calibrated": bool, "calibration": {...} | null }`
+*   `POST /api/v1/devices/{id}/physical/calibration` -> `{ "camera_id"?: string, "quad": { tl, tr, br, bl }, "target_width"?: int, "target_height"?: int }` -> validates strict convex quad (`area >= 2%`) and persists to `$UNIODECK_STATE_DIR/physical_calibration.json` (`0600`)
+*   `DELETE /api/v1/devices/{id}/physical/calibration` -> removes stored calibration for `device_id` (optionally scoped to `?camera_id=`)
+*   `POST /api/v1/devices/{id}/physical/snapshot` -> `{ "camera_id"?: string, "compare_virtual"?: bool, "display_id"?: 0|1 }` -> captures & perspective-rectifies physical frame (`0600` PNGs under `$UNIODECK_STATE_DIR/captures/`), evaluates exposure-robust `norm_ssim` / `edge_ncc` / `dhash_hamming` / temporal freeze, returns 4-quadrant `verdict` (rejects with `403 ERR_PRIVACY_PROTECTED` when privacy blanked / `FLAG_SECURE`)
+*   `GET /api/v1/devices/{id}/physical/frame` -> query `?camera_id=&rectified=true|false` -> returns single `image/png` frame (or `403 ERR_PRIVACY_PROTECTED` / `404 ERR_OPTICAL_CAMERA_UNAVAILABLE`)
+*   `GET /api/v1/devices/{id}/physical/stream` -> query `?camera_id=&rectified=true|false&fps=5` -> on-demand `multipart/x-mixed-replace` stream (0 subscribers => 0 `ffmpeg` processes)
 *   `POST /api/v1/devices/{id}/lifecycle` (`LeaseGate` atomic-gated) -> `{ "op": "flash_validate|flash_exec|reboot|wait_substate|stage1_read|stage1_exec|ms_bind|power_guard", ... }`
 *   `POST /api/v1/devices/{id}/takeover` (`human_token` only) -> transitions `LeaseGate` to `DRAINING_ATOMIC` / `HUMAN_OWNED`
 *   `POST /api/v1/devices/{id}/handback` (`human_token` only) -> `{ "note": "..." }` -> returns `HumanInterventionSummary`
@@ -63,7 +70,7 @@
     ```
     *   Standalone browser & desktop UI: `uniodeck --caller-session-id "$UNIODECK_CALLER_SESSION_ID" ui` (or standalone `uniodeck-desktop`, which defaults to `desktop:human-<pid>` in `live-dev-v2`) prints/loads `http://127.0.0.1:<port>/#token=<human_token>&caller=<percent_encoded_session>`; `ui-web` reads `window.location.hash` on load, stores token strictly in memory, and immediately clears the URL hash via `history.replaceState`.
 *   **WebSocket Multiplexing**:
-    *   Text frames: JSON control/status/telemetry/log/takeover notifications.
+    *   Text frames: JSON control/status/telemetry/log/takeover notifications, plus `physical_display_health` alerts (`{ "type": "physical_display_health", "device_id": "...", "physical_display_health": {...}, "physical_stall_detected": bool }`) when physical output degrades, stalls, or recovers.
     *   Binary frames: Exact 16-byte `mux-frame-v1` header + payload for video (`CH_VIDEO_PRIMARY`, `CH_VIDEO_SECONDARY`), audio (`CH_AUDIO`), and input (`CH_INPUT`).
 
 ## 4. `HumanInterventionSummary` Schema (Zero Password Data)

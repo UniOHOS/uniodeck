@@ -13,9 +13,9 @@
   <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck Six-Layer Unidirectional Architecture" />
 </p>
 
-UnioDeck is a pure-source, cross-platform host workbench designed for HarmonyOS NEXT and OpenHarmony system bring-up, kernel/driver diagnostics, and deterministic regression verification across **Fastboot**, **Stage-1 early serial**, **Recovery**, and **running OS** stages. Governed by a single loopback daemon (`uniodeckd` bound strictly to `127.0.0.1`), it delivers an identical human UI across a standalone **Tauri v2 desktop app** (`uniodeck-desktop`) and **browser workbench** (`uniodeck ui`), alongside a **lean 12-tool MCP server** (`uniodeck-mcp`), a **13-command CLI** (`uniodeck`), and a **Python/YAML regression SDK**.
+UnioDeck is a pure-source, cross-platform host workbench designed for HarmonyOS NEXT and OpenHarmony system bring-up, kernel/driver diagnostics, and deterministic regression verification across **Fastboot**, **Stage-1 early serial**, **Recovery**, and **running OS** stages. Governed by a single loopback daemon (`uniodeckd` bound strictly to `127.0.0.1`), it delivers an identical human UI across a standalone **Tauri v2 desktop app** (`uniodeck-desktop`) and **browser workbench** (`uniodeck ui`), alongside a **lean 13-tool MCP server** (`uniodeck-mcp`), a **13-command CLI** (`uniodeck`), and a **Python/YAML regression SDK**.
 
-> **Frozen Specifications & Scope**: Wire multiplexing (`mux-frame-v1`), `Noise_IK` transport encryption (`noise-ik-v1`), daemon REST/WebSocket contracts (`daemon-api-v1`), and the 12-tool MCP surface (`mcp-tools-v1`) live in [`protocol/spec/`](./protocol/spec/). This public repository contains pure source code, cross-language golden test vectors, and documentation only (zero proprietary binaries or device-specific identifiers in core layers).
+> **Frozen Specifications & Scope**: Wire multiplexing (`mux-frame-v1`), `Noise_IK` transport encryption (`noise-ik-v1`), daemon REST/WebSocket contracts (`daemon-api-v1`), and the 13-tool MCP surface (`mcp-tools-v1`) live in [`protocol/spec/`](./protocol/spec/). This public repository contains pure source code, cross-language golden test vectors, and documentation only (zero proprietary binaries or device-specific identifiers in core layers).
 
 ---
 
@@ -25,9 +25,10 @@ UnioDeck is a pure-source, cross-platform host workbench designed for HarmonyOS 
 | :--- | :--- |
 | **Dual-Profile Isolation Safety** | Strictly separates **`offline-simulation-v2`** (`--offline-workbench` / `--sim-device`) from **`live-dev-v2`** (`--live-dev`) via `/api/v1/health`. Bare no-flag `uniodeckd` invocation fails closed and refuses startup. |
 | **High-FPS Polymorphic Mirroring** | Fixed 16-byte little-endian priority multiplexer (`Ch0..Ch6`, `CH_CONTROL > CH_INPUT > CH_TELEMETRY > CH_AUDIO > CH_VIDEO_* > CH_LOGS`), USB `hdc fport` (`SO_PEERCRED` `uid 0/2000`) with `Noise_IK_25519_ChaChaPoly_BLAKE2b` Wi-Fi hot-failover, source-level `FLAG_PRIVACY_BLANK` zero-pixel blanking, and polymorphic `<VideoSurface>` (WebCodecs / WebGL2 YUV / MSE fMP4 / MJPEG). |
+| **L1 Display Probe & L3 Optical Loopback** | Combines target-side L1 physical display health probing (`physical_display_health` / `physical_stall_detected` across DPU/DSI, composer, and RenderService layers) with on-demand L3 host external camera optical loopback (pure-Rust DLT 4-corner perspective rectification, exposure-robust `norm_ssim` / `edge_ncc` / `dhash_hamming` metrics, privacy-gated `403 ERR_PRIVACY_PROTECTED`, and 4-quadrant verdicts). |
 | **60s Zero-Reencode GOP Forensics** | In-memory `<= 96 MiB` compressed H.264/H.265 GOP ring buffer exports compliant MP4 clips alongside linear-time 18-category PII redaction across dual directories (`redacted_shareable/` + `raw_private/` `0700` + dual `SHA256SUMS`). |
 | **Read-Only Lease & Flock Gate** | `RegistryWatcher` (`O_RDONLY \| O_NOFOLLOW`) and non-intrusive `/proc/locks` flock inspection feed a 4-state `LeaseGate` (`STANDALONE_IDLE`, `AI_ACTIVE`, `DRAINING_ATOMIC`, `HUMAN_OWNED`) with `403 ERR_EXTERNAL_FLOCK_CONFLICT` and `423` human-takeover protection. |
-| **Lean 12-Tool Non-Eager MCP** | Self-contained workspace plugin (`integrations/antigravity-plugin`) exposing 12 coarse-grained `mcp_uniodeck_ctl_*` tools (`23..32` chars `<= 64`-char host limit), zero Base64 image bloat (`<= 4096 B` inline JSON with disk spill), and hold-lock `--live-dev` autostart with idle shutdown. |
+| **Lean 13-Tool Non-Eager MCP** | Self-contained workspace plugin (`integrations/antigravity-plugin`) exposing 13 coarse-grained `mcp_uniodeck_ctl_*` tools (`23..34` chars `<= 64`-char host limit, including `physical_snapshot`), zero Base64 image bloat (`<= 4096 B` inline JSON with disk spill), and hold-lock `--live-dev` autostart with idle shutdown. |
 | **Consistent UI & Honest Baselines** | Native Tauri v2 `uniodeck-desktop` and browser `uniodeck ui` share `@uniodeck/ui` without IDE Sidecar coupling. SQLite WAL cross-version comparisons enforce a 17-field SHA-256 result commitment and emit `INCONCLUSIVE` whenever hardware evidence is incomplete. |
 
 ---
@@ -46,11 +47,11 @@ UnioDeck enforces strict unidirectional dependencies from the wire protocol and 
 | **L6** | [`ui-web/`](./ui-web/) & [`desktop-tauri/`](./desktop-tauri/) | Shared TypeScript `@uniodeck/ui` frontend (Vite + WebGL2/WebCodecs/fMP4/MJPEG `<VideoSurface>`, dual-screen stage, forensic drawer, takeover banner, baseline diff view) packaged identically for browser serving and standalone Tauri v2 `uniodeck-desktop` (excluded from root Cargo workspace so headless builds need zero desktop GUI libraries). |
 
 <details>
-<summary><strong>Reference: 13 CLI Subcommands (<code>uniodeck</code>) &amp; 12 MCP Tools (<code>mcp_uniodeck_ctl_*</code>)</strong></summary>
+<summary><strong>Reference: 13 CLI Subcommands (<code>uniodeck</code>) &amp; 13 MCP Tools (<code>mcp_uniodeck_ctl_*</code>)</strong></summary>
 
 - **CLI Subcommands (`uniodeck <subcommand>`)**: `daemon` (`status | start | selftest`), `devices` (`list | status`), `shell`, `capture`, `logs`, `forensic`, `flash-check`, `stage1` (`capabilities | read | exec`), `recovery`, `takeover` (`status | acquire | handback | force-unlock`), `baseline` (`diff | regression`), `hil`, `ui` (`--role control | spectator`).
-- **12 MCP Tools (`protocol/spec/mcp-tools-v1.md`)**:
-  - *Read-only / Snapshot*: `device_status`, `screen_capture`, `ui_tree`, `logs_query`, `forensic_bundle`, `baseline_diff`, `takeover_status`
+- **13 MCP Tools (`protocol/spec/mcp-tools-v1.md`)**:
+  - *Read-only / Snapshot*: `device_status`, `screen_capture`, `ui_tree`, `logs_query`, `forensic_bundle`, `baseline_diff`, `takeover_status`, `physical_snapshot`
   - *LeaseGate / Atomic-Gated*: `ui_act`, `shell_exec`, `lifecycle_op`, `regression_run`, `hil_control`
 
 </details>

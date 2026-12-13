@@ -27,6 +27,7 @@ pub mod forensic_bundler;
 pub mod lease_gate;
 pub mod log_aggregator;
 pub mod outcome;
+pub mod physical_display_health;
 pub mod redactor;
 pub mod registry_watcher;
 pub mod sqlite_store;
@@ -52,9 +53,9 @@ pub use external_flock::{
 pub use forensic_bundler::{
     BundleQuotaPolicy, DEFAULT_MAX_BUNDLES, DEFAULT_MAX_BUNDLES_BYTES, ExtraTextArtifact,
     ForensicBundleOutput, ForensicBundleRequest, ForensicBundler, ForensicError, MediaClipArtifact,
-    PrivacyBlankInterval, QuotaCleanupReport, RedactionTimelineDoc, Sha256VerifyReport,
-    SubstateTimelineEvent, TelemetryRecord, TimelineClipEntry, enforce_bundles_quota,
-    verify_forensic_bundle, verify_sha256sums,
+    PhysicalOpticalForensicSummary, PrivacyBlankInterval, QuotaCleanupReport, RedactionTimelineDoc,
+    Sha256VerifyReport, SubstateTimelineEvent, TelemetryRecord, TimelineClipEntry,
+    enforce_bundles_quota, verify_forensic_bundle, verify_sha256sums,
 };
 pub use lease_gate::{
     AtomicOpGuard, CallerAuth, DEFAULT_DRAIN_TIMEOUT, DEFAULT_HUMAN_WS_TIMEOUT, DrainTimeoutPolicy,
@@ -64,6 +65,11 @@ pub use lease_gate::{
 pub use log_aggregator::{
     AggregatedLogEntry, DEFAULT_INLINE_LIMIT_BYTES, DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_BYTES,
     LogAggregator, LogAggregatorError, LogQuery, LogQueryResult,
+};
+pub use physical_display_health::{
+    DEFAULT_PHYSICAL_HEALTH_RECOVERY_QUIET_SECS, DEFAULT_PHYSICAL_HEALTH_WINDOW_SECS,
+    MAX_PHYSICAL_HEALTH_EVIDENCE, PhysicalDisplayHealthMonitor, PhysicalDisplayHealthSnapshot,
+    PhysicalDisplayHealthStatus, PhysicalDisplaySuspectedLayer,
 };
 pub use redactor::{
     CORE_REDACTION_CATEGORIES, FORBIDDEN_PATH_SEGMENTS, RedactionCategory, RedactionStats,
@@ -78,6 +84,7 @@ pub use sqlite_store::{
     MIGRATION_V1_SQL, MetricSampleRecord, MigrationStep, RunRecord, RunStatus, SqliteStore,
     SqliteStoreError, StageTimingRecord, backup_path_for_version,
 };
+pub use uniodeck_proto::{LogLevel, LogSource};
 
 /// Environment variable overriding the UnioDeck persistent state directory.
 pub const ENV_STATE_DIR: &str = "UNIODECK_STATE_DIR";

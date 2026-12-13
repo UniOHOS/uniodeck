@@ -1,4 +1,4 @@
-//! Stdio JSON-RPC 2.0 MCP server dispatching the 12 UnioDeck tools to `uniodeckd` using
+//! Stdio JSON-RPC 2.0 MCP server dispatching the 13 UnioDeck tools to `uniodeckd` using
 //! strictly `agent_token` from `$UNIODECK_STATE_DIR/daemon.json`.
 
 use std::path::{Path, PathBuf};
@@ -41,6 +41,50 @@ pub fn compute_request_timeout(requested_timeout_ms: Option<u64>) -> Duration {
                 .clamp(TIMEOUT_SAFETY_MARGIN_MS, MAX_HTTP_TIMEOUT_MS),
         ),
         None => Duration::from_millis(DEFAULT_HTTP_TIMEOUT_MS),
+    }
+}
+
+fn compact_single_health_evidence(health: &mut Value, max_lines: usize, max_chars: usize) {
+    let Some(obj) = health.as_object_mut() else {
+        return;
+    };
+    if let Some(arr) = obj
+        .get_mut("recent_evidence")
+        .and_then(|v| v.as_array_mut())
+    {
+        arr.truncate(max_lines);
+        for item in arr.iter_mut() {
+            if let Some(s) = item.as_str()
+                && s.chars().count() > max_chars
+            {
+                let truncated: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+                *item = json!(format!("{truncated}..."));
+            }
+        }
+    }
+}
+
+/// Ensures `physical_display_health` evidence lines do not push inline MCP JSON past `4096 B`.
+fn compact_physical_display_health_for_mcp(payload: &mut Value) {
+    let encoded_len = serde_json::to_string(payload).map_or(0, |s| s.len());
+    if encoded_len <= 3_500 {
+        return;
+    }
+    let apply_pass = |root: &mut Value, max_lines: usize, max_chars: usize| {
+        if let Some(health) = root.get_mut("physical_display_health") {
+            compact_single_health_evidence(health, max_lines, max_chars);
+        }
+        if let Some(devices) = root.get_mut("devices").and_then(|v| v.as_array_mut()) {
+            for dev in devices.iter_mut() {
+                if let Some(health) = dev.get_mut("physical_display_health") {
+                    compact_single_health_evidence(health, max_lines, max_chars);
+                }
+            }
+        }
+    };
+    apply_pass(payload, 2, 120);
+    if serde_json::to_string(payload).map_or(0, |s| s.len()) > 3_900 {
+        apply_pass(payload, 0, 0);
     }
 }
 
@@ -626,6 +670,7 @@ impl McpServer {
             "baseline_diff" => self.tool_baseline_diff(&info, args).await,
             "takeover_status" => self.tool_takeover_status(&info, args, is_live_dev).await,
             "hil_control" => self.tool_hil_control(&info, args).await,
+            "physical_snapshot" => self.tool_physical_snapshot(&info, args).await,
             other => Err(json!({
                 "ok": false,
                 "code": "ERR_UNKNOWN_TOOL",
@@ -692,7 +737,9 @@ impl McpServer {
                             .iter()
                             .any(|d| d.get("simulated").and_then(|s| s.as_bool()) == Some(false))
                 });
-            return Ok(json!({"devices": devices, "live_read": live_read}));
+            let mut out = json!({"devices": devices, "live_read": live_read});
+            compact_physical_display_health_for_mcp(&mut out);
+            return Ok(out);
         }
 
         let status = self
@@ -717,7 +764,15 @@ impl McpServer {
         {
             return Err(invalid_snapshot());
         }
-        for key in ["privacy_state", "crash_count", "avc_count", "selinux_mode"] {
+        for key in [
+            "privacy_state",
+            "crash_count",
+            "avc_count",
+            "selinux_mode",
+            "physical_display_health",
+            "physical_stall_detected",
+            "stream_stats",
+        ] {
             if let Some(value) = status.get(key) {
                 dev[key] = value.clone();
             }
@@ -732,7 +787,9 @@ impl McpServer {
             false
         };
         dev["live_read"] = json!(live_read);
-        Ok(json!({"devices":[dev],"live_read":live_read}))
+        let mut out = json!({"devices":[dev],"live_read":live_read});
+        compact_physical_display_health_for_mcp(&mut out);
+        Ok(out)
     }
 
     async fn tool_screen_capture(
@@ -942,7 +999,10 @@ impl McpServer {
             "outer_sha256sums_hash": resp.get("outer_sha256sums_hash").cloned().unwrap_or(Value::Null),
             "privacy_blanked_intervals": resp.get("privacy_blanked_intervals").cloned().unwrap_or_else(|| json!(0)),
             "redaction_timeline_path": resp.get("redaction_timeline_path").cloned().unwrap_or(Value::Null),
+            "physical_display_health": resp.get("physical_display_health").cloned().unwrap_or(Value::Null),
+            "physical_stall_detected": resp.get("physical_stall_detected").cloned().unwrap_or(Value::Bool(false)),
         });
+        compact_physical_display_health_for_mcp(&mut out);
         if let Some(reason) = resp.get("ring_empty_reason").filter(|v| !v.is_null())
             && let Some(obj) = out.as_object_mut()
         {
@@ -1171,6 +1231,72 @@ impl McpServer {
             "active_faults": resp.get("active_faults").cloned().unwrap_or_else(|| json!([])),
             "fault_state": resp.get("fault_state").cloned().unwrap_or(Value::Null),
         }))
+    }
+
+    async fn tool_physical_snapshot(
+        &self,
+        info: &DaemonRuntimeInfo,
+        args: &Value,
+    ) -> Result<Value, Value> {
+        let device_id = required_str(args, "device_id")?;
+        let compare_virtual = args
+            .get("compare_virtual")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let display_id = args.get("display_id").and_then(|v| v.as_u64()).unwrap_or(0);
+        if display_id > 1 {
+            return Err(json!({
+                "ok": false,
+                "code": "ERR_INVALID_PARAMS",
+                "message": format!("invalid display_id {display_id} (expected 0 or 1)"),
+                "retryable": false
+            }));
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("compare_virtual".to_owned(), json!(compare_virtual));
+        body.insert("display_id".to_owned(), json!(display_id));
+        if let Some(cam) = args
+            .get("camera_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert("camera_id".to_owned(), json!(cam));
+        }
+
+        let resp = self
+            .call_daemon(
+                info,
+                Method::POST,
+                &format!(
+                    "/api/v1/devices/{}/physical/snapshot",
+                    encode_segment(device_id)
+                ),
+                &[],
+                None,
+                Some(Value::Object(body)),
+                compute_request_timeout(None),
+            )
+            .await?;
+
+        let mut out = json!({
+            "ok": resp.get("ok").cloned().unwrap_or(Value::Bool(true)),
+            "available": resp.get("available").cloned().unwrap_or(Value::Bool(false)),
+            "calibrated": resp.get("calibrated").cloned().unwrap_or(Value::Bool(false)),
+            "raw_image_path": resp.get("raw_image_path").cloned().unwrap_or(Value::Null),
+            "rectified_image_path": resp.get("rectified_image_path").cloned().unwrap_or(Value::Null),
+            "metrics": resp.get("metrics").cloned().unwrap_or(Value::Null),
+            "verdict": resp.get("verdict").cloned().unwrap_or_else(|| json!("uncalibrated")),
+            "physical_anomaly_detected": resp.get("physical_anomaly_detected").cloned().unwrap_or(Value::Bool(false)),
+            "reason": resp.get("reason").cloned().unwrap_or_else(|| json!("")),
+        });
+        if let Some(vp) = resp.get("virtual_image_path").filter(|v| !v.is_null())
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("virtual_image_path".to_owned(), vp.clone());
+        }
+        Ok(out)
     }
 }
 

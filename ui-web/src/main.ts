@@ -29,6 +29,9 @@ import { probeSupportedCodecs } from './video/VideoSurface';
 
 type InspectorTab = 'logs' | 'forensic' | 'baseline' | 'regression';
 
+const PHYSICAL_DISPLAY_LOG_FILTER =
+  '[dpu-e]|need_restart_dpu_display|dsi_tmg_te_det|dsi_hw_check_ulps|rsjankstats|fence wait failed|underflow|vdi';
+
 const TAB_LABEL_KEYS: Readonly<Record<InspectorTab, TranslationKey>> = {
   logs: 'tabs.logs',
   forensic: 'tabs.forensic',
@@ -88,9 +91,21 @@ export class UnioDeckApp {
       },
     });
 
-    this.telemetryPanel = new TelemetryPanel();
+    const focusPhysicalLogs = () => {
+      this.activateTab('logs');
+      this.logConsole.setFilter({
+        sources: ['KMSG', 'HILOG', 'AVC', 'PSTORE', 'ADAPTER_DIAG', 'AGENT'],
+        minLevel: 'DEBUG',
+        keyword: PHYSICAL_DISPLAY_LOG_FILTER,
+      });
+    };
+
+    this.telemetryPanel = new TelemetryPanel({
+      onFilterPhysicalHealthLogs: focusPhysicalLogs,
+    });
 
     this.stage = new DualScreenStage({
+      onFilterPhysicalHealthLogs: focusPhysicalLogs,
       onInput: (record) => {
         this.stream?.sendInput(record);
       },
@@ -111,6 +126,9 @@ export class UnioDeckApp {
         if (displayId === 0) {
           this.telemetryPanel.setClientRenderStats({
             clientDroppedFrames: stats.droppedFrames,
+            bitrateKbps: stats.bitrateKbps,
+            frameIntervalMs: stats.frameIntervalMs,
+            decodeRenderMs: stats.decodeRenderMs,
           });
         }
       },
@@ -136,6 +154,36 @@ export class UnioDeckApp {
             'warn',
           );
         }
+      },
+      onOpticalListCameras: () =>
+        this.client ? this.client.listPhysicalCameras() : Promise.resolve([]),
+      onOpticalGetCalibration: (deviceId, cameraId) => {
+        if (!this.client) return Promise.reject(new Error(t('app.noDeviceError')));
+        return this.client.getPhysicalCalibration(deviceId, cameraId);
+      },
+      onOpticalSaveCalibration: (deviceId, req) => {
+        if (!this.client) return Promise.reject(new Error(t('app.noDeviceError')));
+        return this.client.savePhysicalCalibration(deviceId, req);
+      },
+      onOpticalResetCalibration: async (deviceId, cameraId) => {
+        if (!this.client) throw new Error(t('app.noDeviceError'));
+        await this.client.deletePhysicalCalibration(deviceId, cameraId);
+      },
+      onOpticalSnapshot: (deviceId, opts) => {
+        if (!this.client) return Promise.reject(new Error(t('app.noDeviceError')));
+        return this.client.capturePhysicalSnapshot(deviceId, {
+          camera_id: opts.cameraId,
+          compare_virtual: opts.compareVirtual,
+          display_id: opts.displayId,
+        });
+      },
+      onOpticalFetchFrameBlob: (deviceId, opts) => {
+        if (!this.client) return Promise.reject(new Error(t('app.noDeviceError')));
+        return this.client.fetchPhysicalFrameBlob(deviceId, {
+          cameraId: opts.cameraId,
+          rectified: opts.rectified,
+          imageUrl: opts.imageUrl,
+        });
       },
     });
 
@@ -220,7 +268,33 @@ export class UnioDeckApp {
       },
     });
 
-    this.snapshotModal = new SnapshotModal();
+    this.snapshotModal = new SnapshotModal({
+      onFetchOpticalComparison: async (deviceId) => {
+        if (!this.client) {
+          throw new Error(t('app.noDeviceError'));
+        }
+        const snapshot = await this.client.capturePhysicalSnapshot(deviceId, {
+          compare_virtual: true,
+          display_id: this.stage.activeDisplay,
+        });
+        let frameBlob: Blob | null = null;
+        if (snapshot.available) {
+          const url = snapshot.calibrated
+            ? (snapshot.rectified_image_url ?? undefined)
+            : (snapshot.raw_image_url ?? undefined);
+          try {
+            frameBlob = await this.client.fetchPhysicalFrameBlob(deviceId, {
+              cameraId: snapshot.camera_id ?? undefined,
+              rectified: snapshot.calibrated,
+              imageUrl: url,
+            });
+          } catch {
+            frameBlob = null;
+          }
+        }
+        return { snapshot, frameBlob };
+      },
+    });
 
     this.mountLayout();
     this.unsubscribeLocale = onLocaleChange(() => {
@@ -312,6 +386,7 @@ export class UnioDeckApp {
     this.deviceBar.setDevices([]);
     this.deviceBar.setDaemonHealth('offline');
     this.logConsole.clear();
+    this.stage.setOpticalDeviceContext(null);
     this.stage.setLocalPrivacyMaskEnabled(true);
     this.stage.setInteractive(false, t('app.snapshotUnavailable'));
     // Remove the entire snapshot, including stale decoded frames, telemetry
@@ -514,6 +589,7 @@ export class UnioDeckApp {
     this.stage.setAudioEnabled(false);
 
     this.snapshotModal.close();
+    this.stage.setOpticalDeviceContext(deviceId);
     this.regressionLifecyclePanel.setTarget(null);
     this.takeoverBanner.beginSelection();
     this.inputBar.setInteractive(false);
@@ -522,6 +598,7 @@ export class UnioDeckApp {
       this.logConsole.clear();
       this.telemetryPanel.clearSnapshot();
       this.stage.resetPrimaryDisplayPowerState();
+      this.stage.setLoadingStage('connecting');
     }
 
     if (summary) {
@@ -529,6 +606,8 @@ export class UnioDeckApp {
       this.stage.setCapabilities(summary.capabilities);
       this.telemetryPanel.setSecondarySupported(Boolean(summary.capabilities?.display_secondary));
       this.stage.setTransportState(summary.transport, summary.capabilities?.tier);
+      this.stage.setPhysicalDisplayHealth(summary.physical_display_health ?? null);
+      this.telemetryPanel.setPhysicalDisplayHealth(summary.physical_display_health ?? null);
     }
 
     // Preload recent historical logs in parallel with status and takeover state.
@@ -547,6 +626,11 @@ export class UnioDeckApp {
         return;
       }
       this.applyDeviceStatusUpdate(status.device, status.telemetry);
+      const initialHealth =
+        status.physical_display_health ?? status.device.physical_display_health ?? null;
+      this.stage.setPhysicalDisplayHealth(initialHealth);
+      this.telemetryPanel.setPhysicalDisplayHealth(initialHealth);
+      this.telemetryPanel.setServerStreamStats(status.stream_stats ?? null);
       if (status.privacy_state) {
         this.stage.setPrivacyState(status.privacy_state);
       }
@@ -581,6 +665,19 @@ export class UnioDeckApp {
           onAuthOk: (msg) => {
             if (!selected()) return;
             this.stage.setStreamMode(msg.negotiated_video, msg.codec, msg.stream_source);
+            if (msg.negotiated_video !== 'mjpeg-delta') {
+              this.stage.setLoadingStage(
+                msg.stream_source?.toLowerCase().includes('h264')
+                  ? 'waiting-keyframe'
+                  : 'starting-agent',
+              );
+            } else {
+              this.stage.setLoadingStage('waiting-keyframe');
+            }
+            if (msg.physical_display_health) {
+              this.stage.setPhysicalDisplayHealth(msg.physical_display_health);
+              this.telemetryPanel.setPhysicalDisplayHealth(msg.physical_display_health);
+            }
             this.takeoverBanner.setStatus({ gate_state: msg.gate_state, external_lease: msg.external_lease });
             if (msg.capabilities) {
               this.deviceBar.updateActiveCapabilities(msg.capabilities, deviceId);
@@ -593,6 +690,9 @@ export class UnioDeckApp {
           onStreamMode: (msg) => {
             if (!selected()) return;
             this.stage.setStreamMode(msg.negotiated_video, msg.codec, msg.stream_source);
+            if (this.stage.primarySurface.getStats().decodedFrames === 0) {
+              this.stage.setLoadingStage('waiting-keyframe');
+            }
             if (msg.stream_source) {
               const ack = {
                 type: 'stream_control_ack' as const,
@@ -624,6 +724,11 @@ export class UnioDeckApp {
               snapshot.primary_dpms_on,
               snapshot.brightness_primary,
             );
+          },
+          onPhysicalDisplayHealth: (health) => {
+            if (!selected()) return;
+            this.stage.setPhysicalDisplayHealth(health);
+            this.telemetryPanel.setPhysicalDisplayHealth(health);
           },
           onPrivacyState: (privacyState) => {
             if (!selected()) return;
@@ -677,6 +782,8 @@ export class UnioDeckApp {
     this.stage.setCapabilities(device.capabilities);
     this.telemetryPanel.setSecondarySupported(Boolean(device.capabilities?.display_secondary));
     this.stage.setTransportState(device.transport, device.capabilities?.tier);
+    this.stage.setPhysicalDisplayHealth(device.physical_display_health ?? null);
+    this.telemetryPanel.setPhysicalDisplayHealth(device.physical_display_health ?? null);
     const effectiveTelemetry =
       telemetry ?? (device as DeviceSummary & { telemetry?: TelemetrySnapshot }).telemetry;
     if (effectiveTelemetry) {

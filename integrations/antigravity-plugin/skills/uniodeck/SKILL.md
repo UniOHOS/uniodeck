@@ -1,7 +1,7 @@
 ---
 name: uniodeck
 description: >-
-  使用 UnioDeck 12 个低 Token MCP 工具（mcp_uniodeck_ctl_*）配合 uniodeck-desktop / uniodeck ui 执行
+  使用 UnioDeck 13 个低 Token MCP 工具（mcp_uniodeck_ctl_*）配合 uniodeck-desktop / uniodeck ui 执行
   HarmonyOS NEXT / OpenHarmony 全生命周期设备状态观测、UI 操控、多源日志检索、60 秒脱敏取证、
   自动化回归与跨版本基线对比，并严格遵守只读 ExternalLeaseProvider、协同锁核验与原子 LeaseGate 规程。
 ---
@@ -12,9 +12,9 @@ description: >-
 
 - **`offline-simulation-v2`（离线模拟档位）**：`--offline-workbench` / `--sim-device` 启动；100% 离线内存模拟，`live_read=false`，严禁 `"*"` 设备枚举、禁用自动物理发现、要求显式 `caller_session_id`。
 - **`live-dev-v2`（实机开发档位）**：`uniodeckd --live-dev` 或持锁 AI 通过 MCP 按需自启（带空闲自动退出）；按实机连接态返回 `live_read=true`，支持持锁会话通过 `device_status(device_id="*")` 枚举已连接设备。
-- **人机双通道严格隔离**：独立桌面端（`uniodeck-desktop`）与浏览器（`uniodeck ui`）仅使用 `human_token`，绝不泄露 `agent_token`；AI 代理经 12 工具非 eager MCP（`mcp_uniodeck_ctl_*`，全名 `23..32` 字符 `<= 64` 字符上限）使用 `agent_token` 接入并受 `LeaseGate` 与外部只读锁双重门禁约束。
+- **人机双通道严格隔离**：独立桌面端（`uniodeck-desktop`）与浏览器（`uniodeck ui`）仅使用 `human_token`，绝不泄露 `agent_token`；AI 代理经 13 工具非 eager MCP（`mcp_uniodeck_ctl_*`，全名 `23..34` 字符 `<= 64` 字符上限）使用 `agent_token` 接入并受 `LeaseGate` 与外部只读锁双重门禁约束。
 
-## 一、12 个 MCP 工具速查表与低 Token 用法
+## 一、13 个 MCP 工具速查表与低 Token 用法
 
 调用规则：
 1. **双模差异严格对齐**：
@@ -37,6 +37,7 @@ description: >-
 | 10 | `mcp_uniodeck_ctl_baseline_diff` | 30 | 只读 | `device_id`, `baseline_build`, `candidate_build` | 输出跨版本逐项差分与 `PASS` / `WARN` / `REGRESSION` / `INCONCLUSIVE`（缺证不可放行） 裁决。 |
 | 11 | `mcp_uniodeck_ctl_takeover_status` | 32 | 只读接管快照 | `device_id`, `caller_session_id` | 恰好两项必填，返回 `gate_state`、`external_lease`、`external_flock` 及与当前档案一致的 `live_read`。 |
 | 12 | `mcp_uniodeck_ctl_hil_control` | 28 | 写操作受租约校验 | `op`, `device_id?`, `caller_session_id?`, `params?` | 支持 `status`（只读）与 `set_usb_route` / `set_pd_profile` / `vbus_power_cycle` / `inject_fault` / `emergency_cutoff` / `reset_cutoff`。 |
+| 13 | `mcp_uniodeck_ctl_physical_snapshot` | 34 | 只读（受隐私遮蔽拒采门禁保护） | `device_id`, `camera_id?`, `compare_virtual?`, `display_id? (0\|1)` | 调用宿主机外置光学摄像头抓拍并透视拉正，返回 `raw_image_path`、`rectified_image_path`、`metrics` 与 `verdict`（绝不返回 Base64，隐私态自动拒采）。 |
 
 ## 二、标准低 Token 工作流建议
 

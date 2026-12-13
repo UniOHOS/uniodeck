@@ -175,6 +175,36 @@ export interface TransportState {
   rtt_ms?: number;
 }
 
+export interface PhysicalDisplayHealthSnapshot {
+  status: 'unverified' | 'healthy' | 'degraded' | 'physical_display_stall' | (string & {});
+  stall_detected: boolean;
+  suspected_layer:
+    | 'none'
+    | 'kernel_dpu_dsi'
+    | 'composer_vdi'
+    | 'render_service_physical'
+    | 'unknown'
+    | (string & {});
+  window_secs: number;
+  dpu_error_count: number;
+  dpu_restart_count: number;
+  dsi_ulps_error_count: number;
+  rs_jank_burst_count: number;
+  vsync_error_count: number;
+  fence_error_count: number;
+  backlight_ramp_detected: boolean;
+  virtual_stream_active?: boolean;
+  kmsg_pstore_available?: boolean;
+  reasons: string[];
+  recent_evidence: string[];
+}
+
+export interface VideoStreamStats {
+  inbound_bitrate_kbps: number;
+  frame_interval_ms_x10: number;
+  inbound_frames_total: number;
+}
+
 export interface DeviceSummary {
   simulated?: boolean;
   device_id: string;
@@ -184,6 +214,8 @@ export interface DeviceSummary {
   transport: TransportState | string;
   capabilities?: CapabilityManifest;
   lease_state: LeaseGateState;
+  physical_display_health?: PhysicalDisplayHealthSnapshot;
+  physical_stall_detected?: boolean;
 }
 
 export interface TelemetrySnapshot {
@@ -210,6 +242,9 @@ export interface DeviceStatusResponse {
   device: DeviceSummary;
   telemetry?: TelemetrySnapshot;
   privacy_state?: PrivacyState;
+  physical_display_health?: PhysicalDisplayHealthSnapshot;
+  physical_stall_detected?: boolean;
+  stream_stats?: VideoStreamStats;
 }
 
 export interface PrivacyState {
@@ -394,10 +429,90 @@ export interface ForensicBundleResponse {
   sha256sums_path: string;
   outer_sha256sums_hash?: string;
   privacy_blanked_intervals?: number;
+  physical_display_health?: PhysicalDisplayHealthSnapshot;
+  physical_stall_detected?: boolean;
   ring_empty_reason?: string | null;
   summary_markdown?: string;
   redaction_timeline_path?: string;
   redaction_timeline?: RedactionTimeline;
+  physical_optical_summary?: Record<string, unknown> | null;
+}
+
+export interface PhysicalCameraInfo {
+  camera_id: string;
+  fingerprint: string;
+  name: string;
+  backend: string;
+  device_path: string;
+  available: boolean;
+}
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface OpticalCornerQuad {
+  tl: NormalizedPoint;
+  tr: NormalizedPoint;
+  br: NormalizedPoint;
+  bl: NormalizedPoint;
+}
+
+export interface OpticalCalibration {
+  device_id: string;
+  camera_id: string;
+  camera_fingerprint: string;
+  quad: OpticalCornerQuad;
+  target_width: number;
+  target_height: number;
+  area_ratio: number;
+  updated_at_ms: number;
+}
+
+export interface OpticalCalibrationResponse {
+  ok?: boolean;
+  calibrated: boolean;
+  calibration: OpticalCalibration | null;
+}
+
+export type OpticalVerdict =
+  | 'normal_screen_off'
+  | 'uncalibrated'
+  | 'match'
+  | 'physical_black_screen'
+  | 'physical_frozen_or_te_stall'
+  | 'physical_artifact_or_mismatch';
+
+export interface OpticalInspectionMetrics {
+  norm_ssim: number;
+  edge_ncc: number;
+  dhash_hamming: number;
+  physical_mean_luma: number;
+  physical_frozen: boolean;
+  temporal_mad: number;
+  temporal_dhash_hamming: number;
+  temporal_ssim: number;
+  reprojection_error_px?: number | null;
+}
+
+export interface OpticalSnapshotResponse {
+  ok: boolean;
+  available: boolean;
+  calibrated: boolean;
+  camera_id?: string | null;
+  camera_name?: string | null;
+  camera_backend?: string | null;
+  raw_image_path: string;
+  raw_image_url?: string | null;
+  rectified_image_path: string;
+  rectified_image_url?: string | null;
+  virtual_image_path?: string | null;
+  virtual_image_url?: string | null;
+  metrics?: OpticalInspectionMetrics | null;
+  verdict: OpticalVerdict;
+  physical_anomaly_detected: boolean;
+  reason: string;
 }
 
 export type BaselineVerdict = 'PASS' | 'WARN' | 'REGRESSION' | 'INCONCLUSIVE';
@@ -749,6 +864,8 @@ export interface WsAuthOkMessage {
   capabilities?: CapabilityManifest;
   codec?: string;
   stream_source?: string;
+  physical_display_health?: PhysicalDisplayHealthSnapshot;
+  physical_stall_detected?: boolean;
 }
 
 export interface RuntimeConfig {
@@ -1279,6 +1396,7 @@ export interface StreamSessionCallbacks {
   onAudioFrame?: (frame: MuxFrame) => void;
   onLogEntry?: (entry: LogEntry) => void;
   onTelemetry?: (snapshot: TelemetrySnapshot) => void;
+  onPhysicalDisplayHealth?: (health: PhysicalDisplayHealthSnapshot, stallDetected?: boolean) => void;
   onPrivacyState?: (state: PrivacyState) => void;
   onInvalidSnapshot?: () => void;
   onTakeoverChange?: (status: TakeoverStatusResponse) => void;
@@ -1555,7 +1673,7 @@ export class DeviceStreamSession {
           !validTelemetry(parsed.telemetry, id, this.allowLiveRead))) ||
         (msgType === 'auth_ok' && (this.authenticated || !validGate(parsed.gate_state))) ||
         (msgType === 'auth_error' && this.authenticated) ||
-        (!this.authenticated && (msgType === 'device_status' || update || msgType === 'telemetry')) ||
+        (!this.authenticated && (msgType === 'device_status' || update || msgType === 'telemetry' || msgType === 'physical_display_health')) ||
         (update && ('telemetry' in parsed || 'lease_state' in parsed ||
           !('gate_state' in parsed || 'external_lease' in parsed)))) {
       this.close(4002, 'invalid_snapshot');
@@ -1581,12 +1699,26 @@ export class DeviceStreamSession {
             : typeof parsed['source'] === 'string' && parsed['source'].trim().length > 0
               ? parsed['source'].trim()
               : undefined,
+        physical_display_health:
+          typeof parsed['physical_display_health'] === 'object' && parsed['physical_display_health'] !== null
+            ? (parsed['physical_display_health'] as PhysicalDisplayHealthSnapshot)
+            : undefined,
+        physical_stall_detected:
+          typeof parsed['physical_stall_detected'] === 'boolean'
+            ? parsed['physical_stall_detected']
+            : undefined,
       };
       this.authenticated = true;
       this.negotiatedVideo = msg.negotiated_video;
       this.gateState = msg.gate_state;
       this.startHeartbeatTimer();
       this.callbacks.onAuthOk?.(msg);
+      if (msg.physical_display_health) {
+        this.callbacks.onPhysicalDisplayHealth?.(
+          msg.physical_display_health,
+          msg.physical_stall_detected,
+        );
+      }
       if (typeof parsed['privacy_state'] === 'object' && parsed['privacy_state']) {
         const ps = parsed['privacy_state'] as Record<string, unknown>;
         this.callbacks.onPrivacyState?.({
@@ -1659,6 +1791,20 @@ export class DeviceStreamSession {
 
     if (msgType === 'telemetry' && typeof parsed['telemetry'] === 'object' && parsed['telemetry']) {
       this.callbacks.onTelemetry?.(parsed['telemetry'] as TelemetrySnapshot);
+      return;
+    }
+
+    if (
+      msgType === 'physical_display_health' &&
+      typeof parsed['physical_display_health'] === 'object' &&
+      parsed['physical_display_health'] !== null
+    ) {
+      this.callbacks.onPhysicalDisplayHealth?.(
+        parsed['physical_display_health'] as PhysicalDisplayHealthSnapshot,
+        typeof parsed['physical_stall_detected'] === 'boolean'
+          ? parsed['physical_stall_detected']
+          : undefined,
+      );
       return;
     }
 
@@ -2111,8 +2257,97 @@ export class UnioDeckClient {
     return this.request<BaselineDiffResponse>('GET', `/api/v1/baselines/diff?${qs.toString()}`);
   }
 
+  async listPhysicalCameras(): Promise<PhysicalCameraInfo[]> {
+    const res = await this.request<{ cameras?: PhysicalCameraInfo[] }>(
+      'GET',
+      '/api/v1/physical/cameras',
+    );
+    return Array.isArray(res.cameras) ? res.cameras : [];
+  }
+
+  async getPhysicalCalibration(
+    deviceId: string,
+    cameraId?: string,
+  ): Promise<OpticalCalibrationResponse> {
+    const qs = new URLSearchParams();
+    if (cameraId) qs.set('camera_id', cameraId);
+    const suffix = qs.toString();
+    return this.request<OpticalCalibrationResponse>(
+      'GET',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/physical/calibration${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  async savePhysicalCalibration(
+    deviceId: string,
+    req: {
+      camera_id?: string;
+      quad: OpticalCornerQuad;
+      target_width?: number;
+      target_height?: number;
+    },
+  ): Promise<OpticalCalibrationResponse> {
+    return this.request<OpticalCalibrationResponse>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/physical/calibration`,
+      req,
+    );
+  }
+
+  async deletePhysicalCalibration(
+    deviceId: string,
+    cameraId?: string,
+  ): Promise<{ ok: boolean; removed: number }> {
+    const qs = new URLSearchParams();
+    if (cameraId) qs.set('camera_id', cameraId);
+    const suffix = qs.toString();
+    return this.request<{ ok: boolean; removed: number }>(
+      'DELETE',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/physical/calibration${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  async capturePhysicalSnapshot(
+    deviceId: string,
+    req: {
+      camera_id?: string;
+      compare_virtual?: boolean;
+      display_id?: 0 | 1;
+    } = {},
+  ): Promise<OpticalSnapshotResponse> {
+    return this.request<OpticalSnapshotResponse>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/physical/snapshot`,
+      {
+        camera_id: req.camera_id,
+        compare_virtual: req.compare_virtual ?? true,
+        display_id: req.display_id ?? 0,
+      },
+    );
+  }
+
+  async fetchPhysicalFrameBlob(
+    deviceId: string,
+    opts: {
+      cameraId?: string;
+      rectified?: boolean;
+      imageUrl?: string;
+    } = {},
+  ): Promise<Blob> {
+    if (opts.imageUrl) {
+      return this.fetchCaptureBlob(opts.imageUrl);
+    }
+    const qs = new URLSearchParams();
+    if (opts.cameraId) qs.set('camera_id', opts.cameraId);
+    if (opts.rectified !== undefined) qs.set('rectified', String(opts.rectified));
+    const suffix = qs.toString();
+    return this.fetchCaptureBlob(
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/physical/frame${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
   private async request<T>(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     path: string,
     body?: unknown,
     requireAuth = true,
