@@ -19,7 +19,7 @@ import {
   type WsStreamControlAckMessage,
 } from '../api/client';
 import { onLocaleChange, t, type Locale, type TranslationKey } from '../i18n';
-import { VideoSurface } from '../video/VideoSurface';
+import { VideoSurface, type VideoSurfaceStats } from '../video/VideoSurface';
 
 // Official HarmonyOS MultimodalInput keycodes (aligned with oh_key_code.h).
 export const DOM_CODE_TO_OHOS_KEYCODE: Readonly<Record<string, number>> = {
@@ -246,6 +246,112 @@ export function resolveTransportLinkLabel(opts: {
 
 export type StageToastTone = 'info' | 'warn' | 'ok';
 
+export interface StageFitDimensions {
+  width: number;
+  height: number;
+}
+
+export interface StageSurfaceFitInput {
+  stageWidth: number;
+  stageHeight: number;
+  primaryFrame: StageFitDimensions;
+  secondaryVisible?: boolean;
+  secondaryFrame?: StageFitDimensions;
+  paddingHorizontal?: number;
+  paddingVertical?: number;
+  bezelChromeHorizontal?: number;
+  bezelChromeVertical?: number;
+  dualGap?: number;
+  dualStackedBreakpointWidth?: number;
+}
+
+export interface FittedSurfaceSize {
+  width: number;
+  height: number;
+  availW: number;
+  availH: number;
+}
+
+export interface StageSurfaceFitResult {
+  primary: FittedSurfaceSize;
+  secondary: FittedSurfaceSize | null;
+  layoutMode: 'single' | 'dual-row' | 'dual-column';
+}
+
+function fitInscribedSurface(
+  availW: number,
+  availH: number,
+  frame: StageFitDimensions,
+): FittedSurfaceSize {
+  const safeAvailW = Math.max(1, Math.floor(availW));
+  const safeAvailH = Math.max(1, Math.floor(availH));
+  const fw = Number.isFinite(frame.width) && frame.width > 0 ? frame.width : 1080;
+  const fh = Number.isFinite(frame.height) && frame.height > 0 ? frame.height : 2400;
+  const aspect = fw / fh;
+
+  let width = safeAvailW;
+  let height = Math.round(width / aspect);
+  if (height > safeAvailH) {
+    height = safeAvailH;
+    const lowW = Math.max(1, Math.min(safeAvailW, Math.floor(height * aspect)));
+    const highW = Math.max(1, Math.min(safeAvailW, Math.ceil(height * aspect)));
+    width = Math.abs(lowW / height - aspect) <= Math.abs(highW / height - aspect) ? lowW : highW;
+  } else {
+    const lowH = Math.max(1, Math.min(safeAvailH, Math.floor(width / aspect)));
+    const highH = Math.max(1, Math.min(safeAvailH, Math.ceil(width / aspect)));
+    height = Math.abs(width / lowH - aspect) <= Math.abs(width / highH - aspect) ? lowH : highH;
+  }
+
+  return {
+    width: Math.max(1, Math.min(safeAvailW, width)),
+    height: Math.max(1, Math.min(safeAvailH, height)),
+    availW: safeAvailW,
+    availH: safeAvailH,
+  };
+}
+
+export function computeStageSurfaceFit(input: StageSurfaceFitInput): StageSurfaceFitResult {
+  const padH = input.paddingHorizontal ?? 40;
+  const padV = input.paddingVertical ?? 26;
+  const bezelH = input.bezelChromeHorizontal ?? 16;
+  const bezelV = input.bezelChromeVertical ?? 16;
+  const dualGap = input.dualGap ?? 20;
+  const stackedBreakpoint = input.dualStackedBreakpointWidth ?? 640;
+
+  const innerW = Math.max(1, input.stageWidth - padH);
+  const innerH = Math.max(1, input.stageHeight - padV);
+
+  if (!input.secondaryVisible) {
+    const availW = Math.max(1, innerW - bezelH);
+    const availH = Math.max(1, innerH - bezelV);
+    return {
+      primary: fitInscribedSurface(availW, availH, input.primaryFrame),
+      secondary: null,
+      layoutMode: 'single',
+    };
+  }
+
+  const secFrame = input.secondaryFrame ?? { width: 1920, height: 1080 };
+  const stacked = innerW < stackedBreakpoint;
+  if (stacked) {
+    const paneAvailW = Math.max(1, innerW - bezelH);
+    const paneAvailH = Math.max(1, Math.floor((innerH - dualGap) / 2) - bezelV);
+    return {
+      primary: fitInscribedSurface(paneAvailW, paneAvailH, input.primaryFrame),
+      secondary: fitInscribedSurface(paneAvailW, paneAvailH, secFrame),
+      layoutMode: 'dual-column',
+    };
+  }
+
+  const paneAvailW = Math.max(1, Math.floor((innerW - dualGap) / 2) - bezelH);
+  const paneAvailH = Math.max(1, innerH - bezelV);
+  return {
+    primary: fitInscribedSurface(paneAvailW, paneAvailH, input.primaryFrame),
+    secondary: fitInscribedSurface(paneAvailW, paneAvailH, secFrame),
+    layoutMode: 'dual-row',
+  };
+}
+
 export interface DualScreenStageOptions {
   onInput?: (record: InputEventRecord) => void;
   onDisplayFocusChange?: (displayId: 0 | 1) => void;
@@ -253,6 +359,7 @@ export interface DualScreenStageOptions {
   onRequestIdr?: (displayId: 0 | 1) => void;
   onAudioToggle?: (enabled: boolean) => Promise<boolean> | boolean | void;
   onSurfaceFps?: (displayId: 0 | 1, fps: number) => void;
+  onStatsChange?: (displayId: 0 | 1, stats: VideoSurfaceStats) => void;
   onPasteText?: (text: string) => Promise<void> | void;
 }
 
@@ -407,6 +514,8 @@ export class DualScreenStage {
   private readonly unsubscribeLocale: () => void;
   private readonly onWindowKeydown: (event: KeyboardEvent) => void;
   private readonly onDocumentPointerdown: (event: Event) => void;
+  private readonly onWindowResize: () => void;
+  private readonly stageResizeObserver: ResizeObserver | null;
 
   private interactive = true;
   private lockReason = '';
@@ -489,7 +598,7 @@ export class DualScreenStage {
       this.options.onStreamControl?.({
         primary: true,
         secondary: this.secondaryVisible,
-        audio: this.audioLoopbackAvailable === false ? false : this.audioEnabled,
+        audio: this.audioLoopbackAvailable !== true ? false : this.audioEnabled,
         lockscreen_preview: !nextMask,
       });
     });
@@ -582,8 +691,12 @@ export class DualScreenStage {
       initialWidth: 1080,
       initialHeight: 2400,
       hideOverlayHud: true,
-      onStatsChange: () => {
+      onResolutionChange: () => {
+        this.applyStageSurfaceFit();
+      },
+      onStatsChange: (stats) => {
         this.syncStreamMetrics();
+        this.options.onStatsChange?.(0, stats);
       },
       onFpsChange: (fps) => {
         this.options.onSurfaceFps?.(0, fps);
@@ -600,8 +713,12 @@ export class DualScreenStage {
       initialWidth: 1920,
       initialHeight: 1080,
       hideOverlayHud: true,
-      onStatsChange: () => {
+      onResolutionChange: () => {
+        this.applyStageSurfaceFit();
+      },
+      onStatsChange: (stats) => {
         this.syncStreamMetrics();
+        this.options.onStatsChange?.(1, stats);
       },
       onFpsChange: (fps) => {
         this.options.onSurfaceFps?.(1, fps);
@@ -751,7 +868,24 @@ export class DualScreenStage {
     };
     document.addEventListener('pointerdown', this.onDocumentPointerdown);
 
+    this.onWindowResize = () => {
+      this.applyStageSurfaceFit();
+    };
+    window.addEventListener('resize', this.onWindowResize);
+
+    if (typeof ResizeObserver === 'function') {
+      this.stageResizeObserver = new ResizeObserver(() => {
+        this.applyStageSurfaceFit();
+      });
+      this.stageResizeObserver.observe(this.stageGridEl);
+    } else {
+      this.stageResizeObserver = null;
+    }
+
     this.applyLocale();
+    this.syncSecondaryToggleVisibility();
+    this.syncAudioButton();
+    this.applyStageSurfaceFit();
     this.unsubscribeLocale = onLocaleChange(() => {
       this.applyLocale();
     });
@@ -880,6 +1014,7 @@ export class DualScreenStage {
     this.syncSecondaryToggleVisibility();
     this.syncAudioButton();
     this.syncTransportBadge();
+    this.applyStageSurfaceFit();
   }
 
   setTransportState(transport?: TransportState | string, tier?: DeviceTier): void {
@@ -899,7 +1034,7 @@ export class DualScreenStage {
     if (typeof ack.secondary === 'boolean') {
       this.setSecondaryVisible(ack.secondary);
     }
-    if (typeof ack.audio === 'boolean' && this.audioLoopbackAvailable !== false) {
+    if (typeof ack.audio === 'boolean' && this.audioLoopbackAvailable === true) {
       this.audioEnabled = ack.audio;
       this.syncAudioButton();
     }
@@ -910,7 +1045,7 @@ export class DualScreenStage {
   }
 
   setAudioEnabled(enabled: boolean): void {
-    if (this.audioLoopbackAvailable === false) {
+    if (this.audioLoopbackAvailable !== true) {
       this.audioEnabled = false;
     } else {
       this.audioEnabled = enabled;
@@ -944,6 +1079,7 @@ export class DualScreenStage {
       ? t('stage.hideSecondary')
       : t('stage.showSecondary');
     this.syncSecondaryToggleVisibility();
+    this.applyStageSurfaceFit();
   }
 
   private syncSecondaryToggleVisibility(): void {
@@ -969,7 +1105,9 @@ export class DualScreenStage {
 
   dispose(): void {
     window.removeEventListener('keydown', this.onWindowKeydown, true);
+    window.removeEventListener('resize', this.onWindowResize);
     document.removeEventListener('pointerdown', this.onDocumentPointerdown);
+    this.stageResizeObserver?.disconnect();
     this.unsubscribeLocale();
     if (this.toastTimer !== null) {
       clearTimeout(this.toastTimer);
@@ -1285,10 +1423,62 @@ export class DualScreenStage {
     } else {
       delete this.streamMetricsEl.dataset['codec'];
     }
-    this.streamMetricsEl.textContent =
+    const baseText =
       roundedFps > 0
         ? `${modeLabel} | ${stats.width}x${stats.height} | ${t('stage.desktopFps', { fps: roundedFps })}`
         : `${modeLabel} | ${stats.width}x${stats.height}`;
+    this.streamMetricsEl.textContent =
+      stats.droppedFrames > 0
+        ? `${baseText} | ${t('stage.droppedFrames', { count: stats.droppedFrames })}`
+        : baseText;
+  }
+
+  applyStageSurfaceFit(): void {
+    const stageW = this.stageGridEl.clientWidth;
+    const stageH = this.stageGridEl.clientHeight;
+    if (stageW <= 0 || stageH <= 0) {
+      this.primarySurface.element.style.width = '';
+      this.primarySurface.element.style.height = '';
+      this.secondarySurface.element.style.width = '';
+      this.secondarySurface.element.style.height = '';
+      return;
+    }
+
+    const csStage =
+      typeof window.getComputedStyle === 'function' ? window.getComputedStyle(this.stageGridEl) : null;
+    const parsePx = (raw: string | undefined, fallback: number): number => {
+      const n = raw ? Number.parseFloat(raw) : Number.NaN;
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+    const padH = csStage
+      ? parsePx(csStage.paddingLeft, 20) + parsePx(csStage.paddingRight, 20)
+      : 40;
+    const padV = csStage
+      ? parsePx(csStage.paddingTop, 16) + parsePx(csStage.paddingBottom, 10)
+      : 26;
+    const dualGap = csStage ? parsePx(csStage.gap, 20) : 20;
+
+    const fit = computeStageSurfaceFit({
+      stageWidth: stageW,
+      stageHeight: stageH,
+      primaryFrame: this.primarySurface.frameDimensions,
+      secondaryVisible: this.secondaryVisible,
+      secondaryFrame: this.secondarySurface.frameDimensions,
+      paddingHorizontal: padH,
+      paddingVertical: padV,
+      dualGap,
+    });
+
+    this.stageGridEl.style.flexDirection = fit.layoutMode === 'dual-column' ? 'column' : '';
+    this.primarySurface.element.style.width = `${fit.primary.width}px`;
+    this.primarySurface.element.style.height = `${fit.primary.height}px`;
+    if (fit.secondary && this.secondaryVisible) {
+      this.secondarySurface.element.style.width = `${fit.secondary.width}px`;
+      this.secondarySurface.element.style.height = `${fit.secondary.height}px`;
+    } else {
+      this.secondarySurface.element.style.width = '';
+      this.secondarySurface.element.style.height = '';
+    }
   }
 
   private syncPrivacyMaskButton(): void {
@@ -1326,7 +1516,7 @@ export class DualScreenStage {
   }
 
   private async handleAudioToggleClick(): Promise<void> {
-    if (this.audioLoopbackAvailable === false) {
+    if (this.audioLoopbackAvailable !== true) {
       return;
     }
     const desired = !this.audioEnabled;
@@ -1350,12 +1540,12 @@ export class DualScreenStage {
     this.options.onStreamControl?.({
       primary: true,
       secondary: this.secondaryVisible,
-      audio: this.audioLoopbackAvailable === false ? false : this.audioEnabled,
+      audio: this.audioLoopbackAvailable !== true ? false : this.audioEnabled,
     });
   }
 
   private syncAudioButton(): void {
-    if (this.audioLoopbackAvailable === false) {
+    if (this.audioLoopbackAvailable !== true) {
       this.audioToggleBtn.disabled = true;
       this.audioToggleBtn.classList.remove('active');
       this.audioToggleBtn.classList.add('btn-audio-na');
@@ -1370,8 +1560,7 @@ export class DualScreenStage {
     this.audioToggleBtn.textContent = this.audioEnabled
       ? t('stage.audioOn')
       : t('stage.audioOff');
-    this.audioToggleBtn.dataset['audioAvailable'] =
-      this.audioLoopbackAvailable === true ? 'true' : 'unknown';
+    this.audioToggleBtn.dataset['audioAvailable'] = 'true';
     this.audioToggleBtn.title = this.audioEnabled
       ? t('stage.audioOnTitle')
       : t('stage.audioOffTitle');

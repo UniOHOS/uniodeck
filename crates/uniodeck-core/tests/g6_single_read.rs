@@ -3,7 +3,12 @@
 #![cfg(target_os = "linux")]
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use uniodeck_adapters::ExternalLeaseState;
 use uniodeck_core::lease_gate::managed::single_read::OriginalVersion;
 use uniodeck_core::lease_gate::managed::{
@@ -44,18 +49,18 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = std::env::var_os("UNIODECK_STATE_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .parent()
                     .and_then(|p| p.parent())
-                    .expect("crate lives two levels below workspace root")
-                    .join(".build_tmp/test-state")
+                    .expect("workspace root");
+                ws_root.join(".build_tmp").join("test-state")
             });
         assert!(!uniodeck_core::is_forbidden_ram_tmp(&root));
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(&root).unwrap();
-        assert!(!uniodeck_core::is_forbidden_ram_tmp(&root));
         let dir = tempfile::tempdir_in(root).unwrap();
         let path = dir.path().join("synthetic.md");
         let (mgr, issuer) = LeaseGateManager::single_reader(

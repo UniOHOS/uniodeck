@@ -117,12 +117,17 @@ pub async fn reconcile_discovery_snapshot(
                         .lifecycle
                         .transition(DeviceSubstate::SubstateHmosOnline, "hdc target online");
                 }
+                let agent_online = existing.is_agent_connected();
                 {
                     let mut tr = existing.transport_state.write();
                     tr.usb_connected = true;
-                    tr.active_link = "usb".to_owned();
+                    if !agent_online {
+                        tr.active_link = "usb".to_owned();
+                    }
                 }
-                if refresh_telemetry || prev != DeviceSubstate::SubstateHmosOnline {
+                if (!agent_online && refresh_telemetry)
+                    || prev != DeviceSubstate::SubstateHmosOnline
+                {
                     let _ = devices.refresh_live_telemetry(serial, true).await;
                 }
             }

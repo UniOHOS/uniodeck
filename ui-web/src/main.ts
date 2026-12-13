@@ -107,6 +107,13 @@ export class UnioDeckApp {
       onSurfaceFps: (displayId, fps) => {
         this.telemetryPanel.updateClientFps(displayId, fps);
       },
+      onStatsChange: (displayId, stats) => {
+        if (displayId === 0) {
+          this.telemetryPanel.setClientRenderStats({
+            clientDroppedFrames: stats.droppedFrames,
+          });
+        }
+      },
       onPasteText: async (text) => {
         if (!this.client || !this.activeDeviceId || !text) {
           return;

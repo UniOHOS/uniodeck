@@ -1041,6 +1041,11 @@ pub fn classify_ohos_log_level(source: LogSource, line: &str) -> LogLevel {
         return LogLevel::Info;
     }
 
+    // Known benign HarmonyOS initialization lines logged at `E` despite `init succ`.
+    if line.contains("ffrt_hcs_init") && line.to_ascii_lowercase().contains("init succ") {
+        return LogLevel::Info;
+    }
+
     // Standard hilog format: `12-10 13:11:32.327  2420  3554 W C05320/...`
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() >= 5 {
@@ -1287,5 +1292,19 @@ mod tests {
             0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x09, 0x08, 0x09, 0x60, 0x04, 0x38, 0x01, 0x01,
         ];
         assert_eq!(parse_image_dimensions(&jpeg), Some((1080, 2400)));
+    }
+
+    #[test]
+    fn reclassifies_benign_ffrt_hcs_init_succ_error_tag_as_info() {
+        let benign = "12-13 10:00:01.123  1200  1201 E C01719/ffrt_hcs_init: hcs init succ";
+        assert_eq!(
+            classify_ohos_log_level(LogSource::Hilog, benign),
+            LogLevel::Info
+        );
+        let real_err = "12-13 10:00:01.124  1200  1201 E C01719/ffrt_hcs_init: hcs init failed";
+        assert_eq!(
+            classify_ohos_log_level(LogSource::Hilog, real_err),
+            LogLevel::Error
+        );
     }
 }

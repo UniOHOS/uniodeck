@@ -2069,8 +2069,17 @@ static bool line_contains_icase(const char *line, size_t len, const char *needle
     return false;
 }
 
+static bool is_benign_hilog_init_succ(const char *line, size_t len)
+{
+    return line_contains_icase(line, len, "ffrt_hcs_init") &&
+           line_contains_icase(line, len, "init succ");
+}
+
 static uint8_t classify_hilog_level(const char *line, size_t len)
 {
+    if (is_benign_hilog_init_succ(line, len)) {
+        return UD_LOG_LEVEL_INFO;
+    }
     size_t tok_idx = 0u;
     size_t i = 0u;
     while (i < len) {
@@ -2201,8 +2210,10 @@ static bool poll_ohos_hilog_source(ud_transport_state_t *st,
         size_t llen = line_lens[slot];
 
         uint8_t src_id = is_kmsg ? UD_LOG_SRC_KMSG : UD_LOG_SRC_HILOG;
-        uint8_t lvl = is_kmsg ? classify_kmsg_level(lptr, llen)
-                              : classify_hilog_level(lptr, llen);
+        uint8_t lvl = is_benign_hilog_init_succ(lptr, llen)
+                          ? UD_LOG_LEVEL_INFO
+                          : (is_kmsg ? classify_kmsg_level(lptr, llen)
+                                     : classify_hilog_level(lptr, llen));
         if (is_kmsg && line_contains_icase(lptr, llen, "avc:")) {
             src_id = UD_LOG_SRC_AVC;
             lvl = UD_LOG_LEVEL_WARN;
@@ -2444,7 +2455,7 @@ static void *video_capture_thread(void *arg)
                 if (!ud_uitest_bridge_is_streaming(&st->uitest_bridge)) {
                     uint32_t br_bps = (max_br_kbps_pri > 0u && max_br_kbps_pri <= 30000u)
                                           ? (max_br_kbps_pri * 1000u)
-                                          : ((target_fps_pri >= 90u) ? 12000000u : 8000000u);
+                                          : ((target_fps_pri >= 90u) ? 16000000u : 8000000u);
                     (void)ud_uitest_bridge_start_stream(&st->uitest_bridge,
                                                         target_fps_pri,
                                                         br_bps,

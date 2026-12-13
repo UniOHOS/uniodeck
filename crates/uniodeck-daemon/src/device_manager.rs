@@ -750,6 +750,7 @@ pub struct ManagedDevice {
     pub shell_executor: DeviceShellExecutor,
     pub input_events_dispatched: AtomicU64,
     pub idr_requests: AtomicU64,
+    inbound_primary_video_frames: AtomicU64,
     pub crash_count: AtomicU64,
     pub avc_count: AtomicU64,
     baseline_crash_count: AtomicU64,
@@ -871,6 +872,18 @@ impl ManagedDevice {
         if self.is_simulated() {
             self.deferred_video.store(true, Ordering::Release);
         }
+    }
+
+    /// Increments the count of non-blank inbound primary video frames received from `uniodeck-agent`.
+    pub fn record_inbound_primary_video_frame(&self) {
+        self.inbound_primary_video_frames
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the total non-blank inbound primary video frames observed on this device.
+    #[must_use]
+    pub fn inbound_primary_video_frames(&self) -> u64 {
+        self.inbound_primary_video_frames.load(Ordering::Relaxed)
     }
 
     /// Updates whether the active live video stream is native H.264 Annex-B.
@@ -1008,6 +1021,27 @@ impl ManagedDevice {
         *self.live_capabilities.write() = caps;
     }
 
+    /// Reverts runtime capabilities on physical agent disconnect back to unverified baseline.
+    pub fn reset_live_capabilities_on_disconnect(&self) {
+        if self.is_simulated() {
+            return;
+        }
+        let mut caps = unverified_physical_live_capabilities(&self.capabilities_dto);
+        match self.kmsg_probe_state.load(Ordering::Acquire) {
+            1 => {
+                caps.kmsg_pstore = false;
+                upsert_kmsg_detail(&mut caps.details, false, "kmsg_permission_denied");
+            }
+            2 => {
+                caps.kmsg_pstore = true;
+                upsert_kmsg_detail(&mut caps.details, true, "kmsg_probe_verified");
+            }
+            _ => {}
+        }
+        self.media_recorder.lock().set_atomic_privacy_blank(false);
+        *self.live_capabilities.write() = caps;
+    }
+
     /// Synchronizes host-verified `kmsg_pstore` capability state into `live_capabilities`.
     pub fn sync_kmsg_capability(&self, available: bool) {
         self.kmsg_probe_state
@@ -1110,7 +1144,12 @@ impl ManagedDevice {
 
     /// Updates telemetry snapshot and appends to the bounded telemetry history ring.
     pub fn update_telemetry(&self, snapshot: TelemetrySnapshot, pts_us: u64) {
-        *self.telemetry.write() = (snapshot, pts_us);
+        let prev_awake = {
+            let mut guard = self.telemetry.write();
+            let prev = guard.0.primary_dpms_on() || guard.0.secondary_dpms_on();
+            *guard = (snapshot, pts_us);
+            prev
+        };
         let mut hist = self.telemetry_history.lock();
         if hist.len() >= MAX_TELEMETRY_HISTORY {
             hist.pop_front();
@@ -1120,6 +1159,21 @@ impl ManagedDevice {
             wall_ms: now_epoch_ms(),
             snapshot,
         });
+        drop(hist);
+        let now_awake = snapshot.primary_dpms_on() || snapshot.secondary_dpms_on();
+        if !prev_awake && now_awake && !self.is_simulated() {
+            let (pri, sec, _) = self.viewer_stream_requirements();
+            if pri || sec {
+                self.sync_agent_stream_control();
+                if let Some(agent) = self.agent_session() {
+                    if pri {
+                        let _ = agent.trigger_idr_warmup(0);
+                    } else if sec {
+                        let _ = agent.request_idr(1);
+                    }
+                }
+            }
+        }
     }
 
     /// Sets current privacy blanking state and broadcasts a `privacy_state` WS JSON notification.
@@ -1838,7 +1892,10 @@ impl DeviceManager {
         let _ = lifecycle.transition(probed, "initial adapter probe");
 
         let policy = RingRecordingPolicy::from_manifest(&raw_caps, false);
-        let media_recorder = PrivacyAwareRingRecorder::new(policy);
+        let mut media_recorder = PrivacyAwareRingRecorder::new(policy);
+        if !simulated {
+            media_recorder.set_atomic_privacy_blank(false);
+        }
         let logs = Arc::new(LogAggregator::new(
             identity.device_id.clone(),
             self.state_dir.clone(),
@@ -1900,7 +1957,11 @@ impl DeviceManager {
         let (normal_yuv_tx, _normal_yuv_rx) = watch::channel::<Option<LatestYuvFrame>>(None);
         let (human_preview_yuv_tx, _human_preview_yuv_rx) =
             watch::channel::<Option<LatestYuvFrame>>(None);
-        let live_caps_initial = caps_dto.clone();
+        let live_caps_initial = if simulated {
+            caps_dto.clone()
+        } else {
+            unverified_physical_live_capabilities(&caps_dto)
+        };
         let managed = Arc::new_cyclic(|weak_dev: &std::sync::Weak<ManagedDevice>| ManagedDevice {
             identity: identity.clone(),
             adapter: Arc::clone(&adapter),
@@ -1937,6 +1998,7 @@ impl DeviceManager {
                         );
                     }
                 }))
+                .with_need_idr_callback(make_bridge_need_idr_cb(weak_dev))
             },
             human_preview_mjpeg_bridge: {
                 let weak_preview = weak_dev.clone();
@@ -1967,6 +2029,7 @@ impl DeviceManager {
                         );
                     }
                 }))
+                .with_need_idr_callback(make_bridge_need_idr_cb(weak_dev))
             },
             normal_yuv_bridge: {
                 let weak_normal = weak_dev.clone();
@@ -2003,6 +2066,7 @@ impl DeviceManager {
                         }
                     }),
                 )
+                .with_need_idr_callback(make_bridge_need_idr_cb(weak_dev))
             },
             human_preview_yuv_bridge: {
                 let weak_preview = weak_dev.clone();
@@ -2043,6 +2107,7 @@ impl DeviceManager {
                         }
                     }),
                 )
+                .with_need_idr_callback(make_bridge_need_idr_cb(weak_dev))
             },
             normal_yuv_tx,
             human_preview_yuv_tx,
@@ -2072,6 +2137,7 @@ impl DeviceManager {
             shell_executor,
             input_events_dispatched: AtomicU64::new(0),
             idr_requests: AtomicU64::new(0),
+            inbound_primary_video_frames: AtomicU64::new(0),
             crash_count: AtomicU64::new(0),
             avc_count: AtomicU64::new(0),
             baseline_crash_count: AtomicU64::new(0),
@@ -2146,6 +2212,13 @@ impl DeviceManager {
         }
         let now_ms = now_epoch_ms();
         let last = dev.last_telemetry_refresh_ms.load(Ordering::Relaxed);
+        if !force
+            && dev.is_agent_connected()
+            && dev.baseline_initialized.load(Ordering::Acquire)
+            && now_ms.saturating_sub(last) < 30_000
+        {
+            return Ok(());
+        }
         if !force && now_ms.saturating_sub(last) < LIVE_TELEMETRY_CACHE_TTL_MS {
             return Ok(());
         }
@@ -3943,6 +4016,52 @@ fn is_simulated_identity(identity: &DeviceIdentity) -> bool {
         || id_lower.starts_with("ohos-sim-")
 }
 
+fn unverified_physical_live_capabilities(base: &CapabilityManifestDto) -> CapabilityManifestDto {
+    let mut caps = base.clone();
+    caps.tier = "TIER_PORTABLE_2A".to_owned();
+    caps.display_secondary = false;
+    caps.audio_loopback = false;
+    caps.utf8_ime = false;
+    caps.clipboard_bidi = false;
+    caps.atomic_privacy_blank = false;
+    caps.kmsg_pstore = false;
+    caps.avc_mode = "AVC_MODE_UNSPECIFIED".to_owned();
+    for item in &mut caps.details {
+        if item.available
+            && matches!(
+                item.name.as_str(),
+                "dev_tap_dual_screen_audio"
+                    | "kmsg_pstore"
+                    | "atomic_privacy_blank"
+                    | "helper_bridge_2b"
+            )
+        {
+            item.available = false;
+            item.reason = "pending live device-agent capability verification".to_owned();
+        }
+    }
+    caps
+}
+
+fn make_bridge_need_idr_cb(
+    weak_dev: &std::sync::Weak<ManagedDevice>,
+) -> crate::h264_mjpeg_bridge::NeedIdrCallback {
+    let weak = weak_dev.clone();
+    Arc::new(move |channel| {
+        let Some(dev) = weak.upgrade() else {
+            return;
+        };
+        let display_id = if channel == ChannelId::VideoSecondary {
+            1
+        } else {
+            0
+        };
+        if let Some(agent) = dev.agent_session() {
+            let _ = agent.request_idr(display_id);
+        }
+    })
+}
+
 fn upsert_kmsg_detail(details: &mut Vec<CapabilityItemDto>, available: bool, reason: &str) {
     if let Some(item) = details.iter_mut().find(|it| it.name == "kmsg_pstore") {
         item.available = available;
@@ -4773,5 +4892,138 @@ mod tests {
                 .summary_markdown
                 .contains("SELinux AVC 增量: **+3**")
         );
+    }
+
+    #[tokio::test]
+    async fn physical_devices_avoid_false_capabilities_and_dpms_wake_requests_warmup_idr() {
+        let work = test_state_dir("unverified_caps_and_wake_idr");
+        let mut mgr = DeviceManager::new_live_dev(
+            work.path().join("state"),
+            TokenConfig::new("h".repeat(64), "a".repeat(64)),
+            Arc::new(StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+            None,
+        )
+        .expect("live_dev mgr");
+        mgr.set_tool_bins_for_test(
+            "/nonexistent-hdc-binary-for-unit-test",
+            "/nonexistent-fastboot-binary-for-unit-test",
+        );
+
+        let dev = mgr
+            .register_device(DeviceIdentity {
+                device_id: "PHYS-HONEST-01".to_owned(),
+                serial: "PHYS-HONEST-01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register physical device");
+        assert!(!dev.is_simulated());
+        let initial_caps = mgr.device_status("PHYS-HONEST-01").unwrap().capabilities;
+        assert_eq!(initial_caps.tier, "TIER_PORTABLE_2A");
+        assert!(!initial_caps.display_secondary);
+        assert!(!initial_caps.audio_loopback);
+        assert!(!initial_caps.utf8_ime);
+        assert!(!initial_caps.clipboard_bidi);
+        assert!(!initial_caps.atomic_privacy_blank);
+
+        // Even if adapter ceiling (or agent manifest) elevates live_capabilities, disconnect resets
+        // physical capability claims honestly until the next live handshake.
+        let synthetic_unverified = unverified_physical_live_capabilities(&CapabilityManifestDto {
+            tier: "TIER_DEV_NATIVE_1".to_owned(),
+            display_primary: true,
+            display_secondary: true,
+            max_fps: 120,
+            primary_width: 1440,
+            primary_height: 3200,
+            secondary_width: 3840,
+            secondary_height: 2160,
+            audio_loopback: true,
+            input_uinput: true,
+            utf8_ime: true,
+            clipboard_bidi: true,
+            atomic_privacy_blank: true,
+            kmsg_pstore: true,
+            avc_mode: "AVC_MODE_PHASE1_LEDGER".to_owned(),
+            details: vec![CapabilityItemDto {
+                name: "dev_tap_dual_screen_audio".to_owned(),
+                available: true,
+                reason: "mock".to_owned(),
+            }],
+        });
+        assert_eq!(synthetic_unverified.tier, "TIER_PORTABLE_2A");
+        assert!(!synthetic_unverified.display_secondary);
+        assert!(!synthetic_unverified.audio_loopback);
+        assert!(!synthetic_unverified.utf8_ime);
+        assert!(!synthetic_unverified.clipboard_bidi);
+        assert!(!synthetic_unverified.atomic_privacy_blank);
+        assert!(!synthetic_unverified.details[0].available);
+
+        let mut elevated = initial_caps.clone();
+        elevated.tier = "TIER_DEV_NATIVE_1".to_owned();
+        elevated.display_secondary = true;
+        elevated.audio_loopback = true;
+        elevated.max_fps = 120;
+        dev.update_live_capabilities(elevated);
+        assert!(
+            mgr.device_status("PHYS-HONEST-01")
+                .unwrap()
+                .capabilities
+                .audio_loopback
+        );
+
+        // dpms_off -> dpms_on while a viewer is watching must push 16 Mbps StreamControl + IDR warmup.
+        let (handle, mut cmd_rx) = AgentSessionHandle::new_for_test();
+        dev.try_set_agent_session(handle).expect("attach agent");
+        let _viewer = crate::live_streamer::ViewerSubscriptionGuard::acquire(
+            Arc::clone(&dev),
+            true,
+            false,
+            false,
+            true,
+        );
+        while cmd_rx.try_recv().is_ok() {}
+
+        dev.update_telemetry(TelemetrySnapshot::default(), 1_000_000);
+        assert!(cmd_rx.try_recv().is_err());
+
+        dev.update_telemetry(
+            TelemetrySnapshot {
+                dpms_flags: DPMS_PRIMARY_ON,
+                ..TelemetrySnapshot::default()
+            },
+            2_000_000,
+        );
+        let sc_cmd = cmd_rx
+            .try_recv()
+            .expect("expected StreamControl on dpms wake");
+        match sc_cmd {
+            crate::agent_session::AgentOutboundCmd::MuxFrame(frame) => {
+                let env = uniodeck_proto::ControlEnvelope::decode_bounded(&frame.payload)
+                    .expect("decode control");
+                match env.payload {
+                    Some(uniodeck_proto::control_envelope::Payload::StreamControl(sc)) => {
+                        assert_eq!(sc.enable_video_primary, Some(true));
+                        assert_eq!(sc.max_bitrate_kbps_primary, Some(16_000));
+                    }
+                    other => panic!("expected StreamControl, got {other:?}"),
+                }
+            }
+            _ => panic!("expected MuxFrame StreamControl on dpms wake"),
+        }
+        let idr_cmd = cmd_rx
+            .try_recv()
+            .expect("expected TriggerIdrWarmup(0) on dpms wake");
+        assert!(matches!(
+            idr_cmd,
+            crate::agent_session::AgentOutboundCmd::TriggerIdrWarmup(0)
+        ));
+
+        dev.reset_live_capabilities_on_disconnect();
+        let after_disconnect = mgr.device_status("PHYS-HONEST-01").unwrap().capabilities;
+        assert_eq!(after_disconnect.tier, "TIER_PORTABLE_2A");
+        assert!(!after_disconnect.audio_loopback);
+        assert!(!after_disconnect.display_secondary);
     }
 }

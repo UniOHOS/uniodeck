@@ -982,7 +982,7 @@ ud_status_t ud_uitest_bridge_start_stream(ud_uitest_bridge_t *br,
     cmd.target_fps = (target_fps > 0u) ? target_fps : 120u;
     cmd.bitrate = (bitrate_bps > 0u)
                       ? bitrate_bps
-                      : ((cmd.target_fps >= 90u) ? 12000000u : 8000000u);
+                      : ((cmd.target_fps >= 90u) ? 16000000u : 8000000u);
     cmd.scale_pct = (scale_pct >= 25u && scale_pct <= 100u) ? scale_pct : 50u;
     cmd.prefer_h264 = prefer_h264 ? 1u : 0u;
     cmd.pad = 0u;

@@ -25,13 +25,20 @@ impl Fake {
     fn new() -> Self {
         let base = std::env::var_os("UNIODECK_TMP_DIR")
             .or_else(|| std::env::var_os("UNIODECK_STATE_DIR"))
+            .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.build_tmp/test-recovery-tmp")
+                let raw = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|ws| ws.join(".build_tmp").join("test-recovery-tmp"))
+                    .expect("workspace root");
+                let _ = std::fs::create_dir_all(&raw);
+                std::fs::canonicalize(&raw).unwrap_or(raw)
             });
         assert!(!uniodeck_core::is_forbidden_ram_tmp(&base));
         std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
         let dir = base.join(uuid::Uuid::new_v4().to_string());
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();

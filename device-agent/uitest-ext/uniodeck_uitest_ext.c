@@ -1188,7 +1188,7 @@ static void handle_start_stream(const ud_ext_start_stream_cmd_t *cmd)
     uint32_t fps = (cmd->target_fps >= 10u && cmd->target_fps <= 120u)
                        ? cmd->target_fps
                        : default_fps;
-    uint32_t default_br = (fps >= 90u) ? 12000000u : 8000000u;
+    uint32_t default_br = (fps >= 90u) ? 16000000u : 8000000u;
     uint32_t bitrate = (cmd->bitrate >= 500000u && cmd->bitrate <= 30000000u)
                            ? cmd->bitrate
                            : default_br;

@@ -23,17 +23,23 @@ const ALL_SOURCES: readonly LogSourceName[] = [
 const ALL_LEVELS: readonly LogLevelName[] = ['DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'];
 const MAX_STORED_LOGS = 5000;
 const EVICT_BATCH_LOGS = 1000;
-const RENDER_THROTTLE_MS = 80;
+export const LOG_RENDER_THROTTLE_MS = 200;
+const RENDER_THROTTLE_MS = LOG_RENDER_THROTTLE_MS;
 const ROW_HEIGHT_PX = 24;
 const OVERSCAN_ROWS = 8;
 const STALE_BACKFILL_THRESHOLD_MS = 5000;
 const MAX_WRAPPED_RENDER_ROWS = 500;
+
+export type LogViewMode = 'all' | 'key';
 
 const KERNEL_FAULT_GUARD_RE =
   /panic|oops|\bbug:|oom|out of memory|segfault|watchdog timeout|hung_task|avc:|thermal shutdown|kernel_reset|soft lockup|hard lockup/i;
 
 const KERNEL_ROUTINE_POLLING_NOISE_RE =
   /\b(mca_[a-z0-9_]+|fuelgauge[a-z0-9_]*|sc6601a_[a-z0-9_]*|nu2115[a-z0-9_]*|ln8410[a-z0-9_]*|bq2597[a-z0-9_]*|dw_wdt.*feed wdt|feed wdt|batt_thermal\s+temp:|battery_temp|fg_read_[a-z0-9_]*|chg_status_poll)/i;
+
+const SYSTEM_ROUTINE_NOISE_RE =
+  /GEXFrostedGlassBlurShaderFilter|ffrt_hcs_init.*init succ|(?:hidumper|ffrt_acc).*DevFFTSOpen|\bDevFFTSOpen\b|WMS:\s*GetAllSessionDumpInfo|HistogramClient.*initializeSharedMe|\[mdr\]:\s*mdr_recv_nl|\bmdr_recv_nl\b/i;
 
 export function isKernelRoutinePollingNoise(entry: LogEntry): boolean {
   if (entry.source !== 'KMSG') {
@@ -43,6 +49,28 @@ export function isKernelRoutinePollingNoise(entry: LogEntry): boolean {
     return false;
   }
   return KERNEL_ROUTINE_POLLING_NOISE_RE.test(entry.line);
+}
+
+export function isRoutineSystemNoise(entry: LogEntry): boolean {
+  if (
+    entry.level === 'FATAL' ||
+    entry.source === 'AVC' ||
+    entry.source === 'PSTORE' ||
+    entry.source === 'AGENT' ||
+    entry.source === 'ADAPTER_DIAG'
+  ) {
+    return false;
+  }
+  if (KERNEL_FAULT_GUARD_RE.test(entry.line)) {
+    return false;
+  }
+  if (isKernelRoutinePollingNoise(entry)) {
+    return true;
+  }
+  if (entry.source === 'HILOG' || entry.source === 'KMSG') {
+    return SYSTEM_ROUTINE_NOISE_RE.test(entry.line);
+  }
+  return false;
 }
 
 export interface LogConsoleOptions {
@@ -57,8 +85,10 @@ export class LogConsole {
   private readonly rowsLayerEl: HTMLDivElement;
   private readonly countBadgeEl: HTMLSpanElement;
   private readonly noiseCollapsedPillEl: HTMLSpanElement;
+  private readonly sourceBannerEl: HTMLDivElement;
   private readonly levelSelectEl: HTMLSelectElement;
   private readonly keywordInputEl: HTMLInputElement;
+  private readonly viewModeBtn: HTMLButtonElement;
   private readonly autoScrollBtn: HTMLButtonElement;
   private readonly noiseFilterBtn: HTMLButtonElement;
   private readonly wrapBtn: HTMLButtonElement;
@@ -74,6 +104,7 @@ export class LogConsole {
   private latestWallTsMs = 0;
   private activeSources = new Set<LogSourceName>(ALL_SOURCES);
   private minLevel: LogLevelName = 'DEBUG';
+  private viewMode: LogViewMode = 'all';
   private keyword = '';
   private autoScroll = true;
   private noiseFilterEnabled = true;
@@ -156,6 +187,15 @@ export class LogConsole {
       this.setNoiseFilterEnabled(!this.noiseFilterEnabled);
     });
 
+    this.viewModeBtn = document.createElement('button');
+    this.viewModeBtn.type = 'button';
+    this.viewModeBtn.className = 'btn btn-ghost btn-xs log-view-mode-btn';
+    this.viewModeBtn.dataset['action'] = 'toggle-view-mode';
+    this.viewModeBtn.dataset['logViewMode'] = 'all';
+    this.viewModeBtn.addEventListener('click', () => {
+      this.setViewMode(this.viewMode === 'all' ? 'key' : 'all');
+    });
+
     this.wrapBtn = document.createElement('button');
     this.wrapBtn.type = 'button';
     this.wrapBtn.className = 'btn btn-ghost btn-xs';
@@ -195,6 +235,7 @@ export class LogConsole {
       this.keywordInputEl,
       this.autoScrollBtn,
       this.noiseFilterBtn,
+      this.viewModeBtn,
       this.wrapBtn,
       this.refreshBtn,
       this.clearBtn,
@@ -202,7 +243,10 @@ export class LogConsole {
       this.countBadgeEl,
     );
 
-    toolbar.append(sourceStrip, filterControls);
+    this.sourceBannerEl = document.createElement('div');
+    this.sourceBannerEl.className = 'log-source-banner';
+
+    toolbar.append(sourceStrip, filterControls, this.sourceBannerEl);
 
     this.viewportEl = document.createElement('div');
     this.viewportEl.className = 'log-viewport';
@@ -274,6 +318,22 @@ export class LogConsole {
     this.rebuildFilter();
   }
 
+  get currentViewMode(): LogViewMode {
+    return this.viewMode;
+  }
+
+  setViewMode(mode: LogViewMode): void {
+    const next: LogViewMode = mode === 'key' ? 'key' : 'all';
+    if (next === this.viewMode) {
+      return;
+    }
+    this.viewMode = next;
+    this.viewModeBtn.classList.toggle('active', next === 'key');
+    this.viewModeBtn.dataset['logViewMode'] = next;
+    this.viewModeBtn.textContent = next === 'key' ? t('logs.viewKey') : t('logs.viewAll');
+    this.rebuildFilter();
+  }
+
   setWrapLines(enabled: boolean): void {
     this.wrapLines = Boolean(enabled);
     this.wrapBtn.classList.toggle('active', this.wrapLines);
@@ -323,7 +383,7 @@ export class LogConsole {
     }
 
     if (this.matchesBaseFilter(entry)) {
-      if (this.noiseFilterEnabled && isKernelRoutinePollingNoise(entry)) {
+      if (this.noiseFilterEnabled && isRoutineSystemNoise(entry)) {
         this.collapsedNoiseCount += 1;
         this.updateCountBadge();
       } else {
@@ -473,11 +533,17 @@ export class LogConsole {
     this.autoScrollBtn.textContent = t('logs.followTail');
     this.noiseFilterBtn.textContent = t('logs.noiseFilter');
     this.noiseFilterBtn.title = t('logs.noiseFilterTitle');
+    this.viewModeBtn.textContent = this.viewMode === 'key' ? t('logs.viewKey') : t('logs.viewAll');
+    this.viewModeBtn.title = t('logs.viewModeTitle');
+    this.sourceBannerEl.textContent = t('logs.sourceNotice');
     this.wrapBtn.textContent = t('logs.wrap');
     this.wrapBtn.title = t('logs.wrapTitle');
     this.refreshBtn.textContent = t('logs.refresh');
     this.clearBtn.textContent = t('logs.clear');
     this.updateCountBadge();
+    if (this.filteredEntries.length === 0) {
+      this.renderVisibleSlice();
+    }
   }
 
   private makeDedupKey(entry: LogEntry): string {
@@ -515,6 +581,19 @@ export class LogConsole {
     if (LOG_LEVEL_RANK[entry.level] < LOG_LEVEL_RANK[this.minLevel]) {
       return false;
     }
+    if (this.viewMode === 'key') {
+      const isKeySource =
+        entry.source === 'AGENT' ||
+        entry.source === 'ADAPTER_DIAG' ||
+        entry.source === 'AVC' ||
+        entry.source === 'PSTORE';
+      const isKeyLevel =
+        entry.level === 'FATAL' || (entry.level === 'ERROR' && !isRoutineSystemNoise(entry));
+      const isFaultLine = KERNEL_FAULT_GUARD_RE.test(entry.line);
+      if (!isKeySource && !isKeyLevel && !isFaultLine) {
+        return false;
+      }
+    }
     if (this.keyword) {
       const hay = `${entry.source} ${entry.level} ${entry.line}`.toLowerCase();
       if (!hay.includes(this.keyword)) {
@@ -531,7 +610,7 @@ export class LogConsole {
       if (!this.matchesBaseFilter(entry)) {
         continue;
       }
-      if (this.noiseFilterEnabled && isKernelRoutinePollingNoise(entry)) {
+      if (this.noiseFilterEnabled && isRoutineSystemNoise(entry)) {
         collapsed += 1;
         continue;
       }
@@ -589,7 +668,11 @@ export class LogConsole {
   private renderVisibleSlice(): void {
     const total = this.filteredEntries.length;
     if (total === 0) {
-      this.rowsLayerEl.replaceChildren();
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'log-empty-state';
+      emptyEl.textContent =
+        this.allEntries.length === 0 ? t('logs.emptyDevice') : t('logs.emptyFiltered');
+      this.rowsLayerEl.replaceChildren(emptyEl);
       this.rowsLayerEl.style.transform = this.wrapLines ? 'none' : 'translateY(0px)';
       return;
     }
