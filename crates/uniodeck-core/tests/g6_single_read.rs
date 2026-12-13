@@ -46,10 +46,16 @@ impl Fixture {
         let root = std::env::var_os("UNIODECK_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.build_tmp/test-state")
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .expect("crate lives two levels below workspace root")
+                    .join(".build_tmp/test-state")
             });
         assert!(!uniodeck_core::is_forbidden_ram_tmp(&root));
         fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        assert!(!uniodeck_core::is_forbidden_ram_tmp(&root));
         let dir = tempfile::tempdir_in(root).unwrap();
         let path = dir.path().join("synthetic.md");
         let (mgr, issuer) = LeaseGateManager::single_reader(
