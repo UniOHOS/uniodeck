@@ -21,7 +21,7 @@ jobs:
       - name: Run UnioDeck Public Hygiene, Allowlist & DCO 1.1 Gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
@@ -358,28 +358,37 @@ jobs:
                                   continue
                               errs.append(f"secret_{rule['id']}:{rel}:{idx}")
 
-          # 3. DCO 1.1 Signed-off-by verification (supports pull_request & push)
+          # 3. DCO 1.1 Signed-off-by verification (100% parity with UniOHOS/.github reusable-hygiene-gate.yml)
           def git_ok(*args: str) -> bool:
               return subprocess.call(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
           event_name = os.environ.get("EVENT_NAME", "").strip()
-          base_ref = os.environ.get("BASE_REF", "").strip()
+          base_ref = (os.environ.get("GITHUB_BASE_REF") or os.environ.get("BASE_REF") or "").strip()
           pr_base = os.environ.get("PR_BASE_SHA", "").strip()
           pr_head = os.environ.get("PR_HEAD_SHA", "").strip()
           push_before = os.environ.get("PUSH_BEFORE", "").strip()
 
           rev_range = None
           if event_name == "pull_request":
-              if pr_base and pr_head and git_ok("cat-file", "-e", f"{pr_base}^{{commit}}") and git_ok("cat-file", "-e", f"{pr_head}^{{commit}}"):
-                  rev_range = f"{pr_base}..{pr_head}"
+              if pr_base and git_ok("cat-file", "-e", f"{pr_base}^{{commit}}"):
+                  if pr_head and git_ok("cat-file", "-e", f"{pr_head}^{{commit}}"):
+                      rev_range = f"{pr_base}..{pr_head}"
+                  else:
+                      rev_range = f"{pr_base}..HEAD"
               elif base_ref and git_ok("rev-parse", "--verify", "-q", f"origin/{base_ref}"):
                   rev_range = f"origin/{base_ref}..HEAD"
           elif event_name == "push":
-              if push_before and push_before != "0" * 40 and git_ok("cat-file", "-e", f"{push_before}^{{commit}}"):
+              if (
+                  push_before
+                  and push_before != "0" * 40
+                  and git_ok("cat-file", "-e", f"{push_before}^{{commit}}")
+              ):
                   rev_range = f"{push_before}..HEAD"
-              else:
-                  rev_range = "HEAD"
-          elif base_ref and git_ok("rev-parse", "--verify", "-q", f"origin/{base_ref}"):
+          elif (
+              event_name != "workflow_dispatch"
+              and base_ref
+              and git_ok("rev-parse", "--verify", "-q", f"origin/{base_ref}")
+          ):
               rev_range = f"origin/{base_ref}..HEAD"
 
           if rev_range:
@@ -395,10 +404,13 @@ jobs:
                   if r.strip()
               ]
 
-          dco_re = re.compile(r"(?m)^Signed-off-by:\s+.+\s+<[^>\s]+@[^>\s]+>\s*$")
+          DCO_RE = re.compile(
+              r"^Signed-off-by:[ \t]+.+[ \t]+<[^<>\s@]+@[^<>\s@.]+(?:\.[^<>\s@.]+)+>[ \t\r]*$",
+              re.MULTILINE,
+          )
           for rev in revs:
               msg = subprocess.check_output(["git", "show", "-s", "--format=%B", rev], text=True)
-              if not dco_re.search(msg):
+              if not DCO_RE.search(msg):
                   errs.append(f"missing_dco:{rev[:12]}")
 
           if errs:
