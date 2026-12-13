@@ -363,7 +363,7 @@ jobs:
               return subprocess.call(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
           event_name = os.environ.get("EVENT_NAME", "").strip()
-          base_ref = (os.environ.get("GITHUB_BASE_REF") or os.environ.get("BASE_REF") or "").strip()
+          base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
           pr_base = os.environ.get("PR_BASE_SHA", "").strip()
           pr_head = os.environ.get("PR_HEAD_SHA", "").strip()
           push_before = os.environ.get("PUSH_BEFORE", "").strip()
