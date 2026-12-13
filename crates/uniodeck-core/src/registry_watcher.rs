@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) mod slot;
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -66,10 +67,141 @@ fn locked_status_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\bLOCKED\b|\bLIVE_LOCK\b|\bHELD\b|\bBUSY\b|\bACTIVE\b|已锁定|持锁|独占中|占用)",
+            r"(?i)(?:\bACTIVE_LIVE_LOCK\b|\bACTIVE_LOCK\b|\bLIVE_LOCK\b|\bLOCKED\b|\bHELD\b|\bBUSY\b|\bACTIVE\b|已锁定|持锁|独占中|占用)",
         )
         .expect("static locked status regex must compile")
     })
+}
+
+fn clause_contradiction_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:实已|实际|仍在|仍持|(?-u:\bstill\b)|正在|当前\s*(?:持锁|占用|已锁定|独占)|占用中|独占中|尚未|未释|未解|->|=>|\bactually\b|\bnot\s+released\b|\bremain(?:s|ed)?\b)",
+        )
+        .expect("static contradiction regex must compile")
+    })
+}
+
+fn negated_lock_phrase_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:零|0|无|未|非|没有)\s*(?:进程|会话|任务|实例|客户端|任何)?\s*(?:持有|持锁|占用|独占中?|已锁定|锁定)",
+        )
+        .expect("static negated lock phrase regex must compile")
+    })
+}
+
+fn completed_release_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:即释锁|已释锁|释锁归还|已释放|已解锁|\breleased\b|\bunlocked\b|(?:完成|结束)[^\n；;，,。]{0,40}(?:释锁|释放|解锁))",
+        )
+        .expect("static completed release regex must compile")
+    })
+}
+
+fn release_action_tokens_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\bACTIVE_LIVE_LOCK\b|\bACTIVE_LOCK\b|\bLIVE_LOCK\b|持锁)")
+            .expect("static release action tokens regex must compile")
+    })
+}
+
+fn leading_idle_prefix_end(s: &str) -> Option<usize> {
+    for kw in ["IDLE", "UNLOCKED", "FREE"] {
+        if let Some(head) = s.get(..kw.len())
+            && head.eq_ignore_ascii_case(kw)
+        {
+            let next_ok = s[kw.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if next_ok {
+                return Some(kw.len());
+            }
+        }
+    }
+    for kw in ["空闲", "无独占", "未锁定", "已释放"] {
+        if s.starts_with(kw) {
+            return Some(kw.len());
+        }
+    }
+    None
+}
+
+fn extract_trailing_parenthetical(rest: &str) -> Option<&str> {
+    let trimmed = rest.trim_start();
+    let mut chars = trimmed.char_indices();
+    let (_, first) = chars.next()?;
+    if !matches!(first, '(' | '（') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let inner_start = first.len_utf8();
+    let mut close_idx = None;
+    for (idx, ch) in chars {
+        if matches!(ch, '(' | '（') {
+            depth += 1;
+        } else if matches!(ch, ')' | '）') {
+            depth -= 1;
+            if depth == 0 {
+                close_idx = Some((idx, ch.len_utf8()));
+                break;
+            }
+        }
+    }
+    let (end_idx, close_len) = close_idx?;
+    if !trimmed[end_idx + close_len..].trim().is_empty() {
+        return None;
+    }
+    Some(&trimmed[inner_start..end_idx])
+}
+
+/// Disambiguates parenthetical release/zero-holder notes when a status cell begins with an
+/// explicit `IDLE`/`UNLOCKED`/`FREE` token followed ONLY by a balanced `( ... )` or `（ ... ）`
+/// explanation. Conflicting transitions (`IDLE -> LOCKED`), non-parenthetical prose
+/// (`未锁定：实已锁定`), and contradictory clauses (`IDLE（实已持锁）`) remain untouched so
+/// Fail-Closed classification continues to mark them `Ambiguous`.
+fn scrub_trailing_idle_release_note(cleaned: &str) -> Cow<'_, str> {
+    let Some(prefix_end) = leading_idle_prefix_end(cleaned) else {
+        return Cow::Borrowed(cleaned);
+    };
+    let rest = &cleaned[prefix_end..];
+    let Some(inner) = extract_trailing_parenthetical(rest) else {
+        return Cow::Borrowed(cleaned);
+    };
+
+    let contradiction_re = clause_contradiction_re();
+    let negated_re = negated_lock_phrase_re();
+    let completed_re = completed_release_re();
+    let action_re = release_action_tokens_re();
+
+    let mut out = String::with_capacity(cleaned.len());
+    out.push_str(&cleaned[..prefix_end]);
+    out.push_str(" (");
+    for (idx, raw_clause) in inner.split(['；', ';', '，', ',', '。']).enumerate() {
+        if idx > 0 {
+            out.push_str("; ");
+        }
+        let clause = raw_clause.trim();
+        if clause.is_empty() || contradiction_re.is_match(clause) {
+            out.push_str(clause);
+            continue;
+        }
+        let step1 = negated_re.replace_all(clause, " ");
+        if completed_re.is_match(clause) {
+            let step2 = action_re.replace_all(&step1, " ");
+            out.push_str(&step2);
+        } else {
+            out.push_str(&step1);
+        }
+    }
+    out.push(')');
+    Cow::Owned(out)
 }
 
 /// Errors returned while constructing a [`RegistryWatcher`].
@@ -1009,13 +1141,15 @@ fn classify_status_cell(raw: &str) -> StatusClassification {
         return StatusClassification::Ambiguous("lock status cell is empty".to_owned());
     }
 
+    let evaluated = scrub_trailing_idle_release_note(&cleaned);
     let idle_re = idle_status_re();
     let locked_re = locked_status_re();
 
-    // Strictly Fail-Closed: if the entire cell contains conflicting idle AND locked indicators
-    // (e.g. "`IDLE` -> `LOCKED`" or "未锁定：实已锁定"), NEVER trust a leading token; return Ambiguous.
-    let full_locked = locked_re.is_match(&cleaned);
-    let full_idle = idle_re.is_match(&cleaned);
+    // Strictly Fail-Closed: if the evaluated cell contains conflicting idle AND locked indicators
+    // (e.g. "`IDLE` -> `LOCKED`", "未锁定：实已锁定", or "`IDLE`（实已持锁）"), NEVER trust a
+    // leading token; return Ambiguous.
+    let full_locked = locked_re.is_match(evaluated.as_ref());
+    let full_idle = idle_re.is_match(evaluated.as_ref());
     match (full_locked, full_idle) {
         (true, false) => StatusClassification::Locked,
         (false, true) => StatusClassification::Idle,
@@ -1667,5 +1801,74 @@ mod kettu_format_tests {
             parse_session_registry(&namespaced_doc, &format!("alpha:{HOLDER_UUID}"), None).state,
             ExternalLeaseState::HeldBySelf
         );
+    }
+
+    #[test]
+    fn recognizes_active_live_lock_and_idle_release_notes_without_weakening_fail_closed() {
+        for locked_cell in [
+            "**`ACTIVE_LIVE_LOCK` (2026-12-13 20:25 CST @bot live session)**",
+            "`ACTIVE_LIVE_LOCK` (live debug window)",
+            "**`ACTIVE_LOCK` (2026-12-13 20:25 CST)**",
+            "**`LIVE_LOCK` (2026-12-13 20:25 CST)**",
+        ] {
+            let doc = format!(
+                "## 一、当前独占资源租约\n| 字段 | 当前值 |\n| --- | --- |\n| **锁状态** | {locked_cell} |\n| **持锁会话** | [{HOLDER_UUID}](conversation://{HOLDER_UUID}) |\n"
+            );
+            let snap_other = parse_session_registry(&doc, "other:0000", None);
+            assert_eq!(
+                snap_other.state,
+                ExternalLeaseState::HeldByOther,
+                "locked cell {locked_cell} must parse as Locked/HeldByOther"
+            );
+            let snap_self = parse_session_registry(&doc, &format!("kettu:{HOLDER_UUID}"), None);
+            assert_eq!(
+                snap_self.state,
+                ExternalLeaseState::HeldBySelf,
+                "locked cell {locked_cell} must parse as Locked/HeldBySelf"
+            );
+        }
+
+        for idle_cell in [
+            "**`IDLE`（2026-12-13 20:28 CST 完成 18 秒纯只读热日志抢救即释锁；`target-device.lock` 零进程持有）**",
+            "**`IDLE`（完成短时持锁巡检即释锁；`target-device.lock` 零进程持锁，无会话占用）**",
+            "**`IDLE`（原 `ACTIVE_LIVE_LOCK` 已释锁；0 进程持锁）**",
+            "`IDLE` (released previous LIVE_LOCK; no process holding target-device.lock)",
+            "UNLOCKED (completed readonly check and unlocked; 0 processes holding)",
+        ] {
+            let doc = format!(
+                "## 一、当前独占资源租约\n| 字段 | 当前值 |\n| --- | --- |\n| **锁状态** | {idle_cell} |\n| **持锁会话** | 无 |\n"
+            );
+            let snap = parse_session_registry(&doc, "sess-check", None);
+            assert_eq!(
+                snap.state,
+                ExternalLeaseState::Unlocked,
+                "idle release-note cell {idle_cell} must parse as Unlocked, got reason={:?}",
+                snap.reason
+            );
+        }
+
+        for bad_cell in [
+            "`IDLE` -> `LOCKED`",
+            "未锁定：实已锁定",
+            "`IDLE`（实已持锁）",
+            "`IDLE`（实已占用）",
+            "`IDLE` (LOCKED)",
+            "`IDLE`（当前占用中）",
+            "`IDLE`（已释锁；但当前持锁）",
+            "`IDLE`（尚未释放 LOCKED）",
+            "`IDLE` (released) -> `LOCKED`",
+            "",
+            "UNKNOWN_TOKEN",
+        ] {
+            let doc = format!(
+                "## 一、当前独占资源租约\n| 字段 | 当前值 |\n| --- | --- |\n| **锁状态** | {bad_cell} |\n| **持锁会话** | 无 |\n"
+            );
+            let snap = parse_session_registry(&doc, "sess-check", None);
+            assert_eq!(
+                snap.state,
+                ExternalLeaseState::ParseErrorFailClosed,
+                "conflicting or unknown cell {bad_cell:?} MUST remain ParseErrorFailClosed"
+            );
+        }
     }
 }

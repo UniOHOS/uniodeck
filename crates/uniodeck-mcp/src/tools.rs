@@ -1,4 +1,4 @@
-//! Frozen 12-tool UnioDeck MCP tool catalog (`protocol/spec/mcp-tools-v1.md`) and
+//! Frozen 13-tool UnioDeck MCP tool catalog (`protocol/spec/mcp-tools-v1.md`) and
 //! hard response guardrails (zero Base64 images, `<= 4096 B` inline JSON with disk spill).
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -19,8 +19,8 @@ pub const MCP_TOOL_PREFIX: &str = "mcp_uniodeck_ctl_";
 /// Strict host tool-name hard limit (`64` chars).
 pub const MCP_TOOL_NAME_HARD_LIMIT: usize = 64;
 
-/// Stricter spec upper bound verified for all 12 tools (`32` chars).
-pub const MCP_TOOL_NAME_SPEC_MAX: usize = 32;
+/// Stricter spec upper bound verified for all 13 tools (`40` chars, well below 64-char host limit).
+pub const MCP_TOOL_NAME_SPEC_MAX: usize = 40;
 
 /// Hard maximum inline response payload size in bytes (`4096 B`).
 pub const MAX_MCP_INLINE_BYTES: usize = 4096;
@@ -33,7 +33,7 @@ pub struct ToolSpec {
     pub mutates_device: bool,
 }
 
-/// Exact 12 coarse-grained MCP tools frozen in `protocol/spec/mcp-tools-v1.md`.
+/// Exact 13 coarse-grained MCP tools frozen in `protocol/spec/mcp-tools-v1.md`.
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "device_status",
@@ -95,6 +95,11 @@ pub const TOOLS: &[ToolSpec] = &[
         description: "Inspect or control Hardware-in-the-Loop USB mux routing, USB-PD profile, power sampling, and emergency cutoff.",
         mutates_device: true,
     },
+    ToolSpec {
+        name: "physical_snapshot",
+        description: "Capture and perspective-rectify a physical display frame via host optical loopback camera (disk paths + exposure-robust SSIM/Edge-NCC/dHash verdict, never Base64).",
+        mutates_device: false,
+    },
 ];
 
 /// Returns the fully-qualified Antigravity MCP tool identifier (`mcp_uniodeck_ctl_<name>`).
@@ -112,7 +117,7 @@ pub struct McpToolDescriptor {
     pub input_schema: Value,
 }
 
-/// Builds the complete `tools/list` catalog with JSON Schema definitions for all 12 tools.
+/// Builds the complete `tools/list` catalog with JSON Schema definitions for all 13 tools.
 #[must_use]
 pub fn build_tool_descriptors() -> Vec<McpToolDescriptor> {
     TOOLS
@@ -266,6 +271,17 @@ fn input_schema_for(name: &str) -> Value {
                 "device_id": { "type": "string" },
                 "caller_session_id": { "type": "string" },
                 "params": { "type": "object" }
+            },
+            "additionalProperties": false
+        }),
+        "physical_snapshot" => json!({
+            "type": "object",
+            "required": ["device_id"],
+            "properties": {
+                "device_id": { "type": "string", "minLength": 1 },
+                "camera_id": { "type": "string" },
+                "compare_virtual": { "type": "boolean" },
+                "display_id": { "type": "integer", "enum": [0, 1] }
             },
             "additionalProperties": false
         }),
@@ -550,8 +566,8 @@ mod tests {
     }
 
     #[test]
-    fn static_contract_exactly_12_tools_and_name_length_bounds() {
-        assert_eq!(TOOLS.len(), 12, "MCP surface MUST expose exactly 12 tools");
+    fn static_contract_exactly_13_tools_and_name_length_bounds() {
+        assert_eq!(TOOLS.len(), 13, "MCP surface MUST expose exactly 13 tools");
 
         let expected_names = [
             "device_status",
@@ -566,9 +582,11 @@ mod tests {
             "baseline_diff",
             "takeover_status",
             "hil_control",
+            "physical_snapshot",
         ];
         let actual_names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
         assert_eq!(actual_names, expected_names);
+        assert_eq!(qualified_tool_name("physical_snapshot").len(), 34);
 
         for tool in TOOLS {
             let full = qualified_tool_name(tool.name);
@@ -585,7 +603,7 @@ mod tests {
         }
 
         let descriptors = build_tool_descriptors();
-        assert_eq!(descriptors.len(), 12);
+        assert_eq!(descriptors.len(), 13);
     }
 
     #[test]

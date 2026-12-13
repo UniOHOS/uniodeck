@@ -1,4 +1,4 @@
-//! UnioDeck 12-tool lean Stdio JSON-RPC 2.0 MCP Server (`uniodeck-mcp`).
+//! UnioDeck 13-tool lean Stdio JSON-RPC 2.0 MCP Server (`uniodeck-mcp`).
 //!
 //! Strictly vendor-neutral; delegates exclusively via `agent_token` to local `uniodeckd`.
 

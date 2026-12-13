@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::anomaly_logs::{AvcDeltaReport, CrashDeltaReport};
 use crate::log_aggregator::{AggregatedLogEntry, create_file_0600, ensure_dir_0700};
+use crate::physical_display_health::PhysicalDisplayHealthSnapshot;
 use crate::redactor::{RedactionCategory, RedactionStats, Redactor, is_forbidden_path};
 
 /// Default LRU bundle retention count.
@@ -133,6 +134,26 @@ pub struct ExtraTextArtifact {
     pub include_redacted_copy: bool,
 }
 
+/// Desensitized L3 host optical loopback summary archived in forensic bundles when available.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalOpticalForensicSummary {
+    pub verdict: String,
+    pub physical_anomaly_detected: bool,
+    pub calibrated: bool,
+    pub camera_name: String,
+    pub camera_backend: String,
+    pub norm_ssim: f64,
+    pub edge_ncc: f64,
+    pub dhash_hamming: u8,
+    pub physical_mean_luma: f64,
+    pub physical_frozen: bool,
+    pub temporal_mad: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reprojection_error_px: Option<f64>,
+    pub captured_at_ms: u64,
+    pub reason: String,
+}
+
 /// Complete input payload for [`ForensicBundler::create_bundle`].
 #[derive(Debug, Clone)]
 pub struct ForensicBundleRequest {
@@ -154,6 +175,8 @@ pub struct ForensicBundleRequest {
     pub ring_empty_reason: Option<String>,
     pub crash_delta: CrashDeltaReport,
     pub avc_delta: AvcDeltaReport,
+    pub physical_display_health: Option<PhysicalDisplayHealthSnapshot>,
+    pub physical_optical_summary: Option<PhysicalOpticalForensicSummary>,
     pub extra_text_artifacts: Vec<ExtraTextArtifact>,
 }
 
@@ -178,6 +201,8 @@ impl ForensicBundleRequest {
             ring_empty_reason: None,
             crash_delta: CrashDeltaReport::default(),
             avc_delta: AvcDeltaReport::default(),
+            physical_display_health: None,
+            physical_optical_summary: None,
             extra_text_artifacts: Vec::new(),
         }
     }
@@ -488,7 +513,51 @@ impl ForensicBundler {
             &mut outer_hashes,
         )?;
 
-        // 5. Optional extra text artifacts
+        // 5. Optional physical display health probe report (raw_private + redacted_shareable)
+        if let Some(ref health) = req.physical_display_health {
+            let raw_health = serde_json::to_vec_pretty(health)?;
+            write_raw_and_hash(
+                &raw_private_dir,
+                "physical_display_health.json",
+                &raw_health,
+                &mut raw_hashes,
+            )?;
+            let health_val = serde_json::to_value(health)?;
+            let (mut clean_health, health_stats) = self.redactor.redact_json_value(&health_val);
+            total_stats.merge(&health_stats);
+            scrub_known_serial_json(&mut clean_health, known_serial, &mut total_stats);
+            let shareable_health = serde_json::to_vec_pretty(&clean_health)?;
+            write_shareable_and_hash(
+                &bundle_dir,
+                "redacted_shareable/physical_display_health.json",
+                &shareable_health,
+                &mut outer_hashes,
+            )?;
+        }
+
+        // 5b. Optional L3 host optical loopback summary (raw_private + redacted_shareable)
+        if let Some(ref optical) = req.physical_optical_summary {
+            let raw_opt = serde_json::to_vec_pretty(optical)?;
+            write_raw_and_hash(
+                &raw_private_dir,
+                "physical_optical_loopback.json",
+                &raw_opt,
+                &mut raw_hashes,
+            )?;
+            let opt_val = serde_json::to_value(optical)?;
+            let (mut clean_opt, opt_stats) = self.redactor.redact_json_value(&opt_val);
+            total_stats.merge(&opt_stats);
+            scrub_known_serial_json(&mut clean_opt, known_serial, &mut total_stats);
+            let shareable_opt = serde_json::to_vec_pretty(&clean_opt)?;
+            write_shareable_and_hash(
+                &bundle_dir,
+                "redacted_shareable/physical_optical_loopback.json",
+                &shareable_opt,
+                &mut outer_hashes,
+            )?;
+        }
+
+        // 6. Optional extra text artifacts
         for extra in &req.extra_text_artifacts {
             validate_safe_single_filename(&extra.filename)?;
             write_raw_and_hash(
@@ -1071,6 +1140,64 @@ fn render_summary_markdown(
     md.push_str("## 5. 完整性校验说明\n\n");
     md.push_str("- 外层 `SHA256SUMS` 仅覆盖 `SUMMARY.md` 与 `redacted_shareable/`，删除 `raw_private/` 后校验依然 100% 通过。\n");
     md.push_str("- 原始未脱敏现场隔离于 `raw_private/`（目录 `0700`、文件 `0600`），附独立 `raw_private/SHA256SUMS`。\n");
+
+    if let Some(ref health) = req.physical_display_health {
+        md.push_str("\n## 6. L1 物理屏健康探针 (PHYSICAL_DISPLAY_STALL)\n\n");
+        md.push_str(&format!(
+            "- 当前状态: `{}` (stall_detected=`{}`)\n",
+            health.status.as_str(),
+            health.stall_detected
+        ));
+        md.push_str(&format!(
+            "- 疑似故障层: `{}`\n",
+            health.suspected_layer.as_str()
+        ));
+        md.push_str(&format!(
+            "- 统计窗口 (`{} s`): DPU 错误 `{}`, DPU 重启 `{}`, DSI ULPS `{}`, RS Jank `{}`, VSync `{}`, Fence `{}`, 背光异常爬升 `{}`\n",
+            health.window_secs,
+            health.dpu_error_count,
+            health.dpu_restart_count,
+            health.dsi_ulps_error_count,
+            health.rs_jank_burst_count,
+            health.vsync_error_count,
+            health.fence_error_count,
+            health.backlight_ramp_detected,
+        ));
+        if !health.reasons.is_empty() {
+            md.push_str("- 诊断摘要:\n");
+            for r in &health.reasons {
+                md.push_str(&format!("  - {r}\n"));
+            }
+        }
+        if !health.recent_evidence.is_empty() {
+            md.push_str("- 最近触发证据行 (已脱敏):\n");
+            for ev in &health.recent_evidence {
+                md.push_str(&format!("  - `{ev}`\n"));
+            }
+        }
+    }
+
+    if let Some(ref optical) = req.physical_optical_summary {
+        md.push_str("\n## L3 宿主机光学回环核验摘要 (Host Optical Loopback)\n\n");
+        md.push_str(&format!(
+            "- 光学裁决: `{}` (physical_anomaly_detected=`{}`, calibrated=`{}`)\n",
+            optical.verdict, optical.physical_anomaly_detected, optical.calibrated
+        ));
+        md.push_str(&format!(
+            "- 采集源: `{}` (`{}`)\n",
+            optical.camera_name, optical.camera_backend
+        ));
+        md.push_str(&format!(
+            "- 结构与冻结指标: norm_ssim=`{:.3}`, edge_ncc=`{:.3}`, dhash_hamming=`{}`, physical_mean_luma=`{:.1}`, physical_frozen=`{}`, temporal_mad=`{:.2}`\n",
+            optical.norm_ssim,
+            optical.edge_ncc,
+            optical.dhash_hamming,
+            optical.physical_mean_luma,
+            optical.physical_frozen,
+            optical.temporal_mad,
+        ));
+        md.push_str(&format!("- 结论说明: {}\n", optical.reason));
+    }
     md
 }
 
@@ -1666,15 +1793,39 @@ mod tests {
             "bundle": "com.example.settings",
             "nodes": [{"text": format!("Device {secret_serial}")}]
         }));
+        req.physical_display_health = Some(crate::PhysicalDisplayHealthSnapshot {
+            status: crate::PhysicalDisplayHealthStatus::PhysicalDisplayStall,
+            stall_detected: true,
+            suspected_layer: crate::PhysicalDisplaySuspectedLayer::KernelDpuDsi,
+            window_secs: 30,
+            dpu_error_count: 3,
+            dpu_restart_count: 1,
+            dsi_ulps_error_count: 1,
+            rs_jank_burst_count: 0,
+            vsync_error_count: 0,
+            fence_error_count: 0,
+            backlight_ramp_detected: true,
+            reasons: vec![format!("DPU stall on {secret_serial}")],
+            recent_evidence: vec![format!(
+                "[DPU-E] serial={secret_serial} need_restart_dpu_display"
+            )],
+            evaluated_at_ms: 1_000,
+        });
         let out = bundler.create_bundle(&req).expect("create bundle");
         assert!(!out.bundle_id.contains(secret_serial));
         assert!(verify_forensic_bundle(&out.bundle_dir).is_ok());
 
+        assert!(
+            out.raw_private_dir
+                .join("physical_display_health.json")
+                .is_file()
+        );
         for path in [
             out.summary_path.clone(),
             out.shareable_dir.join("logs_redacted.log"),
             out.shareable_dir.join("redaction_timeline.json"),
             out.shareable_dir.join("ui_tree_redacted.json"),
+            out.shareable_dir.join("physical_display_health.json"),
         ] {
             let text = fs::read_to_string(&path).expect("read shareable file");
             assert!(

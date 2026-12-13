@@ -13,9 +13,9 @@
   <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck 六层单向依赖架构与双模控制面" />
 </p>
 
-**UnioDeck** 是一款纯源码交付、跨平台的主机侧设备测试与取证工作台，统一接管设备在 **Fastboot**、**Stage-1 早期救援串口**、**Recovery** 与 **HarmonyOS / OpenHarmony 运行态**之间的全生命周期通道。系统由单一本机回环守护进程（`uniodeckd`，严格绑定 `127.0.0.1`）统筹调度，对外同等交付独立原生 **Tauri v2 桌面端**（`uniodeck-desktop`）与 **浏览器工作台**（`uniodeck ui`），并内置 **12 工具低 Token MCP 服务**（`uniodeck-mcp`）、**13 子命令无头 CLI**（`uniodeck`）及 **Python/YAML 自动化回归 SDK**。
+**UnioDeck** 是一款纯源码交付、跨平台的主机侧设备测试与取证工作台，统一接管设备在 **Fastboot**、**Stage-1 早期救援串口**、**Recovery** 与 **HarmonyOS / OpenHarmony 运行态**之间的全生命周期通道。系统由单一本机回环守护进程（`uniodeckd`，严格绑定 `127.0.0.1`）统筹调度，对外同等交付独立原生 **Tauri v2 桌面端**（`uniodeck-desktop`）与 **浏览器工作台**（`uniodeck ui`），并内置 **13 工具低 Token MCP 服务**（`uniodeck-mcp`）、**13 子命令无头 CLI**（`uniodeck`）及 **Python/YAML 自动化回归 SDK**。
 
-> **冻结协议规范与公仓边界**：16 字节帧复用（`mux-frame-v1`）、`Noise_IK` 传输加密（`noise-ik-v1`）、控制面接口（`daemon-api-v1`）与 12 工具 MCP 契约（`mcp-tools-v1`）均冻结于 [`protocol/spec/`](./protocol/spec/)。本公开仓仅包含纯源码、跨语言黄金测试向量与文档（零闭源固件镜像，核心层零特定机型硬编码）。
+> **冻结协议规范与公仓边界**：16 字节帧复用（`mux-frame-v1`）、`Noise_IK` 传输加密（`noise-ik-v1`）、控制面接口（`daemon-api-v1`）与 13 工具 MCP 契约（`mcp-tools-v1`）均冻结于 [`protocol/spec/`](./protocol/spec/)。本公开仓仅包含纯源码、跨语言黄金测试向量与文档（零闭源固件镜像，核心层零特定机型硬编码）。
 
 ---
 
@@ -25,9 +25,10 @@
 | :--- | :--- |
 | **双模隔离安全面** | 通过 `/api/v1/health` 明确区分 **`offline-simulation-v2`**（`--offline-workbench` / `--sim-device` 离线仿真）与 **`live-dev-v2`**（`--live-dev` 实机开发）。无参裸启 `uniodeckd` 直接 Fail-Closed 拒绝运行。 |
 | **最高 120Hz 零拷贝多态投屏** | 固定 16 字节小端优先级复用头（`Ch0..Ch6`，按 `CH_CONTROL > CH_INPUT > CH_TELEMETRY > CH_AUDIO > CH_VIDEO_* > CH_LOGS` 严格出队），支持 USB `hdc fport`（校验 `SO_PEERCRED` `uid 0/2000`）与 `Noise_IK_25519_ChaChaPoly_BLAKE2b` 加密 Wi-Fi 热切换、设备源端 `FLAG_PRIVACY_BLANK` 零像素隐私遮蔽，以及前端多态 `<VideoSurface>`（WebCodecs / WebGL2 YUV / MSE fMP4 / MJPEG）。 |
+| **L1 物理屏探针与 L3 光学回环** | 融合设备侧 L1 物理屏健康探针（输出 `physical_display_health` / `physical_stall_detected` 并定位内核 DPU/DSI、合成器与渲染层异常）与按需启停的 L3 宿主机外置摄像头光学回环（纯 Rust 四角 DLT 透视矫正、抗曝光 `norm_ssim` / `edge_ncc` / `dhash_hamming` 指标、隐私遮蔽 `403 ERR_PRIVACY_PROTECTED` 拒采门禁与四象限裁决）。 |
 | **60 秒零转码 GOP 环形取证** | 内存 `<= 96 MiB` 压缩 H.264/H.265 GOP 环形缓冲可在 500ms 内无损封装标准 MP4，结合线性时间（零 ReDoS）18 类 PII 日志脱敏器，一键导出双目录取证包（脱敏 `redacted_shareable/` + `0700` `raw_private/` + 双重 `SHA256SUMS`）。 |
 | **只读租约与协同锁门控** | `RegistryWatcher`（`O_RDONLY \| O_NOFOLLOW`）配合只读 `/proc/locks` 协同 `flock` 探查驱动 4 态原子 `LeaseGate`（`STANDALONE_IDLE`、`AI_ACTIVE`、`DRAINING_ATOMIC`、`HUMAN_OWNED`），冲突返回 `403 ERR_EXTERNAL_FLOCK_CONFLICT`，人工接管期间 AI 写操作立即阻断并返回 `423`。 |
-| **12 工具低 Token 非 eager MCP** | 自包含工作区插件（`integrations/antigravity-plugin`）暴露 12 个粗粒度 `mcp_uniodeck_ctl_*` 工具（全名 `23..32` 字符 `<= 64` 上限），绝不回传 Base64 大图或未截断长日志（超过 `4096 B` 自动落盘返回路径），并支持持锁 `HeldBySelf` 时按需自启 `--live-dev` 与空闲自动退出。 |
+| **13 工具低 Token 非 eager MCP** | 自包含工作区插件（`integrations/antigravity-plugin`）暴露 13 个粗粒度 `mcp_uniodeck_ctl_*` 工具（全名 `23..34` 字符 `<= 64` 上限，含 `physical_snapshot`），绝不回传 Base64 大图或未截断长日志（超过 `4096 B` 自动落盘返回路径），并支持持锁 `HeldBySelf` 时按需自启 `--live-dev` 与空闲自动退出。 |
 | **双端一致工作台与诚实基线** | 原生 Tauri v2 桌面端（`uniodeck-desktop`）与浏览器入口（`uniodeck ui`）共享 `@uniodeck/ui`（零 IDE Sidecar 依赖）；SQLite WAL 跨版本对比强制 17 字段 SHA-256 结果承诺，证据不足时严格判 `INCONCLUSIVE` 防误报。 |
 
 ---
@@ -42,15 +43,15 @@ UnioDeck 从底层线协议与 C11 设备端代理向上严格保持六层单向
 | **L2** | [`device-agent/`](./device-agent/) | 纯 C11 OpenHarmony `aarch64` musl PIE（`uniodeck-agent`）与主机侧测试构建（`uniodeck-agent-host`）、`uitest-ext/` 扩展、嵌入式 `third_party/monocypher` 与 `third_party/nanopb`、60 秒飞行环、TOFU 信任表及源端隐私遮蔽器。 |
 | **L3** | [`crates/`](./crates/) 与 [`tests/adversarial/`](./tests/adversarial/) | Rust 控制面工作区：`uniodeck-transport`（13 变体生命周期 FSM、`hdc` 隧道、Wi-Fi 热切、哨兵 Shell）、`uniodeck-media`（Annex-B 解析、60s fMP4 环、隐私分片、视觉异常检测）、`uniodeck-core`（`LeaseGate`、`/proc/locks`、`RegistryWatcher`、脱敏器、取证打包器、SQLite WAL 与 `baseline_diff`）、`uniodeck-adapters`、`uniodeck-hil`、`uniodeck-daemon`（`uniodeckd`）、`uniodeck-mcp`（`uniodeck-mcp`）、`uniodeck-cli`（`uniodeck`）及独立受管参考宿主 `tools/managed-read/`。 |
 | **L4** | [`adapters/`](./adapters/) | 通过 `uniodeck-adapters` Trait 隔离设备专有逻辑；公开基线提供通用开源适配器 [`adapters/generic-ohos/`](./adapters/generic-ohos/)（`uniodeck-adapter-generic`）与 `helper_bridge_hap/` ArkUI 辅助桥示例。 |
-| **L5** | [`integrations/`](./integrations/) | [`integrations/antigravity-plugin/`](./integrations/antigravity-plugin/)（自包含 12 工具懒加载 MCP 插件与 `uniodeck` 规程技能）以及 [`integrations/python-sdk/`](./integrations/python-sdk/)（Python `>= 3.10` / YAML 回归执行器、录播回放与基线断言库）。 |
+| **L5** | [`integrations/`](./integrations/) | [`integrations/antigravity-plugin/`](./integrations/antigravity-plugin/)（自包含 13 工具懒加载 MCP 插件与 `uniodeck` 规程技能）以及 [`integrations/python-sdk/`](./integrations/python-sdk/)（Python `>= 3.10` / YAML 回归执行器、录播回放与基线断言库）。 |
 | **L6** | [`ui-web/`](./ui-web/) 与 [`desktop-tauri/`](./desktop-tauri/) | 共享 TypeScript `@uniodeck/ui` 前端（Vite + WebGL2/WebCodecs/fMP4/MJPEG `<VideoSurface>`、双屏舞台、取证抽屉、接管横幅与基线对比视图），同等服务于浏览器与独立 Tauri v2 桌面端 `uniodeck-desktop`（根 Cargo workspace 通过 `exclude` 隔离以免无头 CI 强依赖桌面图形库）。 |
 
 <details>
-<summary><strong>速查：13 个 CLI 子命令（<code>uniodeck</code>）与 12 个 MCP 工具（<code>mcp_uniodeck_ctl_*</code>）</strong></summary>
+<summary><strong>速查：13 个 CLI 子命令（<code>uniodeck</code>）与 13 个 MCP 工具（<code>mcp_uniodeck_ctl_*</code>）</strong></summary>
 
 - **CLI 子命令（`uniodeck <subcommand>`）**：`daemon`（`status | start | selftest`）、`devices`（`list | status`）、`shell`、`capture`、`logs`、`forensic`、`flash-check`、`stage1`（`capabilities | read | exec`）、`recovery`、`takeover`（`status | acquire | handback | force-unlock`）、`baseline`（`diff | regression`）、`hil`、`ui`（`--role control | spectator`）。
-- **12 个 MCP 工具（`protocol/spec/mcp-tools-v1.md`）**：
-  - *只读 / 快照类*：`device_status`、`screen_capture`、`ui_tree`、`logs_query`、`forensic_bundle`、`baseline_diff`、`takeover_status`
+- **13 个 MCP 工具（`protocol/spec/mcp-tools-v1.md`）**：
+  - *只读 / 快照类*：`device_status`、`screen_capture`、`ui_tree`、`logs_query`、`forensic_bundle`、`baseline_diff`、`takeover_status`、`physical_snapshot`
   - *受 `LeaseGate` / 原子门控约束类*：`ui_act`、`shell_exec`、`lifecycle_op`、`regression_run`、`hil_control`
 
 </details>

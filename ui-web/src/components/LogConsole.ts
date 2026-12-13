@@ -35,18 +35,45 @@ export type LogViewMode = 'all' | 'key';
 const KERNEL_FAULT_GUARD_RE =
   /panic|oops|\bbug:|oom|out of memory|segfault|watchdog timeout|hung_task|avc:|thermal shutdown|kernel_reset|soft lockup|hard lockup/i;
 
+const DISPLAY_AND_HW_FAULT_GUARD_RE =
+  /\[DPU-E\]|need_restart_dpu_display|dsi_tmg_te_det|dsi_hw_check_ulps|dpu_core_perf_exception|timeline_sync_workqueue|underflow|present_fence|RenderService|RSJankStats|ColorPicker:\s*fence wait failed|MergeMirrorFence|UpdatePeriodLocked|acquireFence not valid|VBST|voltage has dropped|commit\b.*\bFAILED/i;
+
+const HAPTIC_ROUTINE_SPAM_RE = /\b[a-z0-9_]+-haptic\b/i;
+const HAPTIC_FAULT_RE =
+  /\b(fail(?:ed)?|err(?:or)?|drop(?:ped)?|timeout|vbst|fault|underflow|overcurrent|uvlo|ovp)\b/i;
+
 const KERNEL_ROUTINE_POLLING_NOISE_RE =
-  /\b(mca_[a-z0-9_]+|fuelgauge[a-z0-9_]*|sc6601a_[a-z0-9_]*|nu2115[a-z0-9_]*|ln8410[a-z0-9_]*|bq2597[a-z0-9_]*|dw_wdt.*feed wdt|feed wdt|batt_thermal\s+temp:|battery_temp|fg_read_[a-z0-9_]*|chg_status_poll)/i;
+  /\b(mca_[a-z0-9_]+|fuelgauge[a-z0-9_]*|sc6601a_[a-z0-9_]*|nu2115[a-z0-9_]*|ln8410[a-z0-9_]*|bq2597[a-z0-9_]*|dw_wdt.*feed wdt|feed wdt|batt_thermal\s+temp:|battery_temp|fg_read_[a-z0-9_]*|chg_status_poll)|\[mca\]\s*pd_class_sysfs_show/i;
 
 const SYSTEM_ROUTINE_NOISE_RE =
-  /GEXFrostedGlassBlurShaderFilter|ffrt_hcs_init.*init succ|(?:hidumper|ffrt_acc).*DevFFTSOpen|\bDevFFTSOpen\b|WMS:\s*GetAllSessionDumpInfo|HistogramClient.*initializeSharedMe|\[mdr\]:\s*mdr_recv_nl|\bmdr_recv_nl\b/i;
+  /GEXFrostedGlassBlurShaderFilter|ffrt_hcs_init.*init succ|(?:hidumper|ffrt_acc).*DevFFTS(?:Open|Init)|\bDevFFTS(?:Open|Init)\b|WMS:\s*GetAllSessionDumpInfo|HistogramClient.*initializeSharedMe|\[mdr\]:\s*mdr_recv_nl|\bmdr_recv_nl\b|\bwifiUTC\b/i;
+
+function isHapticRoutineDebugSpam(entry: LogEntry): boolean {
+  if (entry.source !== 'KMSG' && entry.source !== 'HILOG') {
+    return false;
+  }
+  if (entry.level !== 'DEBUG' && entry.level !== 'INFO') {
+    return false;
+  }
+  if (!HAPTIC_ROUTINE_SPAM_RE.test(entry.line)) {
+    return false;
+  }
+  return !HAPTIC_FAULT_RE.test(entry.line) && !DISPLAY_AND_HW_FAULT_GUARD_RE.test(entry.line);
+}
 
 export function isKernelRoutinePollingNoise(entry: LogEntry): boolean {
   if (entry.source !== 'KMSG') {
     return false;
   }
-  if (entry.level === 'FATAL' || KERNEL_FAULT_GUARD_RE.test(entry.line)) {
+  if (
+    entry.level === 'FATAL' ||
+    KERNEL_FAULT_GUARD_RE.test(entry.line) ||
+    DISPLAY_AND_HW_FAULT_GUARD_RE.test(entry.line)
+  ) {
     return false;
+  }
+  if (isHapticRoutineDebugSpam(entry)) {
+    return true;
   }
   return KERNEL_ROUTINE_POLLING_NOISE_RE.test(entry.line);
 }
@@ -61,8 +88,14 @@ export function isRoutineSystemNoise(entry: LogEntry): boolean {
   ) {
     return false;
   }
-  if (KERNEL_FAULT_GUARD_RE.test(entry.line)) {
+  if (
+    KERNEL_FAULT_GUARD_RE.test(entry.line) ||
+    DISPLAY_AND_HW_FAULT_GUARD_RE.test(entry.line)
+  ) {
     return false;
+  }
+  if (isHapticRoutineDebugSpam(entry)) {
+    return true;
   }
   if (isKernelRoutinePollingNoise(entry)) {
     return true;
@@ -269,19 +302,21 @@ export class LogConsole {
       }
       const target = event.target as HTMLElement | null;
       const row = target?.closest('.log-row') as HTMLDivElement | null;
-      const rowKey = row?.dataset['rowKey'];
-      if (!row || !rowKey) {
+      if (row) {
+        this.toggleRowExpanded(row);
+      }
+    });
+    this.rowsLayerEl.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (this.wrapLines || (event.key !== 'Enter' && event.key !== ' ')) {
         return;
       }
-      if (this.expandedKeys.has(rowKey)) {
-        this.expandedKeys.delete(rowKey);
-        row.classList.remove('is-expanded');
-        row.style.height = `${ROW_HEIGHT_PX}px`;
-      } else {
-        this.expandedKeys.add(rowKey);
-        row.classList.add('is-expanded');
-        row.style.height = 'auto';
+      const target = event.target as HTMLElement | null;
+      const row = target?.closest('.log-row') as HTMLDivElement | null;
+      if (!row) {
+        return;
       }
+      event.preventDefault();
+      this.toggleRowExpanded(row);
     });
 
     this.spacerEl.appendChild(this.rowsLayerEl);
@@ -589,18 +624,45 @@ export class LogConsole {
         entry.source === 'PSTORE';
       const isKeyLevel =
         entry.level === 'FATAL' || (entry.level === 'ERROR' && !isRoutineSystemNoise(entry));
-      const isFaultLine = KERNEL_FAULT_GUARD_RE.test(entry.line);
+      const isFaultLine =
+        KERNEL_FAULT_GUARD_RE.test(entry.line) || DISPLAY_AND_HW_FAULT_GUARD_RE.test(entry.line);
       if (!isKeySource && !isKeyLevel && !isFaultLine) {
         return false;
       }
     }
     if (this.keyword) {
       const hay = `${entry.source} ${entry.level} ${entry.line}`.toLowerCase();
-      if (!hay.includes(this.keyword)) {
+      const parts = this.keyword.includes('|')
+        ? this.keyword
+            .split('|')
+            .map((part) => part.trim())
+            .filter((part) => part.length > 0)
+        : [this.keyword];
+      if (parts.length > 0 && !parts.some((part) => hay.includes(part))) {
         return false;
       }
     }
     return true;
+  }
+
+  private toggleRowExpanded(row: HTMLDivElement): void {
+    const rowKey = row.dataset['rowKey'];
+    if (!rowKey) {
+      return;
+    }
+    const nextExpanded = !this.expandedKeys.has(rowKey);
+    if (nextExpanded) {
+      this.expandedKeys.add(rowKey);
+      row.classList.add('is-expanded');
+      row.style.height = 'auto';
+    } else {
+      this.expandedKeys.delete(rowKey);
+      row.classList.remove('is-expanded');
+      row.style.height = `${ROW_HEIGHT_PX}px`;
+    }
+    row.setAttribute('aria-expanded', String(nextExpanded));
+    row.dataset['expanded'] = String(nextExpanded);
+    this.syncViewportHeight();
   }
 
   private recomputeFilteredAndNoiseCount(): void {
@@ -634,7 +696,8 @@ export class LogConsole {
     if (this.wrapLines) {
       this.spacerEl.style.height = 'auto';
     } else {
-      this.spacerEl.style.height = `${this.filteredEntries.length * ROW_HEIGHT_PX}px`;
+      const extraPx = this.expandedKeys.size > 0 ? this.expandedKeys.size * ROW_HEIGHT_PX * 3 : 0;
+      this.spacerEl.style.height = `${this.filteredEntries.length * ROW_HEIGHT_PX + extraPx}px`;
     }
     this.updateCountBadge();
   }
@@ -702,6 +765,10 @@ export class LogConsole {
       const row = document.createElement('div');
       row.className = `log-row log-lvl-${entry.level.toLowerCase()}${isExpanded ? ' is-expanded' : ''}`;
       row.dataset['rowKey'] = rowKey;
+      row.dataset['expanded'] = String(isExpanded);
+      row.tabIndex = 0;
+      row.setAttribute('role', 'button');
+      row.setAttribute('aria-expanded', String(isExpanded));
       row.title = entry.line;
       if (!this.wrapLines) {
         row.style.height = isExpanded ? 'auto' : `${ROW_HEIGHT_PX}px`;

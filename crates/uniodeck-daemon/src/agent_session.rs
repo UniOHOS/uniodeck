@@ -1567,7 +1567,7 @@ fn handle_inbound_agent_frame(
                 0
             };
             if display_id == 0 && !is_blank && !frame.payload.is_empty() {
-                dev.record_inbound_primary_video_frame();
+                dev.record_inbound_primary_video_frame_bytes(frame.payload.len());
             }
             ingest_live_video_frame(dev, display_id, frame, is_still_image);
         }
@@ -1586,7 +1586,7 @@ fn handle_inbound_agent_frame(
         }
         ChannelId::Logs => {
             if let Ok(entry) = LogEntry::decode(&frame.payload) {
-                let _ = dev.logs.push_line(
+                let _ = dev.push_device_log(
                     frame.header.pts_us,
                     entry.wall_ts_ms,
                     entry.source,

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uniodeck_adapters::ExternalLeaseSnapshot;
-use uniodeck_core::{CallerAuth, LeaseGateState};
+use uniodeck_core::{CallerAuth, LeaseGateState, PhysicalDisplayHealthSnapshot};
 use uniodeck_proto::{ChannelId, DisplayId, FrameFlags, InputEvent, MUX_MAGIC, MuxFrame};
 
 use crate::AppState;
@@ -83,6 +83,8 @@ struct WsAuthOkFrame {
     telemetry: TelemetrySnapshotDto,
     stream_source: &'static str,
     lockscreen_preview: bool,
+    physical_display_health: PhysicalDisplayHealthSnapshot,
+    physical_stall_detected: bool,
 }
 
 #[derive(Debug)]
@@ -371,6 +373,8 @@ async fn handle_ws_connection(
             (None, None, None)
         };
 
+    let physical_display_health = device.physical_display_health_snapshot();
+    let physical_stall_detected = physical_display_health.stall_detected;
     let auth_ok = WsAuthOkFrame {
         msg_type: "auth_ok",
         negotiated_video,
@@ -382,6 +386,8 @@ async fn handle_ws_connection(
         telemetry: TelemetrySnapshotDto::from_proto(init_snap, init_pts),
         stream_source: device.stream_source_label(),
         lockscreen_preview: initial_lockscreen_preview,
+        physical_display_health,
+        physical_stall_detected,
     };
     if let Ok(encoded) = serde_json::to_string(&auth_ok)
         && socket.send(Message::Text(encoded.into())).await.is_err()
@@ -704,29 +710,40 @@ async fn handle_ws_connection(
                     break;
                 }
                 let maybe_frame = normal_yuv_rx.borrow_and_update().clone();
-                if !device.privacy_state.read().blanked
-                    && let Some(frame) = maybe_frame
-                    && frame.seq != last_normal_yuv_seq
-                {
-                    last_normal_yuv_seq = frame.seq;
-                    if viewer_state.active_mode != "yuv420p-webgl"
-                        || viewer_state.yuv_h264_announced_source != Some(frame.source)
-                    {
-                        viewer_state.active_mode = "yuv420p-webgl";
-                        viewer_state.active_codec_mime = frame.codec_mime.clone();
-                        viewer_state.yuv_h264_announced_source = Some(frame.source);
-                        if !send_stream_mode_json(
-                            &mut socket,
-                            "yuv420p-webgl",
-                            frame.codec_mime.as_deref(),
-                            frame.source,
-                        )
-                        .await
+                if !device.privacy_state.read().blanked && maybe_frame.is_some() {
+                    let burst = device.take_pending_normal_yuv_frames(
+                        &mut last_normal_yuv_seq,
+                        maybe_frame,
+                    );
+                    let mut write_failed = false;
+                    for frame in burst {
+                        if device.privacy_state.read().blanked {
+                            break;
+                        }
+                        if viewer_state.active_mode != "yuv420p-webgl"
+                            || viewer_state.yuv_h264_announced_source != Some(frame.source)
                         {
+                            viewer_state.active_mode = "yuv420p-webgl";
+                            viewer_state.active_codec_mime = frame.codec_mime.clone();
+                            viewer_state.yuv_h264_announced_source = Some(frame.source);
+                            if !send_stream_mode_json(
+                                &mut socket,
+                                "yuv420p-webgl",
+                                frame.codec_mime.as_deref(),
+                                frame.source,
+                            )
+                            .await
+                            {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        if socket.send(Message::Binary(frame.wire)).await.is_err() {
+                            write_failed = true;
                             break;
                         }
                     }
-                    if socket.send(Message::Binary(frame.wire)).await.is_err() {
+                    if write_failed {
                         break;
                     }
                 }
@@ -746,28 +763,43 @@ async fn handle_ws_connection(
                 if caller.is_human()
                     && viewer_guard.human_preview_enabled()
                     && device.privacy_state.read().blanked
-                    && let Some(frame) = maybe_frame
-                    && frame.seq != last_preview_yuv_seq
+                    && maybe_frame.is_some()
                 {
-                    last_preview_yuv_seq = frame.seq;
-                    if viewer_state.active_mode != "yuv420p-webgl"
-                        || viewer_state.yuv_h264_announced_source != Some(frame.source)
-                    {
-                        viewer_state.active_mode = "yuv420p-webgl";
-                        viewer_state.active_codec_mime = frame.codec_mime.clone();
-                        viewer_state.yuv_h264_announced_source = Some(frame.source);
-                        if !send_stream_mode_json(
-                            &mut socket,
-                            "yuv420p-webgl",
-                            frame.codec_mime.as_deref(),
-                            frame.source,
-                        )
-                        .await
+                    let burst = device.take_pending_human_preview_yuv_frames(
+                        &mut last_preview_yuv_seq,
+                        maybe_frame,
+                    );
+                    let mut write_failed = false;
+                    for frame in burst {
+                        if !device.privacy_state.read().blanked
+                            || !viewer_guard.human_preview_enabled()
                         {
                             break;
                         }
+                        if viewer_state.active_mode != "yuv420p-webgl"
+                            || viewer_state.yuv_h264_announced_source != Some(frame.source)
+                        {
+                            viewer_state.active_mode = "yuv420p-webgl";
+                            viewer_state.active_codec_mime = frame.codec_mime.clone();
+                            viewer_state.yuv_h264_announced_source = Some(frame.source);
+                            if !send_stream_mode_json(
+                                &mut socket,
+                                "yuv420p-webgl",
+                                frame.codec_mime.as_deref(),
+                                frame.source,
+                            )
+                            .await
+                            {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        if socket.send(Message::Binary(frame.wire)).await.is_err() {
+                            write_failed = true;
+                            break;
+                        }
                     }
-                    if socket.send(Message::Binary(frame.wire)).await.is_err() {
+                    if write_failed {
                         break;
                     }
                 }

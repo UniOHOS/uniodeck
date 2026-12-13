@@ -231,7 +231,8 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
 
   private allocatedStrideY = 0;
   private allocatedHeight = 0;
-  private pendingFrame: PendingYuvFrame | null = null;
+  private pendingQueue: PendingYuvFrame[] = [];
+  private lastEnqueuedPtsUs: bigint | null = null;
   private rafHandle: number | null = null;
   private fastChannel: MessageChannel | null = null;
   private fastMessagePending = false;
@@ -258,7 +259,8 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
     this.useFastSchedule = this.scheduleMode === 'fast';
     this.onContextLostListener = (event: Event) => {
       event.preventDefault();
-      this.pendingFrame = null;
+      this.pendingQueue = [];
+      this.lastEnqueuedPtsUs = null;
       this.cancelPendingSchedule();
       this.gl = null;
       if (!this.disposed) {
@@ -352,19 +354,29 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
       this.useFastSchedule = false;
     }
 
-    // Zero-copy store of the latest frame; record true drop whenever an unrendered frame is superseded.
-    if (this.pendingFrame !== null) {
+    const ptsDeltaUs =
+      this.lastEnqueuedPtsUs !== null && ptsUs >= this.lastEnqueuedPtsUs
+        ? ptsUs - this.lastEnqueuedPtsUs
+        : 0n;
+    // Preserve burst-arriving low/medium FPS frames (>=18ms PTS delta) instead of cutting 12fps down to ~6fps.
+    // Keep 1-slot latest-wins under >55fps streams or sub-18ms bursts to keep latency minimal.
+    const maxPending = ptsDeltaUs >= 18_000n ? 3 : 1;
+    while (this.pendingQueue.length >= maxPending) {
+      this.pendingQueue.shift();
       this.droppedFrames += 1;
       this.hooks.onFrameDropped?.(1, this.droppedFrames);
     }
-    this.pendingFrame = {
+    this.lastEnqueuedPtsUs = ptsUs;
+    this.pendingQueue.push({
       payload,
       header,
       ptsUs,
-    };
+    });
 
     if (typeof globalThis.requestAnimationFrame !== 'function') {
-      this.renderPendingFrame(false);
+      while (this.pendingQueue.length > 0) {
+        this.renderPendingFrame(false);
+      }
       return;
     }
     if (this.useFastSchedule) {
@@ -380,7 +392,8 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
   }
 
   clearCanvasToBlack(): void {
-    this.pendingFrame = null;
+    this.pendingQueue = [];
+    this.lastEnqueuedPtsUs = null;
     this.cancelPendingSchedule();
     if (!this.gl) {
       return;
@@ -394,7 +407,8 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
   }
 
   reset(): void {
-    this.pendingFrame = null;
+    this.pendingQueue = [];
+    this.lastEnqueuedPtsUs = null;
     this.cancelPendingSchedule();
     this.allocatedStrideY = 0;
     this.allocatedHeight = 0;
@@ -410,7 +424,8 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
 
   dispose(): void {
     this.disposed = true;
-    this.pendingFrame = null;
+    this.pendingQueue = [];
+    this.lastEnqueuedPtsUs = null;
     this.cancelPendingSchedule();
     if (this.fastChannel) {
       try {
@@ -435,7 +450,7 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
     if (waitMs > 0) {
       this.fastDelayTimer = setTimeout(() => {
         this.fastDelayTimer = null;
-        if (!this.disposed && this.pendingFrame) {
+        if (!this.disposed && this.pendingQueue.length > 0) {
           this.renderPendingFrame(false);
         }
       }, waitMs);
@@ -449,7 +464,7 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
             return;
           }
           this.fastMessagePending = false;
-          if (!this.disposed && this.pendingFrame) {
+          if (!this.disposed && this.pendingQueue.length > 0) {
             this.renderPendingFrame(false);
           }
         };
@@ -460,7 +475,7 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
     }
     this.fastDelayTimer = setTimeout(() => {
       this.fastDelayTimer = null;
-      if (!this.disposed && this.pendingFrame) {
+      if (!this.disposed && this.pendingQueue.length > 0) {
         this.renderPendingFrame(false);
       }
     }, 0);
@@ -578,11 +593,10 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
   }
 
   private renderPendingFrame(renderedViaRaf = false): void {
-    if (this.disposed || !this.gl || !this.program || !this.pendingFrame) {
+    if (this.disposed || !this.gl || !this.program || this.pendingQueue.length === 0) {
       return;
     }
-    const frame = this.pendingFrame;
-    this.pendingFrame = null;
+    const frame = this.pendingQueue.shift()!;
 
     const nowStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (renderedViaRaf) {
@@ -647,7 +661,23 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
       (gl as { flush?: () => void }).flush?.();
       this.renderedFrames += 1;
       this.lastRenderEndAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const renderMs = Math.max(0.01, Math.round((this.lastRenderEndAtMs - nowStart) * 100) / 100);
       this.hooks.onFrameRendered?.(h.width, h.height, frame.ptsUs);
+      this.hooks.onFrameTiming?.(renderMs);
+      if (
+        !this.disposed &&
+        this.pendingQueue.length > 0 &&
+        typeof globalThis.requestAnimationFrame === 'function'
+      ) {
+        if (this.useFastSchedule) {
+          this.scheduleFastRender(this.lastRenderEndAtMs);
+        } else if (this.rafHandle === null) {
+          this.rafHandle = globalThis.requestAnimationFrame(() => {
+            this.rafHandle = null;
+            this.renderPendingFrame(true);
+          });
+        }
+      }
     } catch (err) {
       if (!this.disposed) {
         this.hooks.onError?.(err instanceof Error ? err : new Error(String(err)));

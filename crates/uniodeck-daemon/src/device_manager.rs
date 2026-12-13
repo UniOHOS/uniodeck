@@ -27,16 +27,18 @@ use uniodeck_core::{
     CrashDeltaReport, DEFAULT_INLINE_LIMIT_BYTES, DeviceRecord, ForensicBundleOutput,
     ForensicBundleRecord, ForensicBundleRequest, ForensicBundler, ForensicError,
     HumanInterventionSummary, LeaseGateConfig, LeaseGateManager, LeaseGateState, LogAggregator,
-    LogAggregatorError, LogQuery, LogQueryResult, SqliteStore, SqliteStoreError,
-    SubstateTimelineEvent, TelemetryRecord, TokenConfig, diff_builds,
+    LogAggregatorError, LogQuery, LogQueryResult, PhysicalDisplayHealthMonitor,
+    PhysicalDisplayHealthSnapshot, PhysicalDisplayHealthStatus, PhysicalOpticalForensicSummary,
+    SqliteStore, SqliteStoreError, SubstateTimelineEvent, TelemetryRecord, TokenConfig,
+    diff_builds,
 };
 use uniodeck_hil::{
     FaultInjection, HilError, HilProvider, HilStatus, PdProfile, PowerSample, SimulatedHilProvider,
     SimulatorConfig, UsbRoute,
 };
 use uniodeck_media::{
-    LiveMseMuxer, PixelFormat, PixelFrame, PrivacyAwareRingRecorder, RingRecordingPolicy,
-    VisualAnomalyDetector, VisualStatus,
+    LiveMseMuxer, OwnedRgbFrame, PixelFormat, PixelFrame, PrivacyAwareRingRecorder,
+    RingRecordingPolicy, VisualAnomalyDetector, VisualStatus,
 };
 use uniodeck_proto::{
     AvcMode, CapabilityManifest, ChannelId, DPMS_PRIMARY_ON, DeviceSubstate, DeviceTier, DisplayId,
@@ -61,6 +63,10 @@ use crate::live_collector::{
     parse_image_dimensions, probe_device_identity_via_hdc,
 };
 use crate::live_streamer::{DeviceStreamHub, spawn_device_live_worker};
+use crate::physical_optical::{
+    OpticalCalibrationDto, OpticalCalibrationRequest, OpticalSnapshotRequest,
+    OpticalSnapshotResponse, PhysicalCameraInfo, PhysicalCaptureSource, PhysicalOpticalManager,
+};
 use crate::regression_runner::{execute_regression_suite, suite_basename};
 
 const MAX_TELEMETRY_HISTORY: usize = 2048;
@@ -392,6 +398,96 @@ pub struct PrivacyStateDto {
     pub updated_at_ms: u64,
 }
 
+/// Measured inbound stream rate and frame pacing counters exposed in `DeviceStatusDto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VideoStreamStatsDto {
+    pub inbound_bitrate_kbps: u32,
+    pub frame_interval_ms_x10: u32,
+    pub inbound_frames_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct InboundVideoRateTracker {
+    samples: VecDeque<(Instant, usize)>,
+    last_arrival: Option<Instant>,
+    ewma_interval_ms: Option<f64>,
+}
+
+impl InboundVideoRateTracker {
+    fn record_frame(&mut self, bytes: usize) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_arrival {
+            let delta_ms = now.saturating_duration_since(prev).as_secs_f64() * 1_000.0;
+            if (1.0..=2_500.0).contains(&delta_ms) {
+                self.ewma_interval_ms = Some(match self.ewma_interval_ms {
+                    Some(cur) => cur * 0.75 + delta_ms * 0.25,
+                    None => delta_ms,
+                });
+            }
+        }
+        self.last_arrival = Some(now);
+        if bytes > 0 {
+            self.samples.push_back((now, bytes));
+        }
+        let cutoff = now.checked_sub(Duration::from_millis(1_500));
+        while let Some((ts, _)) = self.samples.front() {
+            if cutoff.is_some_and(|c| *ts < c) {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.samples.len() > 256 {
+            self.samples.pop_front();
+        }
+    }
+
+    fn snapshot(&mut self, total_frames: u64) -> VideoStreamStatsDto {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_millis(1_500));
+        while let Some((ts, _)) = self.samples.front() {
+            if cutoff.is_some_and(|c| *ts < c) {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let stale = self
+            .last_arrival
+            .is_none_or(|prev| now.saturating_duration_since(prev) > Duration::from_millis(2_500));
+        if stale {
+            self.ewma_interval_ms = None;
+            return VideoStreamStatsDto {
+                inbound_bitrate_kbps: 0,
+                frame_interval_ms_x10: 0,
+                inbound_frames_total: total_frames,
+            };
+        }
+        let total_bytes: usize = self.samples.iter().map(|(_, b)| *b).sum();
+        let span_ms = match self.samples.front() {
+            Some((oldest, _)) => now.saturating_duration_since(*oldest).as_secs_f64() * 1_000.0,
+            None => 0.0,
+        }
+        .max(250.0);
+        let kbps = if total_bytes > 0 {
+            ((total_bytes as f64) * 8.0 / span_ms).round() as u32
+        } else {
+            0
+        };
+        let interval_x10 = self.ewma_interval_ms.map_or(0, |ms| {
+            (ms * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+        });
+        VideoStreamStatsDto {
+            inbound_bitrate_kbps: kbps,
+            frame_interval_ms_x10: interval_x10,
+            inbound_frames_total: total_frames,
+        }
+    }
+}
+
+const MAX_YUV_RING_FRAMES: usize = 3;
+const LOW_FPS_BURST_MIN_AVG_PTS_US: u64 = 18_000;
+
 /// Summary row returned by `GET /api/v1/devices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSummaryDto {
@@ -404,6 +500,8 @@ pub struct DeviceSummaryDto {
     pub capabilities: CapabilityManifestDto,
     pub lease_state: LeaseGateState,
     pub telemetry: TelemetrySnapshotDto,
+    pub physical_display_health: PhysicalDisplayHealthSnapshot,
+    pub physical_stall_detected: bool,
 }
 
 /// Detailed device status returned by `GET /api/v1/devices/{id}/status`.
@@ -423,6 +521,9 @@ pub struct DeviceStatusDto {
     pub crash_count: u64,
     pub avc_count: u64,
     pub selinux_mode: String,
+    pub physical_display_health: PhysicalDisplayHealthSnapshot,
+    pub physical_stall_detected: bool,
+    pub stream_stats: VideoStreamStatsDto,
 }
 
 /// Full HTTP REST response returned by `POST /api/v1/devices/{id}/forensic-bundle`.
@@ -441,6 +542,10 @@ pub struct ForensicBundleResponseDto {
     pub ring_empty_reason: Option<String>,
     pub redaction_timeline_path: String,
     pub redaction_timeline: serde_json::Value,
+    pub physical_display_health: PhysicalDisplayHealthSnapshot,
+    pub physical_stall_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_optical_summary: Option<PhysicalOpticalForensicSummary>,
 }
 
 /// Response returned by `POST /api/v1/devices/{id}/capture`.
@@ -670,6 +775,12 @@ pub enum DeviceManagerError {
         source: std::io::Error,
     },
 
+    #[error("privacy protection active: {0}")]
+    PrivacyProtected(String),
+
+    #[error("optical capture unavailable: {0}")]
+    OpticalUnavailable(String),
+
     #[error("operation failed: {0}")]
     Operation(String),
 }
@@ -735,8 +846,15 @@ pub struct ManagedDevice {
     pub normal_yuv_tx: watch::Sender<Option<LatestYuvFrame>>,
     /// Depth-1 latest-frame `watch` slot strictly for Human lockscreen preview `YU12` frames.
     pub human_preview_yuv_tx: watch::Sender<Option<LatestYuvFrame>>,
+    /// Bounded 3-slot burst buffer preserving low-FPS jitter bursts without dropping frames.
+    normal_yuv_ring: Mutex<VecDeque<LatestYuvFrame>>,
+    /// Bounded 3-slot burst buffer for Human lockscreen preview `YU12` frames.
+    human_preview_yuv_ring: Mutex<VecDeque<LatestYuvFrame>>,
     yuv_frame_seq: AtomicU64,
     pub visual_detector: Mutex<VisualAnomalyDetector>,
+    pub physical_display_health: Mutex<PhysicalDisplayHealthMonitor>,
+    last_broadcast_display_health: Mutex<PhysicalDisplayHealthStatus>,
+    video_rate_tracker: Mutex<InboundVideoRateTracker>,
     pub logs: Arc<LogAggregator>,
     pub telemetry: RwLock<(TelemetrySnapshot, u64)>,
     pub(crate) regression_lock: tokio::sync::Mutex<()>,
@@ -766,6 +884,8 @@ pub struct ManagedDevice {
     agent_session: RwLock<Option<Arc<AgentSessionHandle>>>,
     pub(crate) deferred_video: AtomicBool,
     h264_stream_active: AtomicBool,
+    virtual_rgb_optical: Mutex<Option<OwnedRgbFrame>>,
+    latest_optical_forensic: Mutex<Option<PhysicalOpticalForensicSummary>>,
     pub ws_tx: broadcast::Sender<WsBroadcastEvent>,
 }
 
@@ -876,14 +996,96 @@ impl ManagedDevice {
 
     /// Increments the count of non-blank inbound primary video frames received from `uniodeck-agent`.
     pub fn record_inbound_primary_video_frame(&self) {
+        self.record_inbound_primary_video_frame_bytes(0);
+    }
+
+    /// Records a non-blank inbound primary video frame and its payload byte count for real bitrate telemetry.
+    pub fn record_inbound_primary_video_frame_bytes(&self, payload_bytes: usize) {
         self.inbound_primary_video_frames
             .fetch_add(1, Ordering::Relaxed);
+        self.video_rate_tracker.lock().record_frame(payload_bytes);
+    }
+
+    /// Returns measured inbound primary video bitrate & pacing stats.
+    #[must_use]
+    pub fn stream_stats_snapshot(&self) -> VideoStreamStatsDto {
+        let total = self.inbound_primary_video_frames.load(Ordering::Relaxed);
+        self.video_rate_tracker.lock().snapshot(total)
     }
 
     /// Returns the total non-blank inbound primary video frames observed on this device.
     #[must_use]
     pub fn inbound_primary_video_frames(&self) -> u64 {
         self.inbound_primary_video_frames.load(Ordering::Relaxed)
+    }
+
+    /// Appends a device log entry to [`LogAggregator`] and feeds the L1 physical display health probe.
+    pub fn push_device_log(
+        &self,
+        pts_us: u64,
+        wall_ts_ms: u64,
+        source: LogSource,
+        level: LogLevel,
+        line: String,
+    ) -> Option<u64> {
+        let obs_ms = now_epoch_ms();
+        let matched = {
+            let mut mon = self.physical_display_health.lock();
+            mon.set_virtual_stream_active(
+                self.stream_hub.active_viewers() > 0 || self.inbound_primary_video_frames() > 0,
+            );
+            mon.observe_log(obs_ms, source, level, &line)
+        };
+        let seq = self.logs.push_line(pts_us, wall_ts_ms, source, level, line);
+        if matched {
+            self.maybe_broadcast_physical_display_health(obs_ms);
+        }
+        seq
+    }
+
+    /// Evaluates current L1 physical display health using host monotonic observation time.
+    #[must_use]
+    pub fn physical_display_health_snapshot(&self) -> PhysicalDisplayHealthSnapshot {
+        let mut mon = self.physical_display_health.lock();
+        mon.set_virtual_stream_active(
+            self.stream_hub.active_viewers() > 0 || self.inbound_primary_video_frames() > 0,
+        );
+        let eval_ms = now_epoch_ms().max(mon.last_observed_wall_ms());
+        mon.evaluate_at(eval_ms)
+    }
+
+    fn maybe_broadcast_physical_display_health(&self, eval_ms: u64) {
+        let snap = {
+            let mut mon = self.physical_display_health.lock();
+            mon.set_virtual_stream_active(
+                self.stream_hub.active_viewers() > 0 || self.inbound_primary_video_frames() > 0,
+            );
+            let target_ms = eval_ms.max(mon.last_observed_wall_ms());
+            mon.evaluate_at(target_ms)
+        };
+        let mut prev = self.last_broadcast_display_health.lock();
+        if *prev != snap.status {
+            let old_status = *prev;
+            *prev = snap.status;
+            drop(prev);
+            let notable = matches!(
+                old_status,
+                PhysicalDisplayHealthStatus::Degraded
+                    | PhysicalDisplayHealthStatus::PhysicalDisplayStall
+            ) || matches!(
+                snap.status,
+                PhysicalDisplayHealthStatus::Degraded
+                    | PhysicalDisplayHealthStatus::PhysicalDisplayStall
+            );
+            if notable {
+                self.broadcast_json(&serde_json::json!({
+                    "type": "physical_display_health",
+                    "device_id": self.identity.device_id,
+                    "physical_display_health": snap,
+                    "physical_stall_detected": snap.stall_detected,
+                }));
+            }
+        }
     }
 
     /// Updates whether the active live video stream is native H.264 Annex-B.
@@ -933,15 +1135,74 @@ impl ManagedDevice {
         self.yuv_frame_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Immediately resets the normal `YU12` bridge and clears the depth-1 watch slot to `None`.
+    /// Enqueues a normal unlocked `YU12` frame into the 3-slot burst buffer and updates `watch`.
+    pub fn push_normal_yuv_frame(&self, frame: LatestYuvFrame) {
+        {
+            let mut ring = self.normal_yuv_ring.lock();
+            while ring.len() >= MAX_YUV_RING_FRAMES {
+                ring.pop_front();
+            }
+            ring.push_back(frame.clone());
+        }
+        let _ = self.normal_yuv_tx.send_replace(Some(frame));
+    }
+
+    /// Enqueues a Human lockscreen-preview `YU12` frame into the 3-slot burst buffer and updates `watch`.
+    pub fn push_human_preview_yuv_frame(&self, frame: LatestYuvFrame) {
+        {
+            let mut ring = self.human_preview_yuv_ring.lock();
+            while ring.len() >= MAX_YUV_RING_FRAMES {
+                ring.pop_front();
+            }
+            ring.push_back(frame.clone());
+        }
+        let _ = self.human_preview_yuv_tx.send_replace(Some(frame));
+    }
+
+    /// Drains unseen normal `YU12` frames for one WebSocket consumer, preserving 2-3 frame bursts
+    /// under low/medium FPS (`>= 18 ms` spacing) while coalescing high-FPS backpressure (`> 55 fps`).
+    pub fn take_pending_normal_yuv_frames(
+        &self,
+        last_seq: &mut u64,
+        watch_latest: Option<LatestYuvFrame>,
+    ) -> Vec<LatestYuvFrame> {
+        let frames: Vec<LatestYuvFrame> = self
+            .normal_yuv_ring
+            .lock()
+            .iter()
+            .filter(|f| f.seq > *last_seq)
+            .cloned()
+            .collect();
+        select_yuv_burst_frames(frames, watch_latest, last_seq)
+    }
+
+    /// Drains unseen Human lockscreen-preview `YU12` frames for one Human preview consumer.
+    pub fn take_pending_human_preview_yuv_frames(
+        &self,
+        last_seq: &mut u64,
+        watch_latest: Option<LatestYuvFrame>,
+    ) -> Vec<LatestYuvFrame> {
+        let frames: Vec<LatestYuvFrame> = self
+            .human_preview_yuv_ring
+            .lock()
+            .iter()
+            .filter(|f| f.seq > *last_seq)
+            .cloned()
+            .collect();
+        select_yuv_burst_frames(frames, watch_latest, last_seq)
+    }
+
+    /// Immediately resets the normal `YU12` bridge and clears the burst ring + watch slot to `None`.
     pub fn clear_normal_yuv_stream(&self) {
         self.normal_yuv_bridge.reset();
+        self.normal_yuv_ring.lock().clear();
         let _ = self.normal_yuv_tx.send_replace(None);
     }
 
-    /// Immediately resets the Human lockscreen-preview `YU12` bridge and clears its watch slot to `None`.
+    /// Immediately resets the Human lockscreen-preview `YU12` bridge and clears ring + watch slot to `None`.
     pub fn clear_human_preview_yuv_stream(&self) {
         self.human_preview_yuv_bridge.reset();
+        self.human_preview_yuv_ring.lock().clear();
         let _ = self.human_preview_yuv_tx.send_replace(None);
     }
 
@@ -1018,7 +1279,15 @@ impl ManagedDevice {
         self.media_recorder
             .lock()
             .set_atomic_privacy_blank(caps.atomic_privacy_blank);
+        let kmsg_available = caps.kmsg_pstore;
         *self.live_capabilities.write() = caps;
+        let obs_ms = now_epoch_ms();
+        {
+            self.physical_display_health
+                .lock()
+                .set_kmsg_pstore_available(kmsg_available);
+        }
+        self.maybe_broadcast_physical_display_health(obs_ms);
     }
 
     /// Reverts runtime capabilities on physical agent disconnect back to unverified baseline.
@@ -1039,24 +1308,34 @@ impl ManagedDevice {
             _ => {}
         }
         self.media_recorder.lock().set_atomic_privacy_blank(false);
+        let kmsg_available = caps.kmsg_pstore;
         *self.live_capabilities.write() = caps;
+        self.physical_display_health
+            .lock()
+            .set_kmsg_pstore_available(kmsg_available);
     }
 
     /// Synchronizes host-verified `kmsg_pstore` capability state into `live_capabilities`.
     pub fn sync_kmsg_capability(&self, available: bool) {
         self.kmsg_probe_state
             .store(if available { 2 } else { 1 }, Ordering::Release);
-        let mut caps = self.live_capabilities.write();
-        caps.kmsg_pstore = available;
-        upsert_kmsg_detail(
-            &mut caps.details,
-            available,
-            if available {
-                "kmsg_probe_verified"
-            } else {
-                "kmsg_permission_denied"
-            },
-        );
+        {
+            let mut caps = self.live_capabilities.write();
+            caps.kmsg_pstore = available;
+            upsert_kmsg_detail(
+                &mut caps.details,
+                available,
+                if available {
+                    "kmsg_probe_verified"
+                } else {
+                    "kmsg_permission_denied"
+                },
+            );
+        }
+        self.physical_display_health
+            .lock()
+            .set_kmsg_pstore_available(available);
+        self.maybe_broadcast_physical_display_health(now_epoch_ms());
     }
 
     /// Latches the initial pre-run / connection-time crash and AVC inventory baseline once.
@@ -1150,16 +1429,32 @@ impl ManagedDevice {
             *guard = (snapshot, pts_us);
             prev
         };
+        let obs_ms = now_epoch_ms();
         let mut hist = self.telemetry_history.lock();
         if hist.len() >= MAX_TELEMETRY_HISTORY {
             hist.pop_front();
         }
         hist.push_back(TelemetryRecord {
             pts_us,
-            wall_ms: now_epoch_ms(),
+            wall_ms: obs_ms,
             snapshot,
         });
         drop(hist);
+        {
+            let mut mon = self.physical_display_health.lock();
+            mon.set_virtual_stream_active(
+                self.stream_hub.active_viewers() > 0 || self.inbound_primary_video_frames() > 0,
+            );
+            mon.observe_telemetry(
+                obs_ms,
+                snapshot.primary_dpms_on(),
+                snapshot.brightness_primary,
+                snapshot.fps_x10_primary,
+                snapshot.dropped_frames_total,
+                self.inbound_primary_video_frames(),
+            );
+        }
+        self.maybe_broadcast_physical_display_health(obs_ms);
         let now_awake = snapshot.primary_dpms_on() || snapshot.secondary_dpms_on();
         if !prev_awake && now_awake && !self.is_simulated() {
             let (pri, sec, _) = self.viewer_stream_requirements();
@@ -1463,6 +1758,25 @@ impl ManagedDevice {
             .ws_tx
             .send(WsBroadcastEvent::JsonText(value.to_string()));
     }
+
+    /// Injects or clears an explicit `Rgb888` virtual frame for offline L3 optical comparison.
+    pub fn set_virtual_rgb_frame_for_optical(&self, frame: Option<OwnedRgbFrame>) {
+        *self.virtual_rgb_optical.lock() = frame;
+    }
+
+    #[must_use]
+    pub fn latest_virtual_rgb_for_optical(&self) -> Option<OwnedRgbFrame> {
+        self.virtual_rgb_optical.lock().clone()
+    }
+
+    pub fn set_latest_optical_forensic_summary(&self, summary: PhysicalOpticalForensicSummary) {
+        *self.latest_optical_forensic.lock() = Some(summary);
+    }
+
+    #[must_use]
+    pub fn latest_optical_forensic_summary(&self) -> Option<PhysicalOpticalForensicSummary> {
+        self.latest_optical_forensic.lock().clone()
+    }
 }
 
 /// Central daemon composition root coordinating adapters, devices, LeaseGate, logs, SQLite, and HIL.
@@ -1479,6 +1793,7 @@ pub struct DeviceManager {
     store: Arc<SqliteStore>,
     hil: Arc<SimulatedHilProvider>,
     tofu_store: Option<Arc<HostTofuStore>>,
+    optical: Arc<PhysicalOpticalManager>,
     live_runtime_enabled: AtomicBool,
     live_runtime: RwLock<Option<(std::sync::Weak<DeviceManager>, watch::Receiver<bool>)>>,
     last_activity_ms: Arc<AtomicU64>,
@@ -1599,6 +1914,7 @@ impl DeviceManager {
         let bundler = Arc::new(ForensicBundler::new(&state_dir)?);
         let store = Arc::new(SqliteStore::open_in_state_dir(&state_dir)?);
         let hil = Arc::new(SimulatedHilProvider::new(SimulatorConfig::default()));
+        let optical = Arc::new(PhysicalOpticalManager::new(state_dir.clone())?);
         #[allow(unused_mut)]
         let mut adapters: Vec<Arc<dyn DeviceAdapter>> = vec![Arc::new(GenericOhosAdapter::new())];
 
@@ -1624,6 +1940,7 @@ impl DeviceManager {
             store,
             hil,
             tofu_store: None,
+            optical,
             live_runtime_enabled: AtomicBool::new(false),
             live_runtime: RwLock::new(None),
             last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
@@ -1651,6 +1968,7 @@ impl DeviceManager {
         let tofu_store = Arc::new(
             HostTofuStore::load_or_create(&state_dir).map_err(DeviceManagerError::Operation)?,
         );
+        let optical = Arc::new(PhysicalOpticalManager::new(state_dir.clone())?);
         #[allow(unused_mut)]
         let mut adapters: Vec<Arc<dyn DeviceAdapter>> = vec![Arc::new(GenericOhosAdapter::new())];
 
@@ -1676,6 +1994,7 @@ impl DeviceManager {
             store,
             hil,
             tofu_store: Some(tofu_store),
+            optical,
             live_runtime_enabled: AtomicBool::new(false),
             live_runtime: RwLock::new(None),
             last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
@@ -1746,6 +2065,79 @@ impl DeviceManager {
     #[must_use]
     pub fn hil(&self) -> &Arc<SimulatedHilProvider> {
         &self.hil
+    }
+
+    /// Returns the host L3 optical loopback manager.
+    #[must_use]
+    pub fn optical(&self) -> &Arc<PhysicalOpticalManager> {
+        &self.optical
+    }
+
+    /// Replaces the optical capture source backend (primarily for offline integration fixtures).
+    pub fn set_physical_capture_source(&self, source: Arc<dyn PhysicalCaptureSource>) {
+        self.optical.set_source(source);
+    }
+
+    /// Lists host optical cameras strictly via read-only enumeration.
+    pub async fn list_physical_cameras(&self) -> Vec<PhysicalCameraInfo> {
+        self.optical.list_cameras().await
+    }
+
+    /// Reads persisted 4-corner calibration for `(device_id, camera_id?)`.
+    pub async fn get_physical_calibration(
+        &self,
+        device_id: &str,
+        camera_id: Option<&str>,
+    ) -> Result<Option<OpticalCalibrationDto>, DeviceManagerError> {
+        let _ = self.get_device(device_id)?;
+        self.optical.get_calibration(device_id, camera_id).await
+    }
+
+    /// Validates and persists 4-corner optical calibration for `device_id`.
+    pub async fn save_physical_calibration(
+        &self,
+        device_id: &str,
+        req: OpticalCalibrationRequest,
+    ) -> Result<OpticalCalibrationDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        self.optical.save_calibration(device_id, &dev, req).await
+    }
+
+    /// Deletes persisted optical calibration for `device_id` (optionally scoped to `camera_id`).
+    pub async fn delete_physical_calibration(
+        &self,
+        device_id: &str,
+        camera_id: Option<&str>,
+    ) -> Result<usize, DeviceManagerError> {
+        let _ = self.get_device(device_id)?;
+        self.optical.delete_calibration(device_id, camera_id).await
+    }
+
+    /// Captures and inspects a single physical frame, rectifies via saved calibration, and
+    /// compares against the current virtual frame when enabled.
+    pub async fn capture_physical_snapshot(
+        &self,
+        device_id: &str,
+        req: &OpticalSnapshotRequest,
+    ) -> Result<OpticalSnapshotResponse, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        if !dev.is_simulated() {
+            let _ = self.refresh_live_telemetry(device_id, false).await;
+        }
+        self.optical.capture_and_inspect(device_id, &dev, req).await
+    }
+
+    /// Captures a single in-memory PNG frame (`raw` or `rectified`) for UI preview.
+    pub async fn capture_physical_frame_png(
+        &self,
+        device_id: &str,
+        camera_id: Option<&str>,
+        rectified: bool,
+    ) -> Result<Vec<u8>, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        self.optical
+            .capture_frame_png_bytes(device_id, &dev, camera_id, rectified)
+            .await
     }
 
     /// Selects the highest-priority adapter claiming `identity`, falling back to generic OHOS.
@@ -2055,14 +2447,14 @@ impl DeviceManager {
                                 return;
                             }
                             let seq = dev.next_yuv_seq();
-                            let _ = dev.normal_yuv_tx.send_replace(Some(LatestYuvFrame {
+                            dev.push_normal_yuv_frame(LatestYuvFrame {
                                 seq,
                                 channel,
                                 pts_us,
                                 wire: Bytes::from(wire),
                                 codec_mime,
                                 source,
-                            }));
+                            });
                         }
                     }),
                 )
@@ -2096,14 +2488,14 @@ impl DeviceManager {
                                 return;
                             }
                             let seq = dev.next_yuv_seq();
-                            let _ = dev.human_preview_yuv_tx.send_replace(Some(LatestYuvFrame {
+                            dev.push_human_preview_yuv_frame(LatestYuvFrame {
                                 seq,
                                 channel,
                                 pts_us,
                                 wire: Bytes::from(wire),
                                 codec_mime,
                                 source,
-                            }));
+                            });
                         }
                     }),
                 )
@@ -2111,8 +2503,27 @@ impl DeviceManager {
             },
             normal_yuv_tx,
             human_preview_yuv_tx,
+            normal_yuv_ring: Mutex::new(VecDeque::with_capacity(MAX_YUV_RING_FRAMES)),
+            human_preview_yuv_ring: Mutex::new(VecDeque::with_capacity(MAX_YUV_RING_FRAMES)),
             yuv_frame_seq: AtomicU64::new(0),
             visual_detector: Mutex::new(VisualAnomalyDetector::default()),
+            physical_display_health: Mutex::new({
+                let mut mon = PhysicalDisplayHealthMonitor::default();
+                if !simulated {
+                    mon.set_known_serial(Some(&identity.serial));
+                }
+                mon.set_kmsg_pstore_available(live_caps_initial.kmsg_pstore);
+                mon
+            }),
+            last_broadcast_display_health: Mutex::new({
+                let mut mon = PhysicalDisplayHealthMonitor::default();
+                if !simulated {
+                    mon.set_known_serial(Some(&identity.serial));
+                }
+                mon.set_kmsg_pstore_available(live_caps_initial.kmsg_pstore);
+                mon.evaluate_at(now_epoch_ms()).status
+            }),
+            video_rate_tracker: Mutex::new(InboundVideoRateTracker::default()),
             logs,
             regression_lock: tokio::sync::Mutex::new(()),
             model: Mutex::new(None),
@@ -2153,6 +2564,8 @@ impl DeviceManager {
             agent_session: RwLock::new(None),
             deferred_video: AtomicBool::new(false),
             h264_stream_active: AtomicBool::new(false),
+            virtual_rgb_optical: Mutex::new(None),
+            latest_optical_forensic: Mutex::new(None),
             ws_tx,
         });
 
@@ -2284,6 +2697,8 @@ impl DeviceManager {
     pub fn summarize_device(&self, dev: &ManagedDevice) -> DeviceSummaryDto {
         let (snap, pts_us) = *dev.telemetry.read();
         let lease_state = self.lease_gates.gate_for(&dev.identity.device_id).state();
+        let physical_display_health = dev.physical_display_health_snapshot();
+        let physical_stall_detected = physical_display_health.stall_detected;
         DeviceSummaryDto {
             simulated: dev.is_simulated(),
             device_id: dev.identity.device_id.clone(),
@@ -2298,6 +2713,8 @@ impl DeviceManager {
             capabilities: dev.live_capabilities.read().clone(),
             lease_state,
             telemetry: TelemetrySnapshotDto::from_proto(snap, pts_us),
+            physical_display_health,
+            physical_stall_detected,
         }
     }
 
@@ -2309,6 +2726,9 @@ impl DeviceManager {
         let crash_count = dev.observed_crash_count();
         let avc_count = dev.observed_avc_count();
         let selinux_mode = dev.selinux_mode.read().clone();
+        let physical_display_health = summary.physical_display_health.clone();
+        let physical_stall_detected = summary.physical_stall_detected;
+        let stream_stats = dev.stream_stats_snapshot();
         Ok(DeviceStatusDto {
             simulated: dev.is_simulated(),
             device_id: summary.device_id.clone(),
@@ -2324,6 +2744,9 @@ impl DeviceManager {
             crash_count,
             avc_count,
             selinux_mode,
+            physical_display_health,
+            physical_stall_detected,
+            stream_stats,
         })
     }
 
@@ -3218,6 +3641,8 @@ impl DeviceManager {
             delta: observed_avcs.saturating_sub(baseline_avcs),
             ..AvcDeltaReport::default()
         };
+        req.physical_display_health = Some(dev.physical_display_health_snapshot());
+        req.physical_optical_summary = dev.latest_optical_forensic_summary();
 
         // Export any privacy-split media clips from the unified fMP4 ring under `<state_dir>/tmp/`
         // using a `0700` staging directory protected by an RAII Drop cleanup guard.
@@ -3325,6 +3750,10 @@ impl DeviceManager {
         window_sec: u32,
         reason: &str,
     ) -> Result<ForensicBundleResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let physical_display_health = dev.physical_display_health_snapshot();
+        let physical_stall_detected = physical_display_health.stall_detected;
+        let physical_optical_summary = dev.latest_optical_forensic_summary();
         let out = self.create_forensic_bundle(device_id, window_sec, reason)?;
         let summary_markdown = fs::read_to_string(&out.summary_path).unwrap_or_default();
         let redaction_timeline_path = out.shareable_dir.join("redaction_timeline.json");
@@ -3353,6 +3782,9 @@ impl DeviceManager {
             ring_empty_reason: out.ring_empty_reason,
             redaction_timeline_path: redaction_timeline_path.display().to_string(),
             redaction_timeline,
+            physical_display_health,
+            physical_stall_detected,
+            physical_optical_summary,
         })
     }
 
@@ -3398,7 +3830,6 @@ impl DeviceManager {
                 } else {
                     None
                 };
-
 
                 let _ = caller_is_verified_human;
                 let fallback_plan = if let Some(p) = plan {
@@ -4129,6 +4560,36 @@ fn fnv1a_64(source: LogSource, line: &str) -> u64 {
     hash
 }
 
+fn select_yuv_burst_frames(
+    mut ring_frames: Vec<LatestYuvFrame>,
+    watch_latest: Option<LatestYuvFrame>,
+    last_seq: &mut u64,
+) -> Vec<LatestYuvFrame> {
+    if ring_frames.is_empty()
+        && let Some(wf) = watch_latest
+        && wf.seq > *last_seq
+    {
+        ring_frames.push(wf);
+    }
+    if let Some(max_seq) = ring_frames.iter().map(|f| f.seq).max() {
+        *last_seq = (*last_seq).max(max_seq);
+    }
+    if ring_frames.len() <= 1 {
+        return ring_frames;
+    }
+    let first_pts = ring_frames.first().map_or(0, |f| f.pts_us);
+    let last_pts = ring_frames.last().map_or(0, |f| f.pts_us);
+    let gaps = (ring_frames.len() - 1) as u64;
+    let avg_pts_delta = last_pts.saturating_sub(first_pts) / gaps.max(1);
+    if avg_pts_delta >= LOW_FPS_BURST_MIN_AVG_PTS_US {
+        ring_frames
+    } else if let Some(latest) = ring_frames.pop() {
+        vec![latest]
+    } else {
+        Vec::new()
+    }
+}
+
 pub(crate) fn ingest_deduped_live_logs(
     dev: &ManagedDevice,
     lines: Vec<crate::live_collector::CollectedLogLine>,
@@ -4136,6 +4597,7 @@ pub(crate) fn ingest_deduped_live_logs(
     let now_ms = now_epoch_ms();
     let mut pts_us = dev.logs.highest_pts_us().max(now_ms.saturating_mul(1000));
     let mut seen = dev.recent_log_hashes.lock();
+    let mut pending = Vec::with_capacity(lines.len());
     for item in lines {
         let h = fnv1a_64(item.source, &item.line);
         if seen.contains(&h) {
@@ -4146,9 +4608,11 @@ pub(crate) fn ingest_deduped_live_logs(
         }
         seen.push_back(h);
         pts_us = pts_us.saturating_add(1);
-        let _ = dev
-            .logs
-            .push_line(pts_us, now_ms, item.source, item.level, item.line);
+        pending.push((pts_us, item));
+    }
+    drop(seen);
+    for (line_pts, item) in pending {
+        let _ = dev.push_device_log(line_pts, now_ms, item.source, item.level, item.line);
     }
 }
 
@@ -4270,7 +4734,6 @@ fn build_flash_lifecycle_response(
         artifact_path: None,
     })
 }
-
 
 /// Truncates a UTF-8 string safely on char boundaries to fit within `max_bytes`.
 #[must_use]
@@ -4410,7 +4873,6 @@ mod tests {
             .await;
         assert!(matches!(bad, Err(DeviceManagerError::InvalidArgument(_))));
     }
-
 
     #[tokio::test]
     async fn no_legacy_physical() {
@@ -5025,5 +5487,97 @@ mod tests {
         assert_eq!(after_disconnect.tier, "TIER_PORTABLE_2A");
         assert!(!after_disconnect.audio_loopback);
         assert!(!after_disconnect.display_secondary);
+    }
+
+    #[tokio::test]
+    async fn burst_yuv_ring_preserves_low_fps_bursts_and_coalesces_high_fps() {
+        let work = test_state_dir("burst_yuv_ring_and_rate_stats");
+        let mgr = DeviceManager::offline_with_lease(
+            work.path().join("state"),
+            TokenConfig::new("h".repeat(64), "a".repeat(64)),
+            Arc::new(StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+        )
+        .expect("offline mgr");
+        let dev = mgr
+            .register_simulated_device(DeviceIdentity {
+                device_id: "SIM-BURST-01".to_owned(),
+                serial: "SIM-BURST-01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register sim device");
+
+        // 1. Low-FPS 12fps burst (83.33ms spacing) -> 3 queued frames must ALL be delivered without drops.
+        let mut normal_seq = 0_u64;
+        let mut preview_seq = 0_u64;
+        for idx in 1..=3_u64 {
+            let pts_us = idx * 83_333;
+            dev.push_normal_yuv_frame(LatestYuvFrame {
+                seq: dev.next_yuv_seq(),
+                channel: uniodeck_proto::ChannelId::VideoPrimary,
+                pts_us,
+                wire: bytes::Bytes::from_static(b"YU12LOW"),
+                codec_mime: Some("video/x-yuv420p".to_owned()),
+                source: "h264-agent",
+            });
+            dev.push_human_preview_yuv_frame(LatestYuvFrame {
+                seq: dev.next_yuv_seq(),
+                channel: uniodeck_proto::ChannelId::VideoPrimary,
+                pts_us,
+                wire: bytes::Bytes::from_static(b"YU12PVW"),
+                codec_mime: Some("video/x-yuv420p".to_owned()),
+                source: "h264-agent",
+            });
+        }
+        let low_normal = dev.take_pending_normal_yuv_frames(&mut normal_seq, None);
+        let low_preview = dev.take_pending_human_preview_yuv_frames(&mut preview_seq, None);
+        assert_eq!(
+            low_normal.len(),
+            3,
+            "low-fps burst must preserve all 3 frames"
+        );
+        assert_eq!(
+            low_normal.iter().map(|f| f.pts_us).collect::<Vec<_>>(),
+            vec![83_333, 166_666, 249_999]
+        );
+        assert_eq!(
+            low_preview.len(),
+            3,
+            "human lockscreen low-fps burst must preserve all 3 frames"
+        );
+        assert!(
+            dev.take_pending_normal_yuv_frames(&mut normal_seq, None)
+                .is_empty()
+        );
+
+        // 2. High-FPS 120fps burst (8.33ms spacing) -> coalesce to latest 1 frame to avoid UI lag.
+        for idx in 1..=3_u64 {
+            dev.push_normal_yuv_frame(LatestYuvFrame {
+                seq: dev.next_yuv_seq(),
+                channel: uniodeck_proto::ChannelId::VideoPrimary,
+                pts_us: 1_000_000 + idx * 8_333,
+                wire: bytes::Bytes::from_static(b"YU12HI"),
+                codec_mime: Some("video/x-yuv420p".to_owned()),
+                source: "h264-agent",
+            });
+        }
+        let hi_normal = dev.take_pending_normal_yuv_frames(&mut normal_seq, None);
+        assert_eq!(
+            hi_normal.len(),
+            1,
+            "high-fps queue must coalesce to latest frame"
+        );
+        assert_eq!(hi_normal[0].pts_us, 1_000_000 + 3 * 8_333);
+
+        // 3. Inbound rate tracker records measured kbps and frame interval.
+        dev.record_inbound_primary_video_frame_bytes(24_000);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        dev.record_inbound_primary_video_frame_bytes(24_000);
+        let stats = dev.stream_stats_snapshot();
+        assert_eq!(stats.inbound_frames_total, 2);
+        assert!(stats.inbound_bitrate_kbps > 0);
+        assert!(stats.frame_interval_ms_x10 > 0);
     }
 }

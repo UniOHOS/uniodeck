@@ -17,7 +17,6 @@ use uniodeck_adapters::{
 };
 use uniodeck_proto::DeviceSubstate;
 
-
 use crate::device_manager::{DeviceManagerError, LifecycleResponseDto, ManagedDevice};
 use crate::live_collector::run_host_cmd_timeout;
 
@@ -306,7 +305,6 @@ pub(crate) async fn execute_physical_reboot(
     Ok(format!("dispatched shell '{shell_cmd}'"))
 }
 
-
 /// Runs real adapter power guard on a physical device when the vendor adapter is compiled in.
 pub(crate) async fn execute_physical_power_guard(
     dev: &ManagedDevice,
@@ -314,5 +312,3 @@ pub(crate) async fn execute_physical_power_guard(
 ) -> Result<PowerGuardReport, AdapterError> {
     dev.adapter.apply_power_guard(&dev.identity, policy).await
 }
-
-

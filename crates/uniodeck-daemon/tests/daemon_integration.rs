@@ -2321,3 +2321,754 @@ async fn idle_watchdog_resets_on_http_activity_and_cleans_daemon_json() {
     assert!(!daemon_json.exists());
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn physical_display_health_probe_detects_stall_updates_http_ws_and_forensic_bundle() {
+    use uniodeck_core::{LogLevel, LogSource};
+    use uniodeck_daemon::{DaemonProfile, start_live_dev_daemon};
+    use uniodeck_proto::{DPMS_PRIMARY_ON, TelemetrySnapshot};
+
+    let work = test_workdir("daemon_l1_physical_display_probe");
+    let reg_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../uniodeck-core/tests/fixtures/kettu_live_lock.md");
+    let mut cfg = DaemonLaunchConfig {
+        profile: DaemonProfile::LiveDev,
+        state_dir: work.path().join("state"),
+        registry_path: Some(reg_path),
+        auto_discover: false,
+        hdc_bin: Some("/nonexistent-hdc-binary-for-unit-test".to_owned()),
+        fastboot_bin: Some("/nonexistent-fastboot-binary-for-unit-test".to_owned()),
+        ..DaemonLaunchConfig::default()
+    };
+    cfg.ui_dist_dir = None;
+
+    let daemon = start_live_dev_daemon(cfg).await.expect("start live-dev");
+    let base = daemon.base_url();
+    let client = loopback_http_client();
+    let caller = "kettu:11111111-2222-4333-8444-555555555555";
+    let agent = daemon.runtime_info.agent_token.clone();
+    let human = daemon.runtime_info.human_token.clone();
+
+    let dev = daemon
+        .state
+        .devices
+        .register_physical_discovered_device(DeviceIdentity {
+            device_id: "phys-l1-probe-01".to_owned(),
+            serial: "SNTESTSECRET9988".to_owned(),
+            alias: Some("Physical L1 Probe Target".to_owned()),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register physical device");
+
+    // 1. Before kmsg_pstore or logs, health MUST honestly report unverified.
+    let initial_status: serde_json::Value = client
+        .get(format!("{base}/api/v1/devices/phys-l1-probe-01/status"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", caller)
+        .send()
+        .await
+        .expect("initial status")
+        .json()
+        .await
+        .expect("initial status json");
+    assert_eq!(
+        initial_status["physical_display_health"]["status"],
+        "unverified"
+    );
+    assert_eq!(initial_status["physical_stall_detected"], false);
+
+    // 2. Enable kmsg capability and connect authenticated WebSocket viewer.
+    dev.sync_kmsg_capability(true);
+    dev.record_inbound_primary_video_frame_bytes(32_000);
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    dev.record_inbound_primary_video_frame_bytes(32_000);
+    dev.update_telemetry(
+        TelemetrySnapshot {
+            dpms_flags: DPMS_PRIMARY_ON,
+            brightness_primary: 1200,
+            fps_x10_primary: 120,
+            ..TelemetrySnapshot::default()
+        },
+        1_000_000,
+    );
+
+    let ws_url = format!("{}/ws/v1/devices/phys-l1-probe-01", daemon.ws_base_url());
+    let mut ws_req = ws_url.into_client_request().expect("ws req");
+    ws_req.headers_mut().insert(
+        "Origin",
+        HeaderValue::from_str(&base).expect("origin header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect");
+    ws.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "auth",
+            "token": human,
+            "role": "spectator",
+            "codecs": ["webcodecs-h264"],
+            "caller_session_id": caller
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("ws auth");
+
+    let auth_ok_txt = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await.expect("ws item").expect("ws ok") {
+                WsMessage::Text(txt) => return txt,
+                WsMessage::Binary(_) => continue,
+                other => panic!("unexpected ws item: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("auth_ok message");
+    let auth_ok: serde_json::Value = serde_json::from_str(&auth_ok_txt).expect("parse auth_ok");
+    assert_eq!(auth_ok["type"], "auth_ok");
+    assert_eq!(auth_ok["physical_display_health"]["status"], "healthy");
+    assert_eq!(auth_ok["physical_stall_detected"], false);
+
+    // 3. Push 20:26 KMSG DPU/DSI stall sequence + serial leak test.
+    let _ = dev.push_device_log(
+        2_000_000,
+        2_000,
+        LogSource::Kmsg,
+        LogLevel::Error,
+        "[DPU-E][dsi_tmg_te_det_sel_force_update] dev=SNTESTSECRET9988 need_restart_dpu_display"
+            .to_owned(),
+    );
+    let _ = dev.push_device_log(
+        2_500_000,
+        2_500,
+        LogSource::Kmsg,
+        LogLevel::Error,
+        "[DPU-E][dsi_hw_check_ulps_state] need_enter_hw_ulps: cannot enter".to_owned(),
+    );
+    let _ = dev.push_device_log(
+        3_000_000,
+        3_000,
+        LogSource::Hilog,
+        LogLevel::Warn,
+        "RSJankStats::SetJankStats jank frames detected while virtual mirror active".to_owned(),
+    );
+
+    let alert_json: serde_json::Value = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(Ok(WsMessage::Text(txt))) = ws.next().await
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+                && val["type"] == "physical_display_health"
+                && val["physical_stall_detected"] == true
+            {
+                return val;
+            }
+        }
+    })
+    .await
+    .expect("receive WS physical_display_health stall event");
+
+    assert_eq!(
+        alert_json["physical_display_health"]["status"],
+        "physical_display_stall"
+    );
+    assert_eq!(
+        alert_json["physical_display_health"]["suspected_layer"],
+        "kernel_dpu_dsi"
+    );
+    assert!(
+        !alert_json.to_string().contains("SNTESTSECRET9988"),
+        "WS broadcast leaked device serial: {alert_json}"
+    );
+
+    // 4. Verify /api/v1/health and /status reflect stall + stream_stats + scrubbed evidence.
+    let health_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .expect("health")
+        .json()
+        .await
+        .expect("health json");
+    assert_eq!(health_json["physical_stall_detected"], true);
+    assert_eq!(health_json["physical_display_stall_count"], 1);
+
+    let status_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/devices/phys-l1-probe-01/status"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", caller)
+        .send()
+        .await
+        .expect("stall status")
+        .json()
+        .await
+        .expect("stall status json");
+    assert_eq!(status_json["physical_stall_detected"], true);
+    assert_eq!(
+        status_json["physical_display_health"]["status"],
+        "physical_display_stall"
+    );
+    assert!(
+        status_json["stream_stats"]["inbound_frames_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+    assert!(
+        !status_json.to_string().contains("SNTESTSECRET9988"),
+        "device status leaked serial: {status_json}"
+    );
+
+    // 5. Verify forensic-bundle persists redacted physical_display_health.json & SUMMARY section 6.
+    let fb_json: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/phys-l1-probe-01/forensic-bundle"
+        ))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", caller)
+        .json(&serde_json::json!({"window_sec": 60, "reason": "l1_stall_probe"}))
+        .send()
+        .await
+        .expect("forensic bundle")
+        .json()
+        .await
+        .expect("forensic bundle json");
+    assert_eq!(fb_json["physical_stall_detected"], true);
+    assert_eq!(
+        fb_json["physical_display_health"]["status"],
+        "physical_display_stall"
+    );
+
+    let shareable_health = fs::read_to_string(
+        PathBuf::from(fb_json["shareable_dir"].as_str().expect("shareable_dir"))
+            .join("physical_display_health.json"),
+    )
+    .expect("read redacted physical_display_health.json");
+    assert!(shareable_health.contains("physical_display_stall"));
+    assert!(!shareable_health.contains("SNTESTSECRET9988"));
+
+    let summary_md = fs::read_to_string(PathBuf::from(
+        fb_json["summary_path"].as_str().expect("summary_path"),
+    ))
+    .expect("read SUMMARY.md");
+    assert!(summary_md.contains("physical_display_stall"));
+    assert!(summary_md.contains("kernel_dpu_dsi"));
+
+    let _ = ws.close(None).await;
+    daemon.shutdown().await;
+}
+
+fn synth_l3_ui_rgb(w: u32, h: u32, variant: u8) -> uniodeck_media::OwnedRgbFrame {
+    let mut data = vec![24u8; (w * h * 3) as usize];
+    let wi = w as usize;
+    let hi = h as usize;
+    let shift = (variant as usize) * 26;
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut r = 24u8;
+            let mut g = 30u8;
+            let mut b = 46u8;
+            if (10..44).contains(&y) {
+                r = 45;
+                g = 96;
+                b = 205;
+            }
+            let c1 = (60 + shift).min(hi.saturating_sub(70));
+            if y >= c1 && y < c1 + 76 && x >= 14 && x < wi.saturating_sub(14) {
+                r = 228;
+                g = 234;
+                b = 244;
+                if (24..64).contains(&x) && y >= c1 + 14 && y < c1 + 52 {
+                    r = 28;
+                    g = 38;
+                    b = 58;
+                }
+            }
+            let c2 = (160 + shift / 2).min(hi.saturating_sub(90));
+            if y >= c2 && y < c2 + 86 && x >= 18 && x < wi.saturating_sub(18) {
+                r = if variant == 0 { 18 } else { 214 };
+                g = if variant == 0 { 154 } else { 112 };
+                b = if variant == 0 { 132 } else { 28 };
+                if ((x / 14) + (y / 14) + variant as usize).is_multiple_of(2)
+                    && y >= c2 + 14
+                    && y < c2 + 72
+                    && x >= 30
+                    && x < wi.saturating_sub(30)
+                {
+                    r = 244;
+                    g = 246;
+                    b = 250;
+                }
+            }
+            if x < 4 || x >= wi - 4 || y < 4 || y >= hi - 4 {
+                r = 248;
+                g = 248;
+                b = 248;
+            }
+            let off = (y * wi + x) * 3;
+            data[off] = r;
+            data[off + 1] = g;
+            data[off + 2] = b;
+        }
+    }
+    uniodeck_media::OwnedRgbFrame::new(w, h, data).expect("valid synthetic ui")
+}
+
+fn synth_l3_oblique_camera_frame(
+    screen: &uniodeck_media::OwnedRgbFrame,
+    cam_w: u32,
+    cam_h: u32,
+    quad: &uniodeck_media::OpticalCornerQuad,
+    gain: f64,
+    seed: u64,
+) -> uniodeck_media::OwnedRgbFrame {
+    let mut cam = vec![34u8; (cam_w * cam_h * 3) as usize];
+    let mut rng = seed;
+    let mut next_noise = || -> i32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((rng >> 32) as u32 % 7) as i32) - 3
+    };
+    let cw_max = f64::from(cam_w - 1);
+    let ch_max = f64::from(cam_h - 1);
+    let sw_max = f64::from(screen.width - 1);
+    let sh_max = f64::from(screen.height - 1);
+    let cam_corners = [
+        (quad.tl.x * cw_max, quad.tl.y * ch_max),
+        (quad.tr.x * cw_max, quad.tr.y * ch_max),
+        (quad.br.x * cw_max, quad.br.y * ch_max),
+        (quad.bl.x * cw_max, quad.bl.y * ch_max),
+    ];
+    let scr_corners = [(0.0, 0.0), (sw_max, 0.0), (sw_max, sh_max), (0.0, sh_max)];
+    let cam_to_scr =
+        uniodeck_media::solve_homography_4pt(cam_corners, scr_corners).expect("solve homography");
+    let sw = screen.width as usize;
+    let sh = screen.height as usize;
+
+    for y in 0..cam_h as usize {
+        for x in 0..cam_w as usize {
+            let off = (y * cam_w as usize + x) * 3;
+            if let Ok((u, v)) = cam_to_scr.project(x as f64, y as f64)
+                && u >= 0.0
+                && u <= sw_max
+                && v >= 0.0
+                && v <= sh_max
+            {
+                let sx = (u.round() as usize).min(sw - 1);
+                let sy = (v.round() as usize).min(sh - 1);
+                let soff = (sy * sw + sx) * 3;
+                for ch in 0..3 {
+                    let val = f64::from(screen.data[soff + ch]) * gain + f64::from(next_noise());
+                    cam[off + ch] = val.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    uniodeck_media::OwnedRgbFrame::new(cam_w, cam_h, cam).expect("valid camera frame")
+}
+
+#[tokio::test]
+async fn l3_optical_loopback_calibration_snapshot_privacy_forensic_and_stream_cleanup() {
+    use std::sync::Arc;
+    use uniodeck_daemon::{MemoryFixtureSource, PhysicalCameraInfo, PrivacyStateDto};
+    use uniodeck_media::{NormalizedPoint, OpticalCornerQuad, OwnedRgbFrame};
+    use uniodeck_proto::{DPMS_PRIMARY_ON, TelemetrySnapshot};
+
+    let work = test_workdir("daemon_l3_optical");
+    let state_dir = work.path().join("state");
+    let daemon = launch_test_daemon(state_dir.clone(), None, Vec::new(), None).await;
+    let base = daemon.base_url();
+    let client = loopback_http_client();
+    let agent = daemon.runtime_info.agent_token.clone();
+    let human = daemon.runtime_info.human_token.clone();
+
+    // 1. Default without cameras: list returns [], snapshot degrades cleanly without crashing.
+    let empty_cams: serde_json::Value = client
+        .get(format!("{base}/api/v1/physical/cameras"))
+        .bearer_auth(&agent)
+        .send()
+        .await
+        .expect("list empty cameras")
+        .json()
+        .await
+        .expect("empty cameras json");
+    assert_eq!(empty_cams["cameras"], serde_json::json!([]));
+
+    let unavail_snap: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true }))
+        .send()
+        .await
+        .expect("snapshot no cam")
+        .json()
+        .await
+        .expect("no cam json");
+    assert_eq!(unavail_snap["ok"], true);
+    assert_eq!(unavail_snap["available"], false);
+    assert_eq!(unavail_snap["calibrated"], false);
+
+    // 2. Inject MemoryFixtureSource and program synthetic oblique camera frames.
+    let fixture = Arc::new(MemoryFixtureSource::new(vec![PhysicalCameraInfo {
+        camera_id: "cam-fixture-0".to_owned(),
+        fingerprint: "fixture-uvc-001".to_owned(),
+        name: "Fixture USB Camera".to_owned(),
+        backend: "memory_fixture".to_owned(),
+        device_path: "fixture://cam0".to_owned(),
+        available: true,
+    }]));
+    daemon.state.devices.set_physical_capture_source(
+        Arc::clone(&fixture) as Arc<dyn uniodeck_daemon::PhysicalCaptureSource>
+    );
+
+    let dev = daemon
+        .state
+        .devices
+        .get_device("ohos-sim-01")
+        .expect("get dev");
+    dev.update_telemetry(
+        TelemetrySnapshot {
+            dpms_flags: DPMS_PRIMARY_ON,
+            brightness_primary: 1200,
+            ..TelemetrySnapshot::default()
+        },
+        1_000_000,
+    );
+
+    let quad = OpticalCornerQuad {
+        tl: NormalizedPoint::new(0.26, 0.11),
+        tr: NormalizedPoint::new(0.71, 0.15),
+        br: NormalizedPoint::new(0.75, 0.87),
+        bl: NormalizedPoint::new(0.22, 0.82),
+    };
+    let v0 = synth_l3_ui_rgb(180, 360, 0);
+    let v1 = synth_l3_ui_rgb(180, 360, 1);
+    let v2 = synth_l3_ui_rgb(180, 360, 2);
+    let cam_match = synth_l3_oblique_camera_frame(&v0, 480, 480, &quad, 1.25, 42);
+    fixture.set_frames("cam-fixture-0", vec![cam_match.clone()]);
+    dev.set_virtual_rgb_frame_for_optical(Some(v0.clone()));
+
+    // 3. Before calibration -> returns available=true, calibrated=false, raw PNG written with 0600.
+    let uncal_snap: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 100 }))
+        .send()
+        .await
+        .expect("uncalibrated snapshot")
+        .json()
+        .await
+        .expect("uncalibrated json");
+    assert_eq!(uncal_snap["available"], true);
+    assert_eq!(uncal_snap["calibrated"], false);
+    assert_eq!(uncal_snap["verdict"], "uncalibrated");
+    let raw_p = PathBuf::from(
+        uncal_snap["raw_image_path"]
+            .as_str()
+            .expect("raw_image_path"),
+    );
+    assert!(raw_p.is_file());
+    assert!(raw_p.starts_with(&state_dir));
+
+    // 4. Invalid concave calibration -> HTTP 400.
+    let bad_cal_resp = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/calibration"
+        ))
+        .bearer_auth(&human)
+        .json(&serde_json::json!({
+            "camera_id": "cam-fixture-0",
+            "quad": {
+                "tl": { "x": 0.1, "y": 0.1 },
+                "tr": { "x": 0.9, "y": 0.1 },
+                "br": { "x": 0.45, "y": 0.45 },
+                "bl": { "x": 0.2, "y": 0.9 }
+            }
+        }))
+        .send()
+        .await
+        .expect("bad cal req");
+    assert_eq!(bad_cal_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Valid calibration -> persisted 0600 under state_dir.
+    let cal_resp = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/calibration"
+        ))
+        .bearer_auth(&human)
+        .json(&serde_json::json!({
+            "camera_id": "cam-fixture-0",
+            "quad": quad,
+            "target_width": 180,
+            "target_height": 360
+        }))
+        .send()
+        .await
+        .expect("save cal");
+    assert_eq!(cal_resp.status(), StatusCode::OK);
+    let cal_file = state_dir.join("physical_calibration.json");
+    assert!(cal_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&cal_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // 6. Calibrated snapshot -> Match with high SSIM/Edge-NCC and 0600 rectified PNG.
+    let snap_ok: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 1_000 }))
+        .send()
+        .await
+        .expect("calibrated snap")
+        .json()
+        .await
+        .expect("snap ok json");
+    assert_eq!(snap_ok["calibrated"], true);
+    assert_eq!(snap_ok["verdict"], "match");
+    assert_eq!(snap_ok["physical_anomaly_detected"], false);
+    assert!(snap_ok["metrics"]["norm_ssim"].as_f64().unwrap() >= 0.90);
+    assert!(snap_ok["metrics"]["edge_ncc"].as_f64().unwrap() >= 0.88);
+    let rect_p = PathBuf::from(
+        snap_ok["rectified_image_path"]
+            .as_str()
+            .expect("rectified_image_path"),
+    );
+    assert!(rect_p.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&rect_p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Verify GET /physical/frame?rectified=true returns valid PNG bytes.
+    let frame_resp = client
+        .get(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/frame?camera_id=cam-fixture-0&rectified=true"
+        ))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("get physical frame");
+    assert_eq!(frame_resp.status(), StatusCode::OK);
+    let png_bytes = frame_resp.bytes().await.expect("frame bytes");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 7. Physical freeze fault (>= 5s physical unchanging while virtual switches v0 -> v1 -> v2).
+    let cam_freeze_1 = synth_l3_oblique_camera_frame(&v0, 480, 480, &quad, 1.25, 99);
+    let cam_freeze_2 = synth_l3_oblique_camera_frame(&v0, 480, 480, &quad, 1.25, 199);
+    fixture.set_frames("cam-fixture-0", vec![cam_freeze_1, cam_freeze_2]);
+    dev.set_virtual_rgb_frame_for_optical(Some(v1.clone()));
+    let _: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 3_600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    dev.set_virtual_rgb_frame_for_optical(Some(v2));
+    let freeze_snap: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 6_500 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(freeze_snap["verdict"], "physical_frozen_or_te_stall");
+    assert_eq!(freeze_snap["physical_anomaly_detected"], true);
+    assert_eq!(freeze_snap["metrics"]["physical_frozen"], true);
+
+    // 8. Lit black screen & screen-off zero false positives.
+    let dark_cam = OwnedRgbFrame::new(480, 480, vec![2u8; 480 * 480 * 3]).unwrap();
+    fixture.set_frames("cam-fixture-0", vec![dark_cam]);
+    dev.set_virtual_rgb_frame_for_optical(Some(v0.clone()));
+    let black_snap: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 8_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(black_snap["verdict"], "physical_black_screen");
+    assert_eq!(black_snap["physical_anomaly_detected"], true);
+
+    dev.update_telemetry(
+        TelemetrySnapshot {
+            dpms_flags: 0,
+            brightness_primary: 0,
+            ..TelemetrySnapshot::default()
+        },
+        2_000_000,
+    );
+    let off_snap: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 9_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off_snap["verdict"], "normal_screen_off");
+    assert_eq!(off_snap["physical_anomaly_detected"], false);
+
+    // Restore lit + match frame for forensic bundle & stream checks.
+    dev.update_telemetry(
+        TelemetrySnapshot {
+            dpms_flags: DPMS_PRIMARY_ON,
+            brightness_primary: 1200,
+            ..TelemetrySnapshot::default()
+        },
+        3_000_000,
+    );
+    fixture.set_frames("cam-fixture-0", vec![cam_match]);
+    let _: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true, "timestamp_ms": 10_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 9. Privacy / FLAG_SECURE protection blocks capture with zero camera invocations.
+    let calls_before_privacy = fixture.capture_call_count();
+    dev.set_privacy_state(PrivacyStateDto {
+        blanked: true,
+        flag_secure: true,
+        lockscreen_active: false,
+        password_input_focused: false,
+        reason: Some("flag_secure".to_owned()),
+        updated_at_ms: 11_000,
+    });
+    let priv_snap = client
+        .post(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/snapshot"
+        ))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({ "compare_virtual": true }))
+        .send()
+        .await
+        .expect("privacy snap");
+    assert_eq!(priv_snap.status(), StatusCode::FORBIDDEN);
+    assert_eq!(fixture.capture_call_count(), calls_before_privacy);
+
+    dev.set_privacy_state(PrivacyStateDto::default());
+
+    // 10. Forensic bundle archives desensitized L3 optical summary automatically.
+    let fb_json: serde_json::Value = client
+        .post(format!("{base}/api/v1/devices/ohos-sim-01/forensic-bundle"))
+        .bearer_auth(&agent)
+        .json(&serde_json::json!({"window_sec": 60, "reason": "l3_optical_verify"}))
+        .send()
+        .await
+        .expect("forensic")
+        .json()
+        .await
+        .expect("forensic json");
+    assert_eq!(fb_json["physical_optical_summary"]["verdict"], "match");
+    let shareable_opt = PathBuf::from(fb_json["shareable_dir"].as_str().unwrap())
+        .join("physical_optical_loopback.json");
+    assert!(shareable_opt.is_file());
+    let summary_md = fs::read_to_string(fb_json["summary_path"].as_str().unwrap()).unwrap();
+    assert!(summary_md.contains("Host Optical Loopback"));
+
+    // 11. On-demand MJPEG/multipart stream cleans up subscription immediately when dropped.
+    assert_eq!(
+        daemon.state.devices.optical().active_stream_subscribers(),
+        0
+    );
+    let mut stream_resp = client
+        .get(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/stream?camera_id=cam-fixture-0&rectified=true&fps=5"
+        ))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("open physical stream");
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let chunk = tokio::time::timeout(Duration::from_secs(2), stream_resp.chunk())
+        .await
+        .expect("stream chunk timeout")
+        .expect("stream chunk ok")
+        .expect("non-empty part");
+    assert!(
+        chunk
+            .windows(b"uniodeck_opt_frame".len())
+            .any(|w| w == b"uniodeck_opt_frame")
+    );
+    assert_eq!(
+        daemon.state.devices.optical().active_stream_subscribers(),
+        1
+    );
+    drop(stream_resp);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        daemon.state.devices.optical().active_stream_subscribers(),
+        0
+    );
+
+    // 12. DELETE calibration removes persisted calibration cleanly.
+    let del_resp = client
+        .delete(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/calibration"
+        ))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("delete cal");
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let cal_after: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/devices/ohos-sim-01/physical/calibration"
+        ))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cal_after["calibrated"], false);
+
+    daemon.shutdown().await;
+}

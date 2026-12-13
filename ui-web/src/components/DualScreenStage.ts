@@ -13,13 +13,33 @@ import {
   type InputEventRecord,
   type MuxFrame,
   type NegotiatedVideoMode,
+  type OpticalCalibrationResponse,
+  type OpticalCornerQuad,
+  type OpticalSnapshotResponse,
+  type PhysicalCameraInfo,
+  type PhysicalDisplayHealthSnapshot,
   type PrivacyState,
   type StreamControlOptions,
   type TransportState,
   type WsStreamControlAckMessage,
 } from '../api/client';
 import { onLocaleChange, t, type Locale, type TranslationKey } from '../i18n';
-import { VideoSurface, type VideoSurfaceStats } from '../video/VideoSurface';
+import {
+  VideoSurface,
+  type VideoLoadingStage,
+  type VideoSurfaceStats,
+} from '../video/VideoSurface';
+import {
+  DEFAULT_OPTICAL_QUAD,
+  OpticalCalibrationOverlay,
+  cloneOpticalQuad,
+  formatOpticalMetricsText,
+  resolveOpticalVerdictMeta,
+  validateOpticalQuad,
+  type QuadValidationResult,
+} from './OpticalCalibrationOverlay';
+
+export type OpticalViewMode = 'side-by-side' | 'pip' | 'calibrate';
 
 // Official HarmonyOS MultimodalInput keycodes (aligned with oh_key_code.h).
 export const DOM_CODE_TO_OHOS_KEYCODE: Readonly<Record<string, number>> = {
@@ -361,6 +381,30 @@ export interface DualScreenStageOptions {
   onSurfaceFps?: (displayId: 0 | 1, fps: number) => void;
   onStatsChange?: (displayId: 0 | 1, stats: VideoSurfaceStats) => void;
   onPasteText?: (text: string) => Promise<void> | void;
+  onFilterPhysicalHealthLogs?: () => void;
+  onOpticalListCameras?: () => Promise<PhysicalCameraInfo[]>;
+  onOpticalGetCalibration?: (
+    deviceId: string,
+    cameraId?: string,
+  ) => Promise<OpticalCalibrationResponse>;
+  onOpticalSaveCalibration?: (
+    deviceId: string,
+    req: {
+      camera_id?: string;
+      quad: OpticalCornerQuad;
+      target_width?: number;
+      target_height?: number;
+    },
+  ) => Promise<OpticalCalibrationResponse>;
+  onOpticalResetCalibration?: (deviceId: string, cameraId?: string) => Promise<void>;
+  onOpticalSnapshot?: (
+    deviceId: string,
+    opts: { cameraId?: string; compareVirtual: boolean; displayId: 0 | 1 },
+  ) => Promise<OpticalSnapshotResponse>;
+  onOpticalFetchFrameBlob?: (
+    deviceId: string,
+    opts: { cameraId?: string; rectified: boolean; imageUrl?: string },
+  ) => Promise<Blob>;
 }
 
 const POINTER_MOVE_THROTTLE_MS = 8;
@@ -496,13 +540,47 @@ export class DualScreenStage {
   private readonly lockPillEl: HTMLSpanElement;
   private readonly lockTextEl: HTMLSpanElement;
   private readonly streamMetricsEl: HTMLSpanElement;
+  private readonly metricModeEl: HTMLSpanElement;
+  private readonly metricResEl: HTMLSpanElement;
+  private readonly metricFpsEl: HTMLSpanElement;
+  private readonly metricDropsEl: HTMLSpanElement;
   private readonly lockscreenPreviewPillEl: HTMLSpanElement;
+  private readonly physicalHealthBtn: HTMLButtonElement;
+  private readonly physicalHealthPopoverEl: HTMLDivElement;
   private readonly transportBadgeEl: HTMLSpanElement;
   private readonly privacyMaskBtn: HTMLButtonElement;
   private readonly secondaryToggleBtn: HTMLButtonElement;
   private readonly requestIdrBtn: HTMLButtonElement;
   private readonly audioToggleBtn: HTMLButtonElement;
+  private readonly opticalToggleBtn: HTMLButtonElement;
   private readonly shortcutsToggleBtn: HTMLButtonElement;
+  private readonly opticalToolbarPaneEl: HTMLDivElement;
+  private readonly opticalCameraLabelEl: HTMLSpanElement;
+  private readonly opticalCameraSelectEl: HTMLSelectElement;
+  private readonly opticalRefreshCamerasBtn: HTMLButtonElement;
+  private readonly opticalEmptyNoticeEl: HTMLDivElement;
+  private readonly opticalModeSideBtn: HTMLButtonElement;
+  private readonly opticalModePipBtn: HTMLButtonElement;
+  private readonly opticalModeCalBtn: HTMLButtonElement;
+  private readonly opticalVerifyBtn: HTMLButtonElement;
+  private readonly opticalVerdictEl: HTMLSpanElement;
+  private readonly opticalMetricsEl: HTMLSpanElement;
+  private readonly opticalStatusEl: HTMLSpanElement;
+  private readonly opticalSidePaneEl: HTMLDivElement;
+  private readonly opticalSideTitleEl: HTMLSpanElement;
+  private readonly opticalCalControlsEl: HTMLDivElement;
+  private readonly opticalQuadStatusEl: HTMLDivElement;
+  private readonly opticalSaveCalBtn: HTMLButtonElement;
+  private readonly opticalResetCalBtn: HTMLButtonElement;
+  private readonly opticalRectifiedImgEl: HTMLImageElement;
+  private readonly opticalSideEmptyEl: HTMLDivElement;
+  private readonly opticalOverlay: OpticalCalibrationOverlay;
+  private readonly opticalPipCardEl: HTMLDivElement;
+  private readonly opticalPipTitleEl: HTMLSpanElement;
+  private readonly opticalPipVerdictEl: HTMLSpanElement;
+  private readonly opticalPipImgEl: HTMLImageElement;
+  private readonly opticalPipEmptyEl: HTMLDivElement;
+  private readonly opticalPipMetricsEl: HTMLDivElement;
   private readonly shortcutsPopoverEl: HTMLDivElement;
   private readonly shortcutsTitleEl: HTMLDivElement;
   private readonly shortcutsCloseBtn: HTMLButtonElement;
@@ -532,6 +610,17 @@ export class DualScreenStage {
   private currentStreamSource = '';
   private currentCodec = '';
   private lastAltNAtMs = 0;
+  private physicalHealth: PhysicalDisplayHealthSnapshot | null = null;
+  private physicalHealthOpen = false;
+  private opticalEnabled = false;
+  private opticalViewMode: OpticalViewMode = 'side-by-side';
+  private opticalDeviceId: string | null = null;
+  private opticalCameras: PhysicalCameraInfo[] = [];
+  private opticalSelectedCameraId: string | null = null;
+  private opticalSnapshot: OpticalSnapshotResponse | null = null;
+  private opticalStatusCustom: string | null = null;
+  private opticalFrameObjectUrl: string | null = null;
+  private opticalReqSeq = 0;
 
   private activePointers = new Map<number, ActivePointerState>();
   private pointerDots = new Map<number, HTMLSpanElement>();
@@ -567,10 +656,38 @@ export class DualScreenStage {
     this.streamMetricsEl = document.createElement('span');
     this.streamMetricsEl.className = 'stage-stream-metrics';
 
+    this.metricModeEl = document.createElement('span');
+    this.metricModeEl.className = 'stage-metric-seg is-shrinkable';
+    this.metricResEl = document.createElement('span');
+    this.metricResEl.className = 'stage-metric-seg is-shrinkable';
+    this.metricFpsEl = document.createElement('span');
+    this.metricFpsEl.className = 'stage-metric-seg is-pinned';
+    this.metricFpsEl.hidden = true;
+    this.metricDropsEl = document.createElement('span');
+    this.metricDropsEl.className = 'stage-metric-seg is-pinned';
+    this.metricDropsEl.hidden = true;
+    this.streamMetricsEl.append(
+      this.metricModeEl,
+      this.metricResEl,
+      this.metricFpsEl,
+      this.metricDropsEl,
+    );
+
     this.lockscreenPreviewPillEl = document.createElement('span');
     this.lockscreenPreviewPillEl.className = 'stage-lockscreen-preview-pill';
     this.lockscreenPreviewPillEl.dataset['lockscreenPreview'] = 'false';
     this.lockscreenPreviewPillEl.hidden = true;
+
+    this.physicalHealthBtn = document.createElement('button');
+    this.physicalHealthBtn.type = 'button';
+    this.physicalHealthBtn.className = 'physical-health-pill stage-physical-health-pill';
+    this.physicalHealthBtn.dataset['action'] = 'stage-physical-health';
+    this.physicalHealthBtn.setAttribute('aria-expanded', 'false');
+    this.physicalHealthBtn.addEventListener('click', (event: MouseEvent) => {
+      event.stopPropagation();
+      this.physicalHealthOpen = !this.physicalHealthOpen;
+      this.syncPhysicalHealthUi();
+    });
 
     // Synchronized transport metadata retained for accessibility and diagnostics;
     // DeviceBar owns the visible channel pill to prevent top/stage duplication.
@@ -581,6 +698,7 @@ export class DualScreenStage {
       this.lockPillEl,
       this.streamMetricsEl,
       this.lockscreenPreviewPillEl,
+      this.physicalHealthBtn,
       this.transportBadgeEl,
     );
 
@@ -629,6 +747,15 @@ export class DualScreenStage {
       void this.handleAudioToggleClick();
     });
 
+    this.opticalToggleBtn = document.createElement('button');
+    this.opticalToggleBtn.type = 'button';
+    this.opticalToggleBtn.className = 'btn btn-ghost btn-xs';
+    this.opticalToggleBtn.dataset['action'] = 'toggle-optical-loopback';
+    this.opticalToggleBtn.setAttribute('aria-pressed', 'false');
+    this.opticalToggleBtn.addEventListener('click', () => {
+      this.setOpticalEnabled(!this.opticalEnabled);
+    });
+
     this.shortcutsToggleBtn = document.createElement('button');
     this.shortcutsToggleBtn.type = 'button';
     this.shortcutsToggleBtn.className = 'btn btn-ghost btn-xs';
@@ -644,9 +771,104 @@ export class DualScreenStage {
       this.secondaryToggleBtn,
       this.requestIdrBtn,
       this.audioToggleBtn,
+      this.opticalToggleBtn,
       this.shortcutsToggleBtn,
     );
     toolbar.append(leftTools, rightTools);
+
+    this.opticalToolbarPaneEl = document.createElement('div');
+    this.opticalToolbarPaneEl.className = 'optical-loopback-toolbar';
+    this.opticalToolbarPaneEl.dataset['opticalPane'] = 'true';
+    this.opticalToolbarPaneEl.hidden = true;
+
+    const optCamGroup = document.createElement('div');
+    optCamGroup.className = 'optical-toolbar-group';
+
+    this.opticalCameraLabelEl = document.createElement('span');
+    this.opticalCameraLabelEl.className = 'field-label';
+
+    this.opticalCameraSelectEl = document.createElement('select');
+    this.opticalCameraSelectEl.className = 'select-compact';
+    this.opticalCameraSelectEl.dataset['opticalCameraSelect'] = 'true';
+    this.opticalCameraSelectEl.addEventListener('change', () => {
+      const next = this.opticalCameraSelectEl.value || null;
+      this.opticalSelectedCameraId = next;
+      if (this.opticalEnabled) {
+        void this.loadSelectedCameraCalibrationAndVerify();
+      }
+    });
+
+    this.opticalRefreshCamerasBtn = document.createElement('button');
+    this.opticalRefreshCamerasBtn.type = 'button';
+    this.opticalRefreshCamerasBtn.className = 'btn btn-ghost btn-xs';
+    this.opticalRefreshCamerasBtn.dataset['action'] = 'optical-refresh-cameras';
+    this.opticalRefreshCamerasBtn.addEventListener('click', () => {
+      void this.refreshOpticalWorkspace();
+    });
+
+    this.opticalVerifyBtn = document.createElement('button');
+    this.opticalVerifyBtn.type = 'button';
+    this.opticalVerifyBtn.className = 'btn btn-accent btn-xs';
+    this.opticalVerifyBtn.dataset['action'] = 'optical-verify-now';
+    this.opticalVerifyBtn.addEventListener('click', () => {
+      void this.verifyOpticalNow();
+    });
+
+    optCamGroup.append(
+      this.opticalCameraLabelEl,
+      this.opticalCameraSelectEl,
+      this.opticalRefreshCamerasBtn,
+      this.opticalVerifyBtn,
+    );
+
+    const optModeGroup = document.createElement('div');
+    optModeGroup.className = 'optical-toolbar-group';
+
+    const makeModeBtn = (mode: OpticalViewMode) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-ghost btn-xs';
+      btn.dataset['opticalMode'] = mode;
+      btn.setAttribute('aria-pressed', mode === this.opticalViewMode ? 'true' : 'false');
+      btn.addEventListener('click', () => {
+        this.setOpticalViewMode(mode);
+      });
+      return btn;
+    };
+
+    this.opticalModeSideBtn = makeModeBtn('side-by-side');
+    this.opticalModePipBtn = makeModeBtn('pip');
+    this.opticalModeCalBtn = makeModeBtn('calibrate');
+    optModeGroup.append(this.opticalModeSideBtn, this.opticalModePipBtn, this.opticalModeCalBtn);
+
+    const optStatusGroup = document.createElement('div');
+    optStatusGroup.className = 'optical-toolbar-group';
+
+    this.opticalVerdictEl = document.createElement('span');
+    this.opticalVerdictEl.className = 'badge badge-muted';
+    this.opticalVerdictEl.dataset['opticalVerdict'] = 'uncalibrated';
+
+    this.opticalMetricsEl = document.createElement('span');
+    this.opticalMetricsEl.className = 'optical-metrics-strip';
+    this.opticalMetricsEl.dataset['opticalMetrics'] = 'true';
+
+    this.opticalStatusEl = document.createElement('span');
+    this.opticalStatusEl.className = 'optical-status-text';
+    this.opticalStatusEl.dataset['opticalStatus'] = 'true';
+
+    optStatusGroup.append(this.opticalVerdictEl, this.opticalMetricsEl, this.opticalStatusEl);
+
+    this.opticalEmptyNoticeEl = document.createElement('div');
+    this.opticalEmptyNoticeEl.className = 'optical-empty-notice';
+    this.opticalEmptyNoticeEl.dataset['opticalEmptyNotice'] = 'true';
+    this.opticalEmptyNoticeEl.hidden = true;
+
+    this.opticalToolbarPaneEl.append(
+      optCamGroup,
+      optModeGroup,
+      optStatusGroup,
+      this.opticalEmptyNoticeEl,
+    );
 
     // Center stage grid (phone bezel centered horizontally and vertically)
     this.stageGridEl = document.createElement('div');
@@ -685,6 +907,11 @@ export class DualScreenStage {
     this.shortcutsBodyEl.className = 'stage-shortcuts-body';
 
     this.shortcutsPopoverEl.append(shortcutsHead, this.shortcutsBodyEl);
+
+    this.physicalHealthPopoverEl = document.createElement('div');
+    this.physicalHealthPopoverEl.className = 'physical-health-popover stage-physical-health-popover';
+    this.physicalHealthPopoverEl.setAttribute('role', 'dialog');
+    this.physicalHealthPopoverEl.hidden = true;
 
     this.primarySurface = new VideoSurface({
       displayId: 0,
@@ -736,11 +963,112 @@ export class DualScreenStage {
     this.secondaryPane = this.createSurfacePane(this.secondarySurface, 1);
     this.secondaryPane.hidden = true;
 
+    this.opticalSidePaneEl = document.createElement('div');
+    this.opticalSidePaneEl.className = 'screen-pane optical-side-pane';
+    this.opticalSidePaneEl.dataset['opticalSidePane'] = 'true';
+    this.opticalSidePaneEl.hidden = true;
+
+    const opticalSideHeader = document.createElement('div');
+    opticalSideHeader.className = 'optical-side-header';
+    this.opticalSideTitleEl = document.createElement('span');
+    this.opticalSideTitleEl.className = 'optical-side-title';
+    opticalSideHeader.appendChild(this.opticalSideTitleEl);
+
+    const opticalSideBody = document.createElement('div');
+    opticalSideBody.className = 'optical-side-body';
+
+    this.opticalRectifiedImgEl = document.createElement('img');
+    this.opticalRectifiedImgEl.className = 'optical-rectified-img';
+    this.opticalRectifiedImgEl.dataset['opticalRectifiedImg'] = 'true';
+    this.opticalRectifiedImgEl.hidden = true;
+
+    this.opticalSideEmptyEl = document.createElement('div');
+    this.opticalSideEmptyEl.className = 'optical-empty-preview';
+
+    this.opticalOverlay = new OpticalCalibrationOverlay({
+      onChange: (_quad, validation) => {
+        this.syncOpticalQuadValidationUi(validation);
+      },
+    });
+    this.opticalOverlay.element.hidden = true;
+
+    opticalSideBody.append(
+      this.opticalSideEmptyEl,
+      this.opticalRectifiedImgEl,
+      this.opticalOverlay.element,
+    );
+
+    this.opticalCalControlsEl = document.createElement('div');
+    this.opticalCalControlsEl.className = 'optical-cal-controls';
+    this.opticalCalControlsEl.hidden = true;
+
+    this.opticalQuadStatusEl = document.createElement('div');
+    this.opticalQuadStatusEl.className = 'optical-quad-status';
+    this.opticalQuadStatusEl.dataset['opticalQuadStatus'] = 'true';
+
+    this.opticalSaveCalBtn = document.createElement('button');
+    this.opticalSaveCalBtn.type = 'button';
+    this.opticalSaveCalBtn.className = 'btn btn-accent btn-xs';
+    this.opticalSaveCalBtn.dataset['action'] = 'optical-save-calibration';
+    this.opticalSaveCalBtn.addEventListener('click', () => {
+      void this.saveOpticalCalibration();
+    });
+
+    this.opticalResetCalBtn = document.createElement('button');
+    this.opticalResetCalBtn.type = 'button';
+    this.opticalResetCalBtn.className = 'btn btn-ghost btn-xs';
+    this.opticalResetCalBtn.dataset['action'] = 'optical-reset-calibration';
+    this.opticalResetCalBtn.addEventListener('click', () => {
+      void this.resetOpticalCalibration();
+    });
+
+    this.opticalCalControlsEl.append(
+      this.opticalQuadStatusEl,
+      this.opticalSaveCalBtn,
+      this.opticalResetCalBtn,
+    );
+
+    this.opticalSidePaneEl.append(opticalSideHeader, opticalSideBody, this.opticalCalControlsEl);
+
+    this.opticalPipCardEl = document.createElement('div');
+    this.opticalPipCardEl.className = 'optical-pip-card';
+    this.opticalPipCardEl.dataset['opticalPipCard'] = 'true';
+    this.opticalPipCardEl.hidden = true;
+
+    const pipHeader = document.createElement('div');
+    pipHeader.className = 'optical-pip-header';
+    this.opticalPipTitleEl = document.createElement('span');
+    this.opticalPipTitleEl.className = 'optical-pip-title';
+    this.opticalPipVerdictEl = document.createElement('span');
+    this.opticalPipVerdictEl.className = 'badge badge-muted';
+    pipHeader.append(this.opticalPipTitleEl, this.opticalPipVerdictEl);
+
+    this.opticalPipImgEl = document.createElement('img');
+    this.opticalPipImgEl.className = 'optical-pip-img';
+    this.opticalPipImgEl.dataset['opticalPipImg'] = 'true';
+    this.opticalPipImgEl.hidden = true;
+
+    this.opticalPipEmptyEl = document.createElement('div');
+    this.opticalPipEmptyEl.className = 'optical-empty-preview';
+
+    this.opticalPipMetricsEl = document.createElement('div');
+    this.opticalPipMetricsEl.className = 'optical-pip-metrics';
+
+    this.opticalPipCardEl.append(
+      pipHeader,
+      this.opticalPipEmptyEl,
+      this.opticalPipImgEl,
+      this.opticalPipMetricsEl,
+    );
+
     this.stageGridEl.append(
       this.toastElement,
       this.shortcutsPopoverEl,
+      this.physicalHealthPopoverEl,
       this.primaryPane,
       this.secondaryPane,
+      this.opticalSidePaneEl,
+      this.opticalPipCardEl,
     );
 
     // Bottom centered floating capsule hardware shortcut dock
@@ -843,7 +1171,7 @@ export class DualScreenStage {
     this.hwDockEl.appendChild(abortTouchBtn);
 
     dockWrap.appendChild(this.hwDockEl);
-    this.element.append(toolbar, this.stageGridEl, dockWrap);
+    this.element.append(toolbar, this.opticalToolbarPaneEl, this.stageGridEl, dockWrap);
 
     this.onWindowKeydown = (event: KeyboardEvent) => {
       const paneFocused =
@@ -854,17 +1182,24 @@ export class DualScreenStage {
     window.addEventListener('keydown', this.onWindowKeydown, true);
 
     this.onDocumentPointerdown = (event: Event) => {
-      if (!this.shortcutsOpen) {
-        return;
-      }
       const target = event.target as Node | null;
-      if (
-        target &&
-        (this.shortcutsPopoverEl.contains(target) || this.shortcutsToggleBtn.contains(target))
-      ) {
-        return;
+      if (this.shortcutsOpen) {
+        if (
+          !target ||
+          (!this.shortcutsPopoverEl.contains(target) && !this.shortcutsToggleBtn.contains(target))
+        ) {
+          this.setShortcutsOpen(false);
+        }
       }
-      this.setShortcutsOpen(false);
+      if (this.physicalHealthOpen) {
+        if (
+          !target ||
+          (!this.physicalHealthPopoverEl.contains(target) && !this.physicalHealthBtn.contains(target))
+        ) {
+          this.physicalHealthOpen = false;
+          this.syncPhysicalHealthUi();
+        }
+      }
     };
     document.addEventListener('pointerdown', this.onDocumentPointerdown);
 
@@ -893,6 +1228,193 @@ export class DualScreenStage {
 
   get isShortcutsOpen(): boolean {
     return this.shortcutsOpen;
+  }
+
+  get isOpticalLoopbackEnabled(): boolean {
+    return this.opticalEnabled;
+  }
+
+  get currentOpticalViewMode(): OpticalViewMode {
+    return this.opticalViewMode;
+  }
+
+  setOpticalDeviceContext(deviceId: string | null): void {
+    ++this.opticalReqSeq;
+    this.opticalDeviceId = deviceId;
+    this.opticalSnapshot = null;
+    this.opticalStatusCustom = null;
+    this.revokeOpticalFrameUrl();
+    if (!deviceId) {
+      this.opticalCameras = [];
+      this.opticalSelectedCameraId = null;
+      this.setOpticalEnabled(false);
+      return;
+    }
+    this.syncOpticalUi();
+    if (this.opticalEnabled) {
+      void this.refreshOpticalWorkspace();
+    }
+  }
+
+  setOpticalEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (next === this.opticalEnabled) {
+      this.syncOpticalUi();
+      return;
+    }
+    this.opticalEnabled = next;
+    ++this.opticalReqSeq;
+    if (!next) {
+      this.opticalStatusCustom = null;
+      this.revokeOpticalFrameUrl();
+      this.syncOpticalUi();
+      this.applyStageSurfaceFit();
+      return;
+    }
+    this.syncOpticalUi();
+    this.applyStageSurfaceFit();
+    void this.refreshOpticalWorkspace();
+  }
+
+  setOpticalViewMode(mode: OpticalViewMode): void {
+    if (this.opticalViewMode === mode) return;
+    this.opticalViewMode = mode;
+    this.syncOpticalUi();
+    this.applyStageSurfaceFit();
+    if (this.opticalEnabled && this.opticalDeviceId && this.opticalSelectedCameraId) {
+      const seq = ++this.opticalReqSeq;
+      void this.refreshOpticalFrameForCurrentMode(seq);
+    }
+  }
+
+  async refreshOpticalWorkspace(): Promise<void> {
+    if (!this.opticalEnabled) return;
+    const seq = ++this.opticalReqSeq;
+    this.opticalStatusCustom = null;
+    let cameras: PhysicalCameraInfo[] = [];
+    try {
+      cameras = (await this.options.onOpticalListCameras?.()) ?? [];
+    } catch (err) {
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      this.opticalCameras = [];
+      this.opticalSelectedCameraId = null;
+      this.opticalSnapshot = null;
+      this.opticalStatusCustom = t('stage.optical.error', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      this.revokeOpticalFrameUrl();
+      this.syncOpticalUi();
+      return;
+    }
+    if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+
+    this.opticalCameras = cameras;
+    if (cameras.length === 0) {
+      this.opticalSelectedCameraId = null;
+      this.opticalSnapshot = null;
+      this.revokeOpticalFrameUrl();
+      this.syncOpticalUi();
+      return;
+    }
+
+    const stillPresent = cameras.some((c) => c.camera_id === this.opticalSelectedCameraId);
+    if (!stillPresent) {
+      this.opticalSelectedCameraId = cameras[0]?.camera_id ?? null;
+    }
+    this.syncOpticalUi();
+    await this.loadSelectedCameraCalibrationAndVerify(seq);
+  }
+
+  async verifyOpticalNow(parentSeq?: number): Promise<void> {
+    if (!this.opticalEnabled) return;
+    if (!this.opticalDeviceId) {
+      this.opticalStatusCustom = t('stage.optical.needDevice');
+      this.syncOpticalUi();
+      return;
+    }
+    if (this.opticalCameras.length === 0 || !this.opticalSelectedCameraId) {
+      this.syncOpticalUi();
+      return;
+    }
+    const seq = parentSeq ?? ++this.opticalReqSeq;
+    const deviceId = this.opticalDeviceId;
+    const cameraId = this.opticalSelectedCameraId;
+    if (this.options.onOpticalSnapshot) {
+      try {
+        const snap = await this.options.onOpticalSnapshot(deviceId, {
+          cameraId,
+          compareVirtual: true,
+          displayId: this.activeDisplayId,
+        });
+        if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+        this.opticalSnapshot = snap;
+        this.opticalStatusCustom = null;
+      } catch (err) {
+        if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+        this.opticalStatusCustom = t('stage.optical.error', {
+          err: err instanceof Error ? err.message : String(err),
+        });
+        this.syncOpticalUi();
+        return;
+      }
+    }
+    await this.refreshOpticalFrameForCurrentMode(seq);
+    if (seq === this.opticalReqSeq && this.opticalEnabled) {
+      this.syncOpticalUi();
+    }
+  }
+
+  async saveOpticalCalibration(): Promise<void> {
+    const validation = this.opticalOverlay.getValidation();
+    this.syncOpticalQuadValidationUi(validation);
+    if (!validation.valid || !this.opticalDeviceId || !this.opticalSelectedCameraId) {
+      return;
+    }
+    const seq = ++this.opticalReqSeq;
+    try {
+      const res = await this.options.onOpticalSaveCalibration?.(this.opticalDeviceId, {
+        camera_id: this.opticalSelectedCameraId,
+        quad: this.opticalOverlay.getQuad(),
+      });
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      if (res?.calibration?.quad) {
+        this.opticalOverlay.setQuad(res.calibration.quad);
+      }
+      this.opticalStatusCustom = t('stage.optical.calSaved');
+      this.showToast(t('stage.optical.calSaved'), 'ok');
+      await this.verifyOpticalNow(seq);
+    } catch (err) {
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      const msg = t('stage.optical.error', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      this.opticalStatusCustom = msg;
+      this.showToast(msg, 'warn');
+      this.syncOpticalUi();
+    }
+  }
+
+  async resetOpticalCalibration(): Promise<void> {
+    if (!this.opticalDeviceId) return;
+    const seq = ++this.opticalReqSeq;
+    try {
+      await this.options.onOpticalResetCalibration?.(
+        this.opticalDeviceId,
+        this.opticalSelectedCameraId ?? undefined,
+      );
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      this.opticalOverlay.setQuad(cloneOpticalQuad(DEFAULT_OPTICAL_QUAD));
+      this.opticalSnapshot = null;
+      this.opticalStatusCustom = t('stage.optical.calReset');
+      this.showToast(t('stage.optical.calReset'), 'info');
+      await this.verifyOpticalNow(seq);
+    } catch (err) {
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      this.opticalStatusCustom = t('stage.optical.error', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      this.syncOpticalUi();
+    }
   }
 
   setShortcutsOpen(open: boolean): void {
@@ -954,10 +1476,22 @@ export class DualScreenStage {
     this.primarySurface.setDisplayPowerState(dpmsOn, brightness);
   }
 
+  setLoadingStage(stage: VideoLoadingStage): void {
+    this.primarySurface.setLoadingStage(stage);
+  }
+
+  setPhysicalDisplayHealth(health?: PhysicalDisplayHealthSnapshot | null): void {
+    this.physicalHealth = health ?? null;
+    this.syncPhysicalHealthUi();
+  }
+
   resetPrimaryDisplayPowerState(): void {
     this.primarySurface.resetDisplayPowerState();
     this.currentStreamSource = '';
     this.currentCodec = '';
+    this.physicalHealth = null;
+    this.physicalHealthOpen = false;
+    this.syncPhysicalHealthUi();
     this.syncStreamMetrics();
     this.syncTransportBadge();
   }
@@ -1123,6 +1657,9 @@ export class DualScreenStage {
     this.rippleTimers.clear();
     this.clearAllActivePointers();
     this.clearAllPointerDots();
+    ++this.opticalReqSeq;
+    this.revokeOpticalFrameUrl();
+    this.opticalOverlay.dispose();
     this.primarySurface.dispose();
     this.secondarySurface.dispose();
   }
@@ -1131,6 +1668,8 @@ export class DualScreenStage {
     this.syncLockPill();
     this.syncStreamMetrics();
     this.syncLockscreenPreviewPill();
+    this.syncPhysicalHealthUi();
+    this.syncOpticalUi();
     this.syncTransportBadge();
     this.syncPrivacyMaskButton();
     this.secondaryToggleBtn.textContent = this.secondaryVisible
@@ -1249,9 +1788,9 @@ export class DualScreenStage {
       return true;
     }
 
-    // 0) Escape ALWAYS closes the Shortcut Cheat Sheet popover when open, regardless of focus.
+    // 0) Escape ALWAYS closes popovers when open, regardless of focus.
     if (
-      this.shortcutsOpen &&
+      (this.shortcutsOpen || this.physicalHealthOpen) &&
       !event.ctrlKey &&
       !event.altKey &&
       !event.metaKey &&
@@ -1261,7 +1800,13 @@ export class DualScreenStage {
       this.handledKeyEvents.add(event);
       event.preventDefault();
       event.stopPropagation();
-      this.setShortcutsOpen(false);
+      if (this.shortcutsOpen) {
+        this.setShortcutsOpen(false);
+      }
+      if (this.physicalHealthOpen) {
+        this.physicalHealthOpen = false;
+        this.syncPhysicalHealthUi();
+      }
       return true;
     }
 
@@ -1423,14 +1968,98 @@ export class DualScreenStage {
     } else {
       delete this.streamMetricsEl.dataset['codec'];
     }
-    const baseText =
-      roundedFps > 0
-        ? `${modeLabel} | ${stats.width}x${stats.height} | ${t('stage.desktopFps', { fps: roundedFps })}`
-        : `${modeLabel} | ${stats.width}x${stats.height}`;
-    this.streamMetricsEl.textContent =
-      stats.droppedFrames > 0
-        ? `${baseText} | ${t('stage.droppedFrames', { count: stats.droppedFrames })}`
-        : baseText;
+    const resText = `${stats.width}x${stats.height}`;
+    const fpsText = roundedFps > 0 ? t('stage.desktopFps', { fps: roundedFps }) : '';
+    const dropsText =
+      stats.droppedFrames > 0 ? t('stage.droppedFrames', { count: stats.droppedFrames }) : '';
+
+    this.metricModeEl.textContent = modeLabel;
+    this.metricResEl.textContent = ` ${resText}`;
+    this.metricFpsEl.hidden = fpsText.length === 0;
+    this.metricFpsEl.textContent = fpsText ? ` ${fpsText}` : '';
+    this.metricDropsEl.hidden = dropsText.length === 0;
+    this.metricDropsEl.textContent = dropsText ? ` ${dropsText}` : '';
+    this.streamMetricsEl.title = [modeLabel, resText, fpsText, dropsText].filter(Boolean).join(' / ');
+  }
+
+  private syncPhysicalHealthUi(): void {
+    const h = this.physicalHealth;
+    const status = h?.status ?? 'unverified';
+    const layerText = t(`physicalHealth.layer.${h?.suspected_layer ?? 'none'}` as TranslationKey);
+    this.physicalHealthBtn.dataset['healthStatus'] = status;
+    this.physicalHealthBtn.dataset['stallDetected'] = h?.stall_detected ? 'true' : 'false';
+    this.physicalHealthBtn.setAttribute('aria-expanded', String(this.physicalHealthOpen));
+    this.physicalHealthBtn.textContent =
+      status === 'physical_display_stall'
+        ? t('physicalHealth.stall', { layer: layerText })
+        : status === 'degraded'
+          ? t('physicalHealth.degraded')
+          : status === 'healthy'
+            ? t('physicalHealth.healthy')
+            : t('physicalHealth.unverified');
+    const summaryReason =
+      h?.reasons && h.reasons.length > 0
+        ? h.reasons.join('; ')
+        : status === 'healthy'
+          ? t('physicalHealth.healthyHint')
+          : t('physicalHealth.unverifiedHint');
+    this.physicalHealthBtn.title = summaryReason;
+
+    this.physicalHealthPopoverEl.hidden = !this.physicalHealthOpen;
+    if (!this.physicalHealthOpen) {
+      return;
+    }
+    const head = document.createElement('div');
+    head.className = 'physical-health-popover-head';
+    const title = document.createElement('span');
+    title.textContent = t('physicalHealth.popoverTitle');
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn btn-ghost btn-xs';
+    closeBtn.textContent = 'x';
+    closeBtn.addEventListener('click', () => {
+      this.physicalHealthOpen = false;
+      this.syncPhysicalHealthUi();
+    });
+    head.append(title, closeBtn);
+
+    const meta = document.createElement('div');
+    meta.className = 'physical-health-meta';
+    meta.textContent = `${t('physicalHealth.layerLabel', { layer: layerText })} | ${t('physicalHealth.counters', {
+      dpu: h?.dpu_error_count ?? 0,
+      restart: h?.dpu_restart_count ?? 0,
+      ulps: h?.dsi_ulps_error_count ?? 0,
+      jank: h?.rs_jank_burst_count ?? 0,
+      fence: (h?.vsync_error_count ?? 0) + (h?.fence_error_count ?? 0),
+    })}`;
+
+    const reasonsList = document.createElement('ul');
+    reasonsList.className = 'physical-health-reasons';
+    for (const r of h?.reasons && h.reasons.length > 0 ? h.reasons : [summaryReason]) {
+      const li = document.createElement('li');
+      li.textContent = r;
+      reasonsList.appendChild(li);
+    }
+
+    const evBox = document.createElement('div');
+    evBox.className = 'physical-health-evidence-list';
+    evBox.textContent =
+      h?.recent_evidence && h.recent_evidence.length > 0
+        ? h.recent_evidence.join('\n')
+        : t('physicalHealth.noEvidence');
+
+    const filterBtn = document.createElement('button');
+    filterBtn.type = 'button';
+    filterBtn.className = 'btn btn-ghost btn-xs';
+    filterBtn.dataset['action'] = 'stage-filter-physical-health-logs';
+    filterBtn.textContent = t('physicalHealth.filterLogsBtn');
+    filterBtn.addEventListener('click', () => {
+      this.physicalHealthOpen = false;
+      this.syncPhysicalHealthUi();
+      this.options.onFilterPhysicalHealthLogs?.();
+    });
+
+    this.physicalHealthPopoverEl.replaceChildren(head, meta, reasonsList, evBox, filterBtn);
   }
 
   applyStageSurfaceFit(): void {
@@ -1461,9 +2090,9 @@ export class DualScreenStage {
     const fit = computeStageSurfaceFit({
       stageWidth: stageW,
       stageHeight: stageH,
-      primaryFrame: this.primarySurface.frameDimensions,
+      primaryFrame: this.primarySurface.stageFitDimensions,
       secondaryVisible: this.secondaryVisible,
-      secondaryFrame: this.secondarySurface.frameDimensions,
+      secondaryFrame: this.secondarySurface.stageFitDimensions,
       paddingHorizontal: padH,
       paddingVertical: padV,
       dualGap,
@@ -1513,6 +2142,196 @@ export class DualScreenStage {
     this.lockPillEl.title =
       this.lockReason ||
       (this.interactive ? t('stage.inputLiveTitle') : t('stage.inputLockedTitle'));
+  }
+
+  private async loadSelectedCameraCalibrationAndVerify(parentSeq?: number): Promise<void> {
+    const seq = parentSeq ?? ++this.opticalReqSeq;
+    if (!this.opticalDeviceId || !this.opticalSelectedCameraId || !this.opticalEnabled) {
+      this.syncOpticalUi();
+      return;
+    }
+    if (this.options.onOpticalGetCalibration) {
+      try {
+        const res = await this.options.onOpticalGetCalibration(
+          this.opticalDeviceId,
+          this.opticalSelectedCameraId,
+        );
+        if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+        if (res.calibrated && res.calibration?.quad) {
+          this.opticalOverlay.setQuad(res.calibration.quad);
+        } else {
+          this.opticalOverlay.setQuad(cloneOpticalQuad(DEFAULT_OPTICAL_QUAD));
+        }
+      } catch {
+        // Keep current quad if calibration read fails cleanly.
+      }
+    }
+    await this.verifyOpticalNow(seq);
+  }
+
+  private async refreshOpticalFrameForCurrentMode(seq: number): Promise<void> {
+    if (
+      !this.opticalEnabled ||
+      !this.opticalDeviceId ||
+      !this.opticalSelectedCameraId ||
+      !this.options.onOpticalFetchFrameBlob
+    ) {
+      return;
+    }
+    const wantRectified =
+      this.opticalViewMode !== 'calibrate' && Boolean(this.opticalSnapshot?.calibrated);
+    const preferredUrl = wantRectified
+      ? (this.opticalSnapshot?.rectified_image_url ?? undefined)
+      : (this.opticalSnapshot?.raw_image_url ?? undefined);
+    try {
+      const blob = await this.options.onOpticalFetchFrameBlob(this.opticalDeviceId, {
+        cameraId: this.opticalSelectedCameraId,
+        rectified: wantRectified,
+        imageUrl: preferredUrl,
+      });
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      this.setOpticalFrameBlob(blob);
+    } catch {
+      if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+      this.revokeOpticalFrameUrl();
+    }
+    this.syncOpticalUi();
+  }
+
+  private setOpticalFrameBlob(blob: Blob): void {
+    this.revokeOpticalFrameUrl();
+    const url = URL.createObjectURL(blob);
+    this.opticalFrameObjectUrl = url;
+    this.opticalRectifiedImgEl.src = url;
+    this.opticalRectifiedImgEl.hidden = false;
+    this.opticalPipImgEl.src = url;
+    this.opticalPipImgEl.hidden = false;
+    this.opticalOverlay.setImageUrl(url);
+  }
+
+  private revokeOpticalFrameUrl(): void {
+    if (this.opticalFrameObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.opticalFrameObjectUrl);
+      } catch {
+        // Ignore synthetic URL revocation failures.
+      }
+      this.opticalFrameObjectUrl = null;
+    }
+    this.opticalRectifiedImgEl.removeAttribute('src');
+    this.opticalRectifiedImgEl.hidden = true;
+    this.opticalPipImgEl.removeAttribute('src');
+    this.opticalPipImgEl.hidden = true;
+    this.opticalOverlay.setImageUrl(null);
+  }
+
+  private syncOpticalQuadValidationUi(validation: QuadValidationResult): void {
+    const canSave =
+      validation.valid && Boolean(this.opticalDeviceId) && Boolean(this.opticalSelectedCameraId);
+    this.opticalSaveCalBtn.disabled = !canSave;
+    this.opticalResetCalBtn.disabled = !this.opticalDeviceId;
+    this.opticalQuadStatusEl.classList.toggle('is-invalid', !validation.valid);
+    if (validation.valid) {
+      this.opticalQuadStatusEl.textContent = t('stage.optical.quadValid', {
+        pct: (validation.areaRatio * 100).toFixed(1),
+      });
+    } else {
+      const reasonKey: TranslationKey = `stage.optical.quadInvalid.${validation.reason}` as TranslationKey;
+      this.opticalQuadStatusEl.textContent = t(reasonKey);
+    }
+  }
+
+  private syncOpticalUi(): void {
+    this.opticalToggleBtn.textContent = t('stage.optical.toggle');
+    this.opticalToggleBtn.title = t('stage.optical.toggleTitle');
+    this.opticalToggleBtn.setAttribute('aria-pressed', String(this.opticalEnabled));
+    this.opticalToggleBtn.classList.toggle('active', this.opticalEnabled);
+
+    this.opticalToolbarPaneEl.hidden = !this.opticalEnabled;
+    this.opticalCameraLabelEl.textContent = t('stage.optical.cameraLabel');
+    this.opticalRefreshCamerasBtn.textContent = t('stage.optical.refreshCameras');
+    this.opticalModeSideBtn.textContent = t('stage.optical.mode.sideBySide');
+    this.opticalModePipBtn.textContent = t('stage.optical.mode.pip');
+    this.opticalModeCalBtn.textContent = t('stage.optical.mode.calibrate');
+    this.opticalVerifyBtn.textContent = t('stage.optical.verifyNow');
+    this.opticalSideTitleEl.textContent = t('stage.optical.sideTitle');
+    this.opticalPipTitleEl.textContent = t('stage.optical.pipTitle');
+    this.opticalSaveCalBtn.textContent = t('stage.optical.saveCal');
+    this.opticalResetCalBtn.textContent = t('stage.optical.resetCal');
+    this.opticalRectifiedImgEl.alt = t('stage.optical.rawAlt');
+    this.opticalPipImgEl.alt = t('stage.optical.rawAlt');
+    this.opticalOverlay.setEmptyText(t('stage.optical.noPreview'));
+    this.opticalEmptyNoticeEl.textContent = t('stage.optical.emptyNotice');
+
+    this.opticalModeSideBtn.classList.toggle('active', this.opticalViewMode === 'side-by-side');
+    this.opticalModeSideBtn.setAttribute('aria-pressed', String(this.opticalViewMode === 'side-by-side'));
+    this.opticalModePipBtn.classList.toggle('active', this.opticalViewMode === 'pip');
+    this.opticalModePipBtn.setAttribute('aria-pressed', String(this.opticalViewMode === 'pip'));
+    this.opticalModeCalBtn.classList.toggle('active', this.opticalViewMode === 'calibrate');
+    this.opticalModeCalBtn.setAttribute('aria-pressed', String(this.opticalViewMode === 'calibrate'));
+
+    const existingValues = Array.from(this.opticalCameraSelectEl.options).map((o) => o.value);
+    const desiredValues = this.opticalCameras.map((c) => c.camera_id);
+    if (
+      existingValues.length !== desiredValues.length ||
+      existingValues.some((v, idx) => v !== desiredValues[idx])
+    ) {
+      this.opticalCameraSelectEl.replaceChildren();
+      for (const cam of this.opticalCameras) {
+        const opt = document.createElement('option');
+        opt.value = cam.camera_id;
+        opt.textContent = `${cam.name} (${cam.camera_id})`;
+        this.opticalCameraSelectEl.appendChild(opt);
+      }
+    }
+    if (this.opticalSelectedCameraId) {
+      this.opticalCameraSelectEl.value = this.opticalSelectedCameraId;
+    }
+
+    const noCameras = this.opticalEnabled && this.opticalCameras.length === 0;
+    this.opticalEmptyNoticeEl.hidden = !noCameras;
+    this.opticalCameraSelectEl.disabled = this.opticalCameras.length === 0;
+    this.opticalVerifyBtn.disabled = !this.opticalDeviceId || this.opticalCameras.length === 0;
+
+    const showSide =
+      this.opticalEnabled &&
+      (this.opticalViewMode === 'side-by-side' || this.opticalViewMode === 'calibrate');
+    const showPip = this.opticalEnabled && this.opticalViewMode === 'pip';
+    const isCal = this.opticalEnabled && this.opticalViewMode === 'calibrate';
+
+    this.opticalSidePaneEl.hidden = !showSide;
+    this.opticalPipCardEl.hidden = !showPip;
+    this.opticalOverlay.element.hidden = !isCal;
+    this.opticalCalControlsEl.hidden = !isCal;
+
+    const hasImg = this.opticalFrameObjectUrl !== null;
+    this.opticalRectifiedImgEl.hidden = isCal || !hasImg;
+    this.opticalSideEmptyEl.hidden = isCal || hasImg;
+    this.opticalSideEmptyEl.textContent = noCameras
+      ? t('stage.optical.emptyNotice')
+      : t('stage.optical.noPreview');
+    this.opticalPipImgEl.hidden = !hasImg;
+    this.opticalPipEmptyEl.hidden = hasImg;
+    this.opticalPipEmptyEl.textContent = noCameras
+      ? t('stage.optical.emptyNotice')
+      : t('stage.optical.noPreview');
+
+    const verdict = this.opticalSnapshot?.verdict ?? 'uncalibrated';
+    const meta = resolveOpticalVerdictMeta(verdict);
+    this.opticalVerdictEl.className = meta.badgeClass;
+    this.opticalVerdictEl.dataset['opticalVerdict'] = verdict;
+    this.opticalVerdictEl.textContent = t(meta.labelKey);
+    this.opticalPipVerdictEl.className = meta.badgeClass;
+    this.opticalPipVerdictEl.dataset['opticalVerdict'] = verdict;
+    this.opticalPipVerdictEl.textContent = t(meta.labelKey);
+
+    const metricsText = formatOpticalMetricsText(this.opticalSnapshot?.metrics);
+    this.opticalMetricsEl.textContent = metricsText;
+    this.opticalPipMetricsEl.textContent = metricsText;
+    this.opticalStatusEl.textContent =
+      this.opticalStatusCustom ?? this.opticalSnapshot?.reason ?? '';
+
+    this.syncOpticalQuadValidationUi(validateOpticalQuad(this.opticalOverlay.getQuad()));
   }
 
   private async handleAudioToggleClick(): Promise<void> {
