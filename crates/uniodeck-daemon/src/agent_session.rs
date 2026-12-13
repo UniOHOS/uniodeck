@@ -208,6 +208,7 @@ impl HostTofuStore {
 /// Outbound command queued for the active device-agent transport task.
 pub enum AgentOutboundCmd {
     MuxFrame(MuxFrame),
+    TriggerIdrWarmup(u8),
     ControlRpc {
         request_id: u32,
         envelope: ControlEnvelope,
@@ -254,7 +255,53 @@ pub struct AgentSessionHandle {
     task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+fn build_stream_control_envelope(
+    req_id: u32,
+    primary: bool,
+    secondary: bool,
+    audio: bool,
+    target_fps: u32,
+    allow_human_lockscreen_preview: bool,
+) -> ControlEnvelope {
+    let clamped_pri = target_fps.clamp(1, 120);
+    let max_br_pri = if clamped_pri >= 90 { 16_000 } else { 8_000 };
+    ControlEnvelope::stream_control(
+        req_id,
+        StreamControl {
+            enable_video_primary: Some(primary),
+            enable_video_secondary: Some(secondary),
+            enable_audio: Some(audio),
+            target_fps_primary: Some(clamped_pri),
+            max_bitrate_kbps_primary: Some(max_br_pri),
+            target_fps_secondary: Some(clamped_pri.clamp(1, 60)),
+            max_bitrate_kbps_secondary: Some(4_000),
+            preferred_video_codec: None,
+            preferred_audio_codec: None,
+            allow_human_lockscreen_preview: Some(allow_human_lockscreen_preview),
+        },
+    )
+}
+
 impl AgentSessionHandle {
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> (Arc<Self>, mpsc::Receiver<AgentOutboundCmd>) {
+        let (tx, rx) = mpsc::channel(64);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let handle = Arc::new(Self {
+            tx,
+            link_kind: Mutex::new(AgentLinkKind::UsbUds),
+            connected: AtomicBool::new(true),
+            bridge_2b_ready: AtomicBool::new(false),
+            dev_tap_ready: AtomicBool::new(false),
+            h264_stream_active: AtomicBool::new(false),
+            next_req_id: AtomicU32::new(100),
+            last_pts_us: AtomicU64::new(0),
+            shutdown_tx,
+            task_handle: Mutex::new(None),
+        });
+        (handle, rx)
+    }
+
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
@@ -313,20 +360,13 @@ impl AgentSessionHandle {
             return false;
         }
         let req_id = self.alloc_req_id();
-        let env = ControlEnvelope::stream_control(
+        let env = build_stream_control_envelope(
             req_id,
-            StreamControl {
-                enable_video_primary: Some(primary),
-                enable_video_secondary: Some(secondary),
-                enable_audio: Some(audio),
-                target_fps_primary: Some(target_fps.clamp(1, 120)),
-                max_bitrate_kbps_primary: Some(8_000),
-                target_fps_secondary: Some(target_fps.clamp(1, 60)),
-                max_bitrate_kbps_secondary: Some(4_000),
-                preferred_video_codec: None,
-                preferred_audio_codec: None,
-                allow_human_lockscreen_preview: Some(allow_human_lockscreen_preview),
-            },
+            primary,
+            secondary,
+            audio,
+            target_fps,
+            allow_human_lockscreen_preview,
         );
         let Ok(frame) = env.to_mux_frame(now_epoch_ms().saturating_mul(1000)) else {
             return false;
@@ -345,6 +385,16 @@ impl AgentSessionHandle {
             return false;
         };
         self.tx.try_send(AgentOutboundCmd::MuxFrame(frame)).is_ok()
+    }
+
+    /// Requests an immediate IDR keyframe and throttled startup retries until primary frames flow.
+    pub fn trigger_idr_warmup(&self, display_id: u8) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        self.tx
+            .try_send(AgentOutboundCmd::TriggerIdrWarmup(display_id))
+            .is_ok()
     }
 
     /// Commits UTF-8 text via Tier 2B HelperBridge when connected.
@@ -1159,28 +1209,21 @@ async fn run_connected_session(
     let allow_preview = dev.stream_hub.allow_human_lockscreen_preview();
     let target_fps = dev.target_stream_fps();
     if v_pri || v_sec || v_aud {
-        let sc = ControlEnvelope::stream_control(
-            3,
-            StreamControl {
-                enable_video_primary: Some(v_pri),
-                enable_video_secondary: Some(v_sec),
-                enable_audio: Some(v_aud),
-                target_fps_primary: Some(target_fps),
-                max_bitrate_kbps_primary: Some(8_000),
-                target_fps_secondary: Some(target_fps.clamp(1, 60)),
-                max_bitrate_kbps_secondary: Some(4_000),
-                preferred_video_codec: None,
-                preferred_audio_codec: None,
-                allow_human_lockscreen_preview: Some(allow_preview),
-            },
-        );
+        let sc = build_stream_control_envelope(3, v_pri, v_sec, v_aud, target_fps, allow_preview);
         if let Ok(scf) = sc.to_mux_frame(now_us) {
             let _ = link.send_mux_frame(&scf).await;
         }
-        if is_resume && let Ok(idr) = ControlEnvelope::request_idr(4, 0).to_mux_frame(now_us) {
+        if v_pri && let Ok(idr) = ControlEnvelope::request_idr(4, 0).to_mux_frame(now_us) {
             let _ = link.send_mux_frame(&idr).await;
         }
     }
+
+    let mut warmup_remaining: u8 = if v_pri { 6 } else { 0 };
+    let mut warmup_display_id: u8 = 0;
+    let mut warmup_baseline_frames = dev.inbound_primary_video_frames();
+    let mut warmup_tick = tokio::time::interval(Duration::from_millis(400));
+    warmup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    warmup_tick.reset();
 
     let mut rx_buf = BytesMut::with_capacity(64 * 1024);
     let mut ping_seq: u64 = 1;
@@ -1204,6 +1247,24 @@ async fn run_connected_session(
                 if *local_shutdown_rx.borrow() {
                     graceful_shutdown = true;
                     break;
+                }
+            }
+            _ = warmup_tick.tick(), if warmup_remaining > 0 => {
+                if warmup_display_id == 0
+                    && dev.inbound_primary_video_frames() > warmup_baseline_frames
+                {
+                    warmup_remaining = 0;
+                } else {
+                    warmup_remaining = warmup_remaining.saturating_sub(1);
+                    let idr = ControlEnvelope::request_idr(
+                        handle.alloc_req_id(),
+                        u32::from(warmup_display_id),
+                    );
+                    if let Ok(frame) = idr.to_mux_frame(now_epoch_ms().saturating_mul(1000))
+                        && link.send_mux_frame(&frame).await.is_err()
+                    {
+                        break;
+                    }
                 }
             }
             _ = hb_tick.tick() => {
@@ -1235,6 +1296,21 @@ async fn run_connected_session(
                         if link.send_mux_frame(&frame).await.is_err() {
                             break;
                         }
+                    }
+                    AgentOutboundCmd::TriggerIdrWarmup(display_id) => {
+                        let idr = ControlEnvelope::request_idr(
+                            handle.alloc_req_id(),
+                            u32::from(display_id),
+                        );
+                        if let Ok(frame) = idr.to_mux_frame(now_epoch_ms().saturating_mul(1000))
+                            && link.send_mux_frame(&frame).await.is_err()
+                        {
+                            break;
+                        }
+                        warmup_display_id = display_id;
+                        warmup_baseline_frames = dev.inbound_primary_video_frames();
+                        warmup_remaining = 6;
+                        warmup_tick.reset();
                     }
                     AgentOutboundCmd::ControlRpc { request_id, envelope, reply_tx } => {
                         pending_rpcs.insert(request_id, reply_tx);
@@ -1314,7 +1390,13 @@ async fn run_connected_session(
     dev.live_mse_muxer.lock().reset();
     dev.human_preview_mse_muxer.lock().reset();
     dev.reset_all_video_bridges();
+    dev.reset_live_capabilities_on_disconnect();
     dev.set_active_transport("hdc_shell", false);
+    let summary = manager.summarize_device(dev);
+    dev.broadcast_json(&serde_json::json!({
+        "type": "device_status",
+        "device": summary,
+    }));
     graceful_shutdown
 }
 
@@ -1484,6 +1566,9 @@ fn handle_inbound_agent_frame(
             } else {
                 0
             };
+            if display_id == 0 && !is_blank && !frame.payload.is_empty() {
+                dev.record_inbound_primary_video_frame();
+            }
             ingest_live_video_frame(dev, display_id, frame, is_still_image);
         }
         ChannelId::Audio => {

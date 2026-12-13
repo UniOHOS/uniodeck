@@ -45,6 +45,7 @@ const MAX_PENDING_PTS: usize = 64;
 const MAX_STDOUT_JPEG_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_Y4M_HEADER_LINE_BYTES: u64 = 4096;
 const RESPAWN_BACKOFF_MS: u64 = 1_500;
+const NEED_IDR_THROTTLE_MS: u64 = 250;
 
 /// FourCC magic prefix (`b"YU12"`) for raw planar I420 payloads carried inside `MuxFrame`.
 pub const YU12_MAGIC: [u8; 4] = *b"YU12";
@@ -69,6 +70,9 @@ pub enum BridgeOutputFormat {
 /// Callback invoked for each decoded frame produced by the bridge worker.
 pub type FrameCallback = Arc<dyn Fn(ChannelId, u64, Vec<u8>, Option<String>) + Send + Sync>;
 
+/// Throttled callback invoked when P-frames are dropped while awaiting an H.264 IDR keyframe.
+pub type NeedIdrCallback = Arc<dyn Fn(ChannelId) + Send + Sync>;
+
 struct WorkerTeardown {
     stop_tx: Option<watch::Sender<bool>>,
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -91,6 +95,7 @@ struct BridgeInner {
     worker_running: bool,
     generation: u64,
     last_spawn_fail_ms: u64,
+    last_need_idr_ms: u64,
     stop_tx: Option<watch::Sender<bool>>,
     worker_handle: Option<tokio::task::JoinHandle<()>>,
     child_pid: Option<u32>,
@@ -108,6 +113,7 @@ impl Default for BridgeInner {
             worker_running: false,
             generation: 0,
             last_spawn_fail_ms: 0,
+            last_need_idr_ms: 0,
             stop_tx: None,
             worker_handle: None,
             child_pid: None,
@@ -121,6 +127,7 @@ pub struct H264ToMjpegBridge {
     state: Arc<Mutex<BridgeInner>>,
     notify: Arc<Notify>,
     on_frame: FrameCallback,
+    on_need_idr: Option<NeedIdrCallback>,
 }
 
 impl H264ToMjpegBridge {
@@ -139,7 +146,25 @@ impl H264ToMjpegBridge {
             state: Arc::new(Mutex::new(BridgeInner::default())),
             notify: Arc::new(Notify::new()),
             on_frame,
+            on_need_idr: None,
         }
+    }
+
+    /// Attaches a throttled callback fired when non-IDR frames are dropped while awaiting IDR.
+    #[must_use]
+    pub fn with_need_idr_callback(mut self, on_need_idr: NeedIdrCallback) -> Self {
+        self.on_need_idr = Some(on_need_idr);
+        self
+    }
+
+    fn claim_need_idr_slot(&self, guard: &mut BridgeInner) -> Option<NeedIdrCallback> {
+        let cb = self.on_need_idr.as_ref()?;
+        let now_ms = now_epoch_ms();
+        if now_ms.saturating_sub(guard.last_need_idr_ms) < NEED_IDR_THROTTLE_MS {
+            return None;
+        }
+        guard.last_need_idr_ms = now_ms;
+        Some(Arc::clone(cb))
     }
 
     /// Returns the configured output format of this bridge.
@@ -178,6 +203,7 @@ impl H264ToMjpegBridge {
 
         let mut should_notify = false;
         let mut stale_worker: Option<WorkerTeardown> = None;
+        let mut need_idr_cb: Option<NeedIdrCallback> = None;
         {
             let mut guard = self.state.lock();
             if let Some(sps) = parsed.sps {
@@ -221,9 +247,13 @@ impl H264ToMjpegBridge {
 
             if !guard.worker_running {
                 if !is_idr {
+                    let cb = self.claim_need_idr_slot(&mut guard);
                     drop(guard);
                     if let Some(teardown) = stale_worker {
                         teardown_worker(teardown, &self.notify);
+                    }
+                    if let Some(cb) = cb {
+                        cb(channel);
                     }
                     return;
                 }
@@ -231,6 +261,7 @@ impl H264ToMjpegBridge {
                 if stale_worker.is_none()
                     && now_ms.saturating_sub(guard.last_spawn_fail_ms) < RESPAWN_BACKOFF_MS
                 {
+                    drop(guard);
                     return;
                 }
                 let have_sps = parsed.has_sps_in_packet || guard.cached_sps.is_some();
@@ -271,9 +302,13 @@ impl H264ToMjpegBridge {
             }
 
             if guard.awaiting_idr && !is_idr {
+                let cb = self.claim_need_idr_slot(&mut guard);
                 drop(guard);
                 if let Some(teardown) = stale_worker {
                     teardown_worker(teardown, &self.notify);
+                }
+                if let Some(cb) = cb {
+                    cb(channel);
                 }
                 return;
             }
@@ -313,8 +348,9 @@ impl H264ToMjpegBridge {
                 should_notify = true;
             } else if guard.queue.len() >= MAX_PENDING_INPUTS {
                 // Drop remaining P-frames of the current GOP until next IDR so ffmpeg never
-                // renders corrupted partial-GOP macroblocks.
+                // renders corrupted partial-GOP macroblocks, and request a fresh IDR immediately.
                 guard.awaiting_idr = true;
+                need_idr_cb = self.claim_need_idr_slot(&mut guard);
             } else {
                 guard.queue.push_back(BridgeInput {
                     channel,
@@ -327,6 +363,9 @@ impl H264ToMjpegBridge {
 
         if let Some(teardown) = stale_worker {
             teardown_worker(teardown, &self.notify);
+        }
+        if let Some(cb) = need_idr_cb {
+            cb(channel);
         }
         if should_notify {
             self.notify.notify_one();
@@ -341,6 +380,7 @@ impl H264ToMjpegBridge {
             guard.generation = guard.generation.wrapping_add(1);
             guard.worker_running = false;
             guard.awaiting_idr = true;
+            guard.last_need_idr_ms = 0;
             guard.queue.clear();
             guard.cached_sps = None;
             guard.cached_pps = None;
@@ -519,13 +559,15 @@ async fn run_ffmpeg_bridge_worker(
         tokio::spawn(async move {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 512];
-            while buf.len() < 2048 {
+            loop {
                 match stderr.read(&mut tmp).await {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
+                    Ok(n) if buf.len() < 2048 => {
                         let keep = n.min(2048 - buf.len());
                         buf.extend_from_slice(&tmp[..keep]);
                     }
+                    // Drain remaining bytes so ffmpeg never blocks on a full stderr pipe.
+                    Ok(_) => {}
                 }
             }
             String::from_utf8_lossy(&buf).trim().to_owned()
@@ -1317,6 +1359,63 @@ mod tests {
             dims.lock().contains(&(640, 320, 0x0000)),
             "expected landscape 640x320 BT.601 YU12 frame after SPS rotation"
         );
+
+        bridge.reset();
+        assert!(!bridge.has_state());
+    }
+
+    #[tokio::test]
+    async fn backpressure_awaiting_idr_triggers_throttled_need_idr_and_recovers_on_idr() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let idr_calls = Arc::new(AtomicUsize::new(0));
+        let last_ch = Arc::new(Mutex::new(None));
+        let idr_calls_cb = Arc::clone(&idr_calls);
+        let last_ch_cb = Arc::clone(&last_ch);
+
+        let bridge = H264ToMjpegBridge::new_with_format(
+            BridgeOutputFormat::Yuv420p,
+            Arc::new(|_ch, _pts, _bytes, _mime| {}),
+        )
+        .with_need_idr_callback(Arc::new(move |ch| {
+            idr_calls_cb.fetch_add(1, Ordering::Relaxed);
+            *last_ch_cb.lock() = Some(ch);
+        }));
+
+        {
+            let mut guard = bridge.state.lock();
+            guard.worker_running = true;
+            guard.awaiting_idr = false;
+            guard.cached_sps = Some(vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1F]);
+            guard.cached_pps = Some(vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB]);
+            for i in 0..MAX_PENDING_INPUTS {
+                guard.queue.push_back(BridgeInput {
+                    channel: ChannelId::VideoPrimary,
+                    pts_us: (i as u64) * 8_333,
+                    data: vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24],
+                });
+            }
+        }
+
+        // First P-frame after queue saturation enters awaiting_idr and fires on_need_idr.
+        let p_slice = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24];
+        bridge.feed_annexb(ChannelId::VideoPrimary, 300_000, &p_slice, false, None);
+        assert!(bridge.state.lock().awaiting_idr);
+        assert_eq!(idr_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(*last_ch.lock(), Some(ChannelId::VideoPrimary));
+
+        // Subsequent P-frame dropped immediately within 250ms throttle without spamming RequestIdr.
+        bridge.feed_annexb(ChannelId::VideoPrimary, 308_333, &p_slice, false, None);
+        assert_eq!(idr_calls.load(Ordering::Relaxed), 1);
+
+        // Fresh IDR clears awaiting_idr and replaces stale queued frames.
+        let idr_slice = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        bridge.feed_annexb(ChannelId::VideoPrimary, 316_666, &idr_slice, true, None);
+        {
+            let guard = bridge.state.lock();
+            assert!(!guard.awaiting_idr);
+            assert_eq!(guard.queue.len(), 1);
+        }
 
         bridge.reset();
         assert!(!bridge.has_state());

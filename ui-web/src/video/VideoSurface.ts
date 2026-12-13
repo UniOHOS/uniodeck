@@ -61,6 +61,7 @@ export interface VideoSurfaceStats {
   frameHeight: number;
   fps: number;
   decodedFrames: number;
+  droppedFrames: number;
   privacyBlanked: boolean;
   privacyReason: string;
   lockscreenPreviewActive: boolean;
@@ -253,6 +254,7 @@ export class VideoSurface {
   private frameHeight: number;
   private hasExplicitLogicalResolution = false;
   private decodedFrames = 0;
+  private droppedFrames = 0;
   private fps = 0;
   private fpsWindowStart: number | null = null;
   private fpsWindowFrames = 0;
@@ -510,9 +512,17 @@ export class VideoSurface {
       frameHeight: this.frameHeight,
       fps: this.fps,
       decodedFrames: this.decodedFrames,
+      droppedFrames: this.droppedFrames,
       privacyBlanked: this.isPrivacyBlanked,
       privacyReason: this.privacyReason,
       lockscreenPreviewActive: this.isLockscreenPreviewActive,
+    };
+  }
+
+  get frameDimensions(): { width: number; height: number } {
+    return {
+      width: this.frameWidth > 0 ? this.frameWidth : this.logicalWidth,
+      height: this.frameHeight > 0 ? this.frameHeight : this.logicalHeight,
     };
   }
 
@@ -624,6 +634,9 @@ export class VideoSurface {
             this.hasCanvasStillFrame = true;
             this.recordRenderedFrame(w, h);
           },
+          onFrameDropped: (delta: number) => {
+            this.recordDroppedFrames(delta);
+          },
           onError: () => {
             this.fallbackToNextDecoder();
           },
@@ -684,6 +697,9 @@ export class VideoSurface {
             return;
           }
           this.recordRenderedFrame(w, h);
+        },
+        onFrameDropped: (delta: number) => {
+          this.recordDroppedFrames(delta);
         },
         onError: () => {
           this.fallbackToNextDecoder();
@@ -868,8 +884,18 @@ export class VideoSurface {
     this.hasCanvasStillFrame = false;
     this.canvasStillPending = false;
     this.fmp4VisualReady = false;
+    this.droppedFrames = 0;
     this.fpsWindowStart = null;
     this.fpsWindowFrames = 0;
+  }
+
+  private recordDroppedFrames(delta: number): void {
+    if (!Number.isFinite(delta) || delta <= 0) {
+      return;
+    }
+    this.droppedFrames += Math.trunc(delta);
+    this.syncHudMetrics();
+    this.options.onStatsChange?.(this.getStats());
   }
 
   private disposePendingStillDecoder(): void {
@@ -1057,6 +1083,8 @@ export class VideoSurface {
   private recordRenderedFrame(width: number, height: number): void {
     this.decodedFrames += 1;
     if (width > 0 && height > 0) {
+      const prevFrameW = this.frameWidth;
+      const prevFrameH = this.frameHeight;
       this.frameWidth = width;
       this.frameHeight = height;
       this.canvasElement.style.aspectRatio = `${width} / ${height}`;
@@ -1090,7 +1118,12 @@ export class VideoSurface {
         }
       }
 
-      if (this.logicalWidth !== prevLogicalW || this.logicalHeight !== prevLogicalH) {
+      if (
+        this.logicalWidth !== prevLogicalW ||
+        this.logicalHeight !== prevLogicalH ||
+        width !== prevFrameW ||
+        height !== prevFrameH
+      ) {
         this.options.onResolutionChange?.(this.logicalWidth, this.logicalHeight);
       }
     }

@@ -904,7 +904,10 @@ export function decodeMuxFrame(raw: ArrayBuffer | Uint8Array): MuxFrame {
   }
 
   const ptsUs = view.getBigUint64(8, true);
-  const payload = bytes.slice(MUX_HEADER_LEN);
+  const payload =
+    raw instanceof ArrayBuffer
+      ? new Uint8Array(raw, MUX_HEADER_LEN, payloadLen)
+      : bytes.slice(MUX_HEADER_LEN);
   return {
     channelId,
     flags,

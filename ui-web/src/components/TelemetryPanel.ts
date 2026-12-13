@@ -32,6 +32,7 @@ export class TelemetryPanel {
   private latest: TelemetrySnapshot | null = null;
   private clientPrimaryFps = 0;
   private clientSecondaryFps = 0;
+  private clientDroppedFrames = 0;
   private secondarySupported = false;
 
   constructor() {
@@ -123,11 +124,32 @@ export class TelemetryPanel {
     }
   }
 
+  setClientRenderStats(stats: { renderFps?: number; clientDroppedFrames: number }): void {
+    const nextDrops =
+      Number.isFinite(stats.clientDroppedFrames) && stats.clientDroppedFrames >= 0
+        ? Math.trunc(stats.clientDroppedFrames)
+        : 0;
+    const dropsChanged = nextDrops !== this.clientDroppedFrames;
+    this.clientDroppedFrames = nextDrops;
+    if (
+      typeof stats.renderFps === 'number' &&
+      Number.isFinite(stats.renderFps) &&
+      stats.renderFps >= 0
+    ) {
+      this.clientPrimaryFps = Math.round(stats.renderFps * 10) / 10;
+      this.renderFpsCard();
+    }
+    if (dropsChanged) {
+      this.renderDroppedCard();
+    }
+  }
+
   clearSnapshot(): void {
     this.latest = null;
     this.batteryCard.valueEl.textContent = '--%';
     this.pdCard.valueEl.textContent = '-- W';
     this.thermalCard.valueEl.textContent = '--.- °C';
+    this.clientDroppedFrames = 0;
     this.droppedCard.valueEl.textContent = '0';
     this.resetClientFps();
     this.applyLocale();
@@ -136,11 +158,13 @@ export class TelemetryPanel {
   resetClientFps(): void {
     this.clientPrimaryFps = 0;
     this.clientSecondaryFps = 0;
+    this.clientDroppedFrames = 0;
     this.fpsHistory = [];
     if (this.latest) {
       this.renderSnapshot(this.latest);
     } else {
       this.renderFpsCard();
+      this.renderDroppedCard();
     }
     this.drawSparkline();
   }
@@ -176,7 +200,19 @@ export class TelemetryPanel {
         ? t('telemetry.displayInitVal')
         : t('telemetry.displayOff');
       this.displayCard.subEl.textContent = t('telemetry.displayInitSub');
+      this.renderDroppedCard();
+    }
+  }
+
+  private renderDroppedCard(): void {
+    const serverDrops = this.latest?.dropped_frames_total ?? 0;
+    const totalDrops = serverDrops + this.clientDroppedFrames;
+    this.droppedCard.valueEl.textContent = String(totalDrops);
+    if (!this.latest && totalDrops === 0) {
       this.droppedCard.subEl.textContent = t('telemetry.droppedInitSub');
+    } else {
+      this.droppedCard.subEl.textContent =
+        totalDrops > 0 ? t('telemetry.droppedSome') : t('telemetry.droppedZero');
     }
   }
 
@@ -248,9 +284,7 @@ export class TelemetryPanel {
       pct: briPct,
     });
 
-    this.droppedCard.valueEl.textContent = String(snapshot.dropped_frames_total);
-    this.droppedCard.subEl.textContent =
-      snapshot.dropped_frames_total > 0 ? t('telemetry.droppedSome') : t('telemetry.droppedZero');
+    this.renderDroppedCard();
   }
 
   private pushFpsSample(fps: number): void {

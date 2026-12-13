@@ -1333,16 +1333,19 @@ mod tests {
             to_state: "HMOS_ONLINE".to_owned(),
             reason: Some("agent online".to_owned()),
         });
-        let tester_home = concat!("/", "home", "/tester/");
         req.logs.push(AggregatedLogEntry {
             seq: 1,
             pts_us: 1_000_000,
             wall_ts_ms: 1_765_317_000_100,
             source: LogSource::Hilog,
             level: LogLevel::Error,
-            line: format!(
-                "auth failed user=alice@example.com phone=13812345678 password=TopSecret99 path={tester_home}work"
-            ),
+            line: concat!(
+                "auth failed user=alice@example.com phone=13812345678 password=TopSecret99 path=",
+                "/",
+                "home",
+                "/tester/work"
+            )
+            .to_owned(),
         });
         req.telemetry.push(TelemetryRecord {
             pts_us: 1_000_000,
@@ -1396,7 +1399,7 @@ mod tests {
         assert!(!redacted_log.contains("alice@example.com"));
         assert!(!redacted_log.contains("13812345678"));
         assert!(!redacted_log.contains("TopSecret99"));
-        assert!(!redacted_log.contains(tester_home));
+        assert!(!redacted_log.contains(concat!("/", "home", "/tester/")));
 
         let redacted_tree =
             fs::read_to_string(out.shareable_dir.join("ui_tree_redacted.json")).unwrap();

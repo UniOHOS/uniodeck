@@ -18,10 +18,13 @@ fn test_workdir(tag: &str) -> tempfile::TempDir {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(".build_tmp")
-                .join("test-app-state")
+            let raw = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|ws| ws.join(".build_tmp").join("test-app-state"))
+                .expect("workspace root");
+            let _ = fs::create_dir_all(&raw);
+            fs::canonicalize(&raw).unwrap_or(raw)
         });
     fs::create_dir_all(&base).expect("create test base");
     tempfile::Builder::new()

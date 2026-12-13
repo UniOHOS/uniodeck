@@ -362,9 +362,10 @@ impl ViewerSubscriptionGuard {
             || device.is_h264_stream_active()
         {
             device.stream_hub.request_idr();
-            if let Some(agent) = device.agent_session() {
-                let _ = agent.request_idr(0);
-            }
+        }
+        let (wants_pri, _, _) = device.viewer_stream_requirements();
+        if wants_pri && let Some(agent) = device.agent_session() {
+            let _ = agent.trigger_idr_warmup(0);
         }
         Self {
             device,

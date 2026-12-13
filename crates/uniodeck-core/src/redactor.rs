@@ -2955,9 +2955,9 @@ mod tests {
         );
         let pem_begin = format!("-----BEGIN RSA {}ATE KEY-----", "PRIV");
         let pem_end = format!("-----END RSA {}ATE KEY-----", "PRIV");
-        let linux_home = concat!("/", "home", "/developer/");
-        let mac_home = concat!("/", "Users", "/jdoe/");
 
+        let host_path = concat!("/", "home", "/developer/work/project.log");
+        let mac_path = concat!("/", "Users", "/jdoe/file.txt");
         let sample = format!(
             "line1 {imei_val} {imsi_val} {iccid_val}\n\
              {sn_key}={sn_val} udid=dead1234cafe5678 phone=13812345678\n\
@@ -2966,7 +2966,7 @@ mod tests {
              loc=39.904200,116.407396 Bearer {jwt_val}\n\
              Set-Cookie: sid=abc987654; HttpOnly\n\
              {pem_begin}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n{pem_end}\n\
-             host={linux_home}work/project.log mac_home={mac_home}file.txt\n"
+             host={host_path} mac_home={mac_path}\n"
         );
 
         let (clean, stats) = redactor.redact_str(&sample);
@@ -2989,8 +2989,8 @@ mod tests {
         assert!(!clean.contains(&jwt_val));
         assert!(!clean.contains("abc987654"));
         assert!(!clean.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"));
-        assert!(!clean.contains(linux_home));
-        assert!(!clean.contains(mac_home));
+        assert!(!clean.contains(concat!("/", "home", "/developer/")));
+        assert!(!clean.contains(concat!("/", "Users", "/jdoe/")));
 
         for &cat in RedactionCategory::ALL {
             assert!(

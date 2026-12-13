@@ -38,8 +38,8 @@ export class InputBarUtf8 {
   private readonly unsubscribeLocale: () => void;
 
   private interactive = true;
-  private utf8Available = true;
-  private clipboardAvailable = true;
+  private utf8Available = false;
+  private clipboardAvailable = false;
   private busy = false;
   private feedbackState: FeedbackState = { kind: 'default' };
 
@@ -143,8 +143,8 @@ export class InputBarUtf8 {
 
   setCapabilities(manifest?: CapabilityManifest): void {
     if (!manifest) {
-      this.utf8Available = true;
-      this.clipboardAvailable = true;
+      this.utf8Available = false;
+      this.clipboardAvailable = false;
     } else {
       this.utf8Available = Boolean(manifest.utf8_ime);
       this.clipboardAvailable = Boolean(manifest.clipboard_bidi);
