@@ -12,6 +12,9 @@
 <p align="center">
   <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck Six-Layer Unidirectional Architecture" />
 </p>
+<p align="center">
+  <a href="./docs/assets/uniodeck-architecture.svg">View full-size vector architecture diagram (<code>docs/assets/uniodeck-architecture.svg</code>)</a>
+</p>
 
 UnioDeck is a pure-source, cross-platform host workbench designed for HarmonyOS NEXT and OpenHarmony system bring-up, kernel/driver diagnostics, and deterministic regression verification across **Fastboot**, **Stage-1 early serial**, **Recovery**, and **running OS** stages. Governed by a single loopback daemon (`uniodeckd` bound strictly to `127.0.0.1`), it delivers an identical human UI across a standalone **Tauri v2 desktop app** (`uniodeck-desktop`) and **browser workbench** (`uniodeck ui`), alongside a **lean 13-tool MCP server** (`uniodeck-mcp`), a **13-command CLI** (`uniodeck`), and a **Python/YAML regression SDK**.
 
@@ -24,9 +27,9 @@ UnioDeck is a pure-source, cross-platform host workbench designed for HarmonyOS 
 | Capability | Engineering Design & Guarantees |
 | :--- | :--- |
 | **Dual-Profile Isolation Safety** | Strictly separates **`offline-simulation-v2`** (`--offline-workbench` / `--sim-device`) from **`live-dev-v2`** (`--live-dev`) via `/api/v1/health`. Bare no-flag `uniodeckd` invocation fails closed and refuses startup. |
-| **High-FPS Polymorphic Mirroring** | Fixed 16-byte little-endian priority multiplexer (`Ch0..Ch6`, `CH_CONTROL > CH_INPUT > CH_TELEMETRY > CH_AUDIO > CH_VIDEO_* > CH_LOGS`), USB `hdc fport` (`SO_PEERCRED` `uid 0/2000`) with `Noise_IK_25519_ChaChaPoly_BLAKE2b` Wi-Fi hot-failover, source-level `FLAG_PRIVACY_BLANK` zero-pixel blanking, and polymorphic `<VideoSurface>` (WebCodecs / WebGL2 YUV / MSE fMP4 / MJPEG). |
+| **High-FPS (Up to 120Hz) Polymorphic Mirroring** | Fixed 16-byte little-endian priority multiplexer (`Ch0..Ch6`, `CH_CONTROL > CH_INPUT > CH_TELEMETRY > CH_AUDIO > CH_VIDEO_* > CH_LOGS`), supporting up to 120Hz mirroring when the target display refresh rate, device hardware capture/encoder (`device-agent` / `uitest-ext`), and host transport/decoder paths support it; USB `hdc fport` (`SO_PEERCRED` `uid 0/2000`) with `Noise_IK_25519_ChaChaPoly_BLAKE2b` Wi-Fi hot-failover, source-level `FLAG_PRIVACY_BLANK` zero-pixel blanking, and polymorphic `<VideoSurface>` (WebCodecs / WebGL2 YUV / MSE fMP4 / MJPEG). |
 | **L1 Display Probe & L3 Optical Loopback** | Combines target-side L1 physical display health probing (`physical_display_health` / `physical_stall_detected` across DPU/DSI, composer, and RenderService layers) with on-demand L3 host external camera optical loopback (pure-Rust DLT 4-corner perspective rectification, exposure-robust `norm_ssim` / `edge_ncc` / `dhash_hamming` metrics, privacy-gated `403 ERR_PRIVACY_PROTECTED`, and 4-quadrant verdicts). |
-| **60s Zero-Reencode GOP Forensics** | In-memory `<= 96 MiB` compressed H.264/H.265 GOP ring buffer exports compliant MP4 clips alongside linear-time 18-category PII redaction across dual directories (`redacted_shareable/` + `raw_private/` `0700` + dual `SHA256SUMS`). |
+| **60s Zero-Reencode GOP Forensics** | In-memory `<= 96 MiB` compressed H.264/H.265 GOP ring buffer exports compliant fragmented MP4 clips without re-encoding (verified `< 500 ms` on the repository's `fmp4_ring` 3-GOP / 30-frame benchmark unit test fixture; full-ring export latency scales with stream size and storage I/O), alongside linear-time 18-category PII redaction across dual directories (`redacted_shareable/` + `raw_private/` `0700` + dual `SHA256SUMS`). |
 | **Read-Only Lease & Flock Gate** | `RegistryWatcher` (`O_RDONLY \| O_NOFOLLOW`) and non-intrusive `/proc/locks` flock inspection feed a 4-state `LeaseGate` (`STANDALONE_IDLE`, `AI_ACTIVE`, `DRAINING_ATOMIC`, `HUMAN_OWNED`) with `403 ERR_EXTERNAL_FLOCK_CONFLICT` and `423` human-takeover protection. |
 | **Lean 13-Tool Non-Eager MCP** | Self-contained workspace plugin (`integrations/antigravity-plugin`) exposing 13 coarse-grained `mcp_uniodeck_ctl_*` tools (`23..34` chars `<= 64`-char host limit, including `physical_snapshot`), zero Base64 image bloat (`<= 4096 B` inline JSON with disk spill), and hold-lock `--live-dev` autostart with idle shutdown. |
 | **Consistent UI & Honest Baselines** | Native Tauri v2 `uniodeck-desktop` and browser `uniodeck ui` share `@uniodeck/ui` without IDE Sidecar coupling. SQLite WAL cross-version comparisons enforce a 17-field SHA-256 result commitment and emit `INCONCLUSIVE` whenever hardware evidence is incomplete. |
@@ -39,7 +42,7 @@ UnioDeck enforces strict unidirectional dependencies from the wire protocol and 
 
 | Layer | Directory / Crate | Role & Key Artifacts |
 | :---: | :--- | :--- |
-| **L1** | [`protocol/`](./protocol/) & `uniodeck-proto` | Protobuf v3 schema (`control.proto`), `prost` / `nanopb` bindings, 16-byte mux framing, `Noise_IK` spec & codecs, fixed binary `CH_INPUT` / `CH_LOGS` / `CH_TELEMETRY`, and `34` binary golden test vectors (`protocol/vectors/*.bin`). |
+| **L1** | [`protocol/`](./protocol/) & `uniodeck-proto` | Protobuf v3 schema (`control.proto`), `prost` / `nanopb` bindings, 16-byte mux framing, `Noise_IK` spec & codecs, fixed-length binary input events (`CH_INPUT`, 24 B) & telemetry snapshots (`CH_TELEMETRY`, 32 B), structured log frames (`CH_LOGS`, 12-byte little-endian subheader + variable-length UTF-8 payload), and `33` binary golden test vectors (`protocol/vectors/*.bin`: 17 valid frames + 10 invalid frames + 6 `Noise_IK` vectors). |
 | **L2** | [`device-agent/`](./device-agent/) | Pure C11 OHOS `aarch64` musl PIE (`uniodeck-agent`) and host verification build (`uniodeck-agent-host`), `uitest-ext/`, vendored `third_party/monocypher` and `third_party/nanopb`, flight ring, `TOFU` peer allowlist, and Privacy Blanker. |
 | **L3** | [`crates/`](./crates/) & [`tests/adversarial/`](./tests/adversarial/) | Host control plane across focused Rust crates: `uniodeck-transport` (13-variant lifecycle FSM, `hdc` tunnel, Wi-Fi failover, sentinel shell), `uniodeck-media` (Annex-B parser, 60s fMP4 ring, privacy splitter, visual anomaly detector), `uniodeck-core` (`LeaseGate`, `/proc/locks`, `RegistryWatcher`, redactor, forensic bundler, SQLite WAL & `baseline_diff`), `uniodeck-adapters`, `uniodeck-hil`, `uniodeck-daemon` (`uniodeckd`), `uniodeck-mcp` (`uniodeck-mcp`), `uniodeck-cli` (`uniodeck`), plus `tools/managed-read/` isolated host reference. |
 | **L4** | [`adapters/`](./adapters/) | Trait boundary (`uniodeck-adapters`) decoupling all core layers from device specifics. Ships [`adapters/generic-ohos/`](./adapters/generic-ohos/) (`uniodeck-adapter-generic`) and `helper_bridge_hap/` portable ArkUI bridge reference. |
@@ -64,31 +67,33 @@ All commands below operate purely from public sources with zero physical hardwar
 
 ### Prerequisites (Ubuntu 24.04 / Linux)
 
-- Rust stable toolchain (`edition = "2024"`), `protobuf-compiler`, `clang`, `ffmpeg`, and `pnpm` (with Node.js) for `@uniodeck/ui`.
+- Rust stable toolchain (`edition = "2024"`), `protobuf-compiler`, `clang`, `ffmpeg`, Node.js with `pnpm` (for `@uniodeck/ui`), and optionally `uv` / Python `>= 3.10` (for `integrations/python-sdk/`).
+
+> **CI vs. Local Verification Scope**: GitHub Actions PR CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs the **Public Hygiene, Allowlist & DCO 1.1 Gate** and **Rust Workspace Check (Ubuntu)** (`cargo check --workspace` and `cargo test --workspace`). The C11 device-agent host tests, shared Web UI (`@uniodeck/ui`) tests, and Python SDK tests below are **local full-stack verification steps**.
 
 ```bash
 git clone https://github.com/UniOHOS/uniodeck.git
 cd uniodeck
 ```
 
-### Step A: Build & Verify Core Workspace and C11 Host Agent
+### Step A: Build & Verify Rust Workspace (CI Parity) and Web UI Bundle
+
+Build `@uniodeck/ui` **before** launching `uniodeckd` so the daemon automatically detects `ui-web/dist/index.html` and serves the browser workbench at `/`:
 
 ```bash
-# Rust workspace compilation & full test suite (runs offline-simulation-v2 tests deterministically)
+# 1. Rust workspace check, deterministic offline-simulation-v2 tests (matches PR CI), and release binaries
 cargo check --workspace
 cargo test --workspace
-
-# Release binaries: target/release/{uniodeckd,uniodeck,uniodeck-mcp}
 cargo build --release --bins
 
-# Pure-C11 device-agent host build & 5-mode test suite
-make -C device-agent host
-make -C device-agent test
+# 2. Install frontend dependencies and build the static @uniodeck/ui bundle before daemon launch
+pnpm install --frozen-lockfile
+pnpm --filter @uniodeck/ui build
 ```
 
 ### Step B: Launch Isolated Offline Workbench (`offline-simulation-v2`)
 
-Keep all state and temporary paths on NVMe disk (never `/tmp` or `/dev/shm`), and unset any external registry environment variable before launching `offline-simulation-v2`:
+Keep all state and temporary paths on NVMe/local disk (never `/tmp` or `/dev/shm`), and unset any external registry environment variable before launching `offline-simulation-v2`:
 
 ```bash
 export UNIODECK_STATE_DIR="$HOME/.local/state/uniodeck-demo"
@@ -98,27 +103,51 @@ mkdir -p "$UNIODECK_STATE_DIR" "$UNIODECK_TMP_DIR"
 # 1. Run built-in daemon loopback self-test
 ./target/release/uniodeckd --selftest
 
-# 2. Start isolated loopback daemon with simulated battery device
+# 2. Start isolated loopback daemon with a simulated battery device (mounts ui-web/dist/ at '/')
 env -u UNIODECK_REGISTRY_PATH ./target/release/uniodeckd \
   --offline-workbench --sim-device demo &
 DAEMON_PID=$!
 
-# 3. Query daemon profile, simulated device telemetry, and browser bootstrap URL
+# 3. Bounded readiness wait until daemon.json and GET /api/v1/health report healthy (up to 10s)
+for _ in $(seq 1 50); do
+  if ./target/release/uniodeck daemon status >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
 ./target/release/uniodeck daemon status
+
+# 4. Query simulated device telemetry and print the browser workbench URL
 ./target/release/uniodeck --caller-session-id demo:quickstart devices status demo
 ./target/release/uniodeck --caller-session-id demo:quickstart ui
-
-# 4. Stop the demo daemon cleanly
-kill "$DAEMON_PID"
 ```
 
-### Step C: Verify Shared Web UI (`@uniodeck/ui`) & Python SDK
+Open the printed `http://127.0.0.1:<port>/#token=...` URL in your browser to interact with the mounted `@uniodeck/ui` workbench.
+
+#### Wrap-up: Stop the Demo Daemon After Exploration
+
+When you finish testing the browser workbench, stop the background `uniodeckd` process cleanly via `SIGTERM` (`uniodeck daemon` CLI provides `status | start | selftest`; `uniodeckd` traps `SIGTERM` / `Ctrl-C` and cleans up `daemon.json`):
 
 ```bash
-pnpm install --frozen-lockfile
+kill "$DAEMON_PID"
+wait "$DAEMON_PID" 2>/dev/null || true
+```
+
+### Step C: Local Full-Stack Verification (C11 Host Agent, Web UI Tests & Python SDK)
+
+Run these local full-stack checks outside the GitHub Actions PR CI Rust/hygiene gate:
+
+```bash
+# Pure-C11 device-agent host build & 5-mode test suite (local verification)
+make -C device-agent host
+make -C device-agent test
+
+# Shared Web UI (@uniodeck/ui) typecheck & Vitest unit tests (local verification)
 pnpm --filter @uniodeck/ui typecheck
 pnpm --filter @uniodeck/ui test
-pnpm --filter @uniodeck/ui build
+
+# Python/YAML regression SDK tests under integrations/python-sdk/ (local verification)
+uv run --directory integrations/python-sdk --group dev pytest
 ```
 
 > **Live Hardware Mode (`live-dev-v2`)**: Connect an OpenHarmony / HarmonyOS device over `hdc` (or attach `--registry-path` / `--device-lock-path` read-only) and launch `uniodeckd --live-dev` or `uniodeck daemon start --live-dev`. Note that `cargo run` / `uniodeck-desktop` packaging of `desktop-tauri/src-tauri` is intentionally excluded from the root Cargo workspace and built via `pnpm --filter uniodeck-desktop tauri build --no-bundle` when system WebKitGTK / Tauri dependencies are installed.
