@@ -191,6 +191,8 @@ async fn handle_ws_connection(
     state: Arc<AppState>,
     device: Arc<ManagedDevice>,
 ) {
+    let _ws_guard = state.devices.ws_connection_guard();
+    state.devices.touch_activity();
     let device_id = device.identity.device_id.clone();
 
     // 1. Strict 2-second first-frame JSON authentication.

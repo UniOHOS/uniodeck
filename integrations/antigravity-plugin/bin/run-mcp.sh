@@ -88,6 +88,59 @@ if [[ -z "$MCP_BIN" && -f "${PLUGIN_ROOT}/bin/uniodeck-mcp" && -x "${PLUGIN_ROOT
   MCP_BIN="${PLUGIN_ROOT}/bin/uniodeck-mcp"
 fi
 
+WORKSPACE_ROOT=""
+if [[ "$(basename -- "$(dirname -- "$PLUGIN_ROOT")")" == "plugins" && "$(basename -- "$(dirname -- "$(dirname -- "$PLUGIN_ROOT")")")" == ".agents" ]]; then
+  WORKSPACE_ROOT="$(resolve_dir "${PLUGIN_ROOT}/../../.." || true)"
+fi
+
+if [[ -z "${UNIODECK_REGISTRY_PATH:-}" ]]; then
+  declare -a REG_SEARCH_ROOTS=()
+  [[ -n "$WORKSPACE_ROOT" ]] && REG_SEARCH_ROOTS+=("$WORKSPACE_ROOT")
+  REG_SEARCH_ROOTS+=("$PWD")
+  CUR_DIR="$PWD"
+  for _ in 1 2; do
+    PARENT_DIR="$(dirname -- "$CUR_DIR")"
+    [[ "$PARENT_DIR" == "$CUR_DIR" || "$PARENT_DIR" == "/" ]] && break
+    REG_SEARCH_ROOTS+=("$PARENT_DIR")
+    CUR_DIR="$PARENT_DIR"
+  done
+  if [[ -n "$REPO_ROOT" ]]; then
+    CUR_DIR="$REPO_ROOT"
+    for _ in 1 2; do
+      PARENT_DIR="$(dirname -- "$CUR_DIR")"
+      [[ "$PARENT_DIR" == "$CUR_DIR" || "$PARENT_DIR" == "/" ]] && break
+      REG_SEARCH_ROOTS+=("$PARENT_DIR")
+      CUR_DIR="$PARENT_DIR"
+    done
+  fi
+  for root_dir in "${REG_SEARCH_ROOTS[@]}"; do
+    [[ -d "$root_dir" ]] || continue
+    if [[ -f "${root_dir}/research/SESSION-REGISTRY.md" ]]; then
+      UNIODECK_REGISTRY_PATH="${root_dir}/research/SESSION-REGISTRY.md"
+      break
+    fi
+    if [[ -f "${root_dir}/.agents/SESSION-REGISTRY.md" ]]; then
+      UNIODECK_REGISTRY_PATH="${root_dir}/.agents/SESSION-REGISTRY.md"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${UNIODECK_DEVICE_LOCK_PATH:-}" && -n "${UNIODECK_REGISTRY_PATH:-}" ]]; then
+  REG_PARENT="$(dirname -- "$UNIODECK_REGISTRY_PATH")"
+  REG_PARENT_NAME="$(basename -- "$REG_PARENT")"
+  if [[ "$REG_PARENT_NAME" == "research" || "$REG_PARENT_NAME" == ".agents" ]]; then
+    WS_LOCK_ROOT="$(dirname -- "$REG_PARENT")"
+  else
+    WS_LOCK_ROOT="$REG_PARENT"
+  fi
+  WS_LOCK_NAME="$(basename -- "$WS_LOCK_ROOT")"
+  LOCK_DIR="${HOME}/.local/state/orca-workspace-locks"
+  if [[ -n "$WS_LOCK_NAME" && "$WS_LOCK_NAME" != "/" && ( -d "$LOCK_DIR" || -e "${LOCK_DIR}/${WS_LOCK_NAME}-device.lock" ) ]]; then
+    UNIODECK_DEVICE_LOCK_PATH="${LOCK_DIR}/${WS_LOCK_NAME}-device.lock"
+  fi
+fi
+
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   if [[ -n "$MCP_BIN" ]]; then
     printf 'UNIODECK_MCP_CHECK=OK\n'
@@ -96,6 +149,8 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     printf 'repo_root=%s\n' "${REPO_ROOT:-<none>}"
     printf 'state_dir=%s\n' "$STATE_DIR"
     printf 'tmp_dir=%s\n' "$TMP_DIR"
+    printf 'registry_path=%s\n' "${UNIODECK_REGISTRY_PATH:-<none>}"
+    printf 'device_lock_path=%s\n' "${UNIODECK_DEVICE_LOCK_PATH:-<none>}"
     exit 0
   else
     printf 'UNIODECK_MCP_CHECK=MISSING\n'
@@ -116,14 +171,15 @@ if [[ -z "$MCP_BIN" ]]; then
   exit 127
 fi
 
-WORKSPACE_ROOT=""
-if [[ "$(basename -- "$(dirname -- "$PLUGIN_ROOT")")" == "plugins" && "$(basename -- "$(dirname -- "$(dirname -- "$PLUGIN_ROOT")")")" == ".agents" ]]; then
-  WORKSPACE_ROOT="$(resolve_dir "${PLUGIN_ROOT}/../../.." || true)"
-fi
-
 export UNIODECK_STATE_DIR="$STATE_DIR"
 export UNIODECK_TMP_DIR="$TMP_DIR"
 export UNIODECK_PLUGIN_ROOT="$PLUGIN_ROOT"
+if [[ -n "${UNIODECK_REGISTRY_PATH:-}" ]]; then
+  export UNIODECK_REGISTRY_PATH
+fi
+if [[ -n "${UNIODECK_DEVICE_LOCK_PATH:-}" ]]; then
+  export UNIODECK_DEVICE_LOCK_PATH
+fi
 if [[ -n "$REPO_ROOT" ]]; then
   export UNIODECK_REPO_ROOT="$REPO_ROOT"
   cd -- "$REPO_ROOT"

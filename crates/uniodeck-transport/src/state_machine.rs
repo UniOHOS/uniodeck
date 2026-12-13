@@ -844,8 +844,12 @@ mod subscriptions {
             let reader = thread::spawn(move || {
                 let h = if unexpired {
                     DeviceLifecycleHandle::from_state_machine(
-                        DeviceStateMachine::with_initial_state("sim", SubstateFastbootBootloader, 1)
-                            .with_reboot_timeout(Duration::MAX),
+                        DeviceStateMachine::with_initial_state(
+                            "sim",
+                            SubstateFastbootBootloader,
+                            1,
+                        )
+                        .with_reboot_timeout(Duration::MAX),
                     )
                 } else if reboot {
                     let mut f = DeviceStateMachine::with_initial_state(

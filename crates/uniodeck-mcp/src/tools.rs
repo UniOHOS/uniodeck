@@ -37,7 +37,7 @@ pub struct ToolSpec {
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "device_status",
-        description: "Inspect one device snapshot. Supply the full current caller session ID for server validation. Cached data does not prove a live read.",
+        description: "Inspect one device snapshot (or '*' to enumerate live devices in live-dev-v2). Supply the full current caller session ID for server validation.",
         mutates_device: false,
     },
     ToolSpec {

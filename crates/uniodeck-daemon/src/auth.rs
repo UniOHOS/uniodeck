@@ -328,6 +328,31 @@ pub fn cleanup_stale_daemon_json(state_dir: &Path) -> Result<bool, AuthIoError> 
     Ok(false)
 }
 
+/// Removes `daemon.json` only if it is a regular non-symlink file owned by the matching daemon PID and bind address.
+pub fn remove_daemon_json_if_owned(
+    state_dir: &Path,
+    expected_pid: u32,
+    expected_bind_addr: &str,
+) -> Result<bool, AuthIoError> {
+    let path = state_dir.join("daemon.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(AuthIoError::Io { path, source }),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    let Ok(info) = read_daemon_json(state_dir) else {
+        return Ok(false);
+    };
+    if info.pid == expected_pid && info.bind_addr == expected_bind_addr {
+        let _ = fs::remove_file(&path);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {

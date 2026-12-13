@@ -1,11 +1,12 @@
 import { ApiError, validCaller } from './api/client';
-// UnioDeck Device Workbench entrypoint (shared by Tauri v2, Sidecar, and Browser).
+// UnioDeck Device Workbench entrypoint (shared by Tauri v2 Desktop and Browser).
 
 import './styles/workbench.css';
 import {
   resolveCaptureImageUrl,
   resolveRuntimeConfig,
   UnioDeckClient,
+  type DaemonProfile,
   type DeviceStreamSession,
   type DeviceSummary,
   type RuntimeConfig,
@@ -41,6 +42,7 @@ export class UnioDeckApp {
   private config: RuntimeConfig | null = null;
   private stream: DeviceStreamSession | null = null;
   private activeDeviceId: string | null = null;
+  private daemonProfile: DaemonProfile = 'offline-simulation-v2';
   private selectionSeq = 0;
   private refreshSeq = 0;
   private banner: HTMLElement | null = null;
@@ -216,6 +218,10 @@ export class UnioDeckApp {
     this.mountLayout();
     this.unsubscribeLocale = onLocaleChange(() => {
       this.syncTabLabels();
+      if (this.banner && this.client) {
+        this.banner.textContent =
+          this.daemonProfile === 'live-dev-v2' ? t('app.liveDev') : t('app.offline');
+      }
     });
   }
 
@@ -267,11 +273,15 @@ export class UnioDeckApp {
     document.body.prepend(banner);
     const health = await this.client.getHealth().catch(() => null);
     if (seq !== this.refreshSeq) return;
-    if (health?.ok !== true || health.profile !== 'offline-simulation-v2' || !validCaller(this.config.callerSessionId)) {
+    const validProfile =
+      health?.profile === 'offline-simulation-v2' || health?.profile === 'live-dev-v2';
+    if (health?.ok !== true || !validProfile || !validCaller(this.config.callerSessionId)) {
       this.invalidateProfile();
       return;
     }
-    banner.textContent = t('app.offline');
+    this.daemonProfile = health.profile as DaemonProfile;
+    banner.textContent =
+      this.daemonProfile === 'live-dev-v2' ? t('app.liveDev') : t('app.offline');
     await Promise.allSettled([this.stage.initializeDecoders(), this.refreshDevices()]);
     if (this.client) this.startReconnectWatcher();
   }
@@ -430,13 +440,42 @@ export class UnioDeckApp {
     try {
       const health = await client.getHealth();
       if (seq !== this.refreshSeq) return;
-      if (health?.ok !== true || health.profile !== 'offline-simulation-v2' || !client.hasToken) {
+      const validProfile =
+        health?.profile === 'offline-simulation-v2' || health?.profile === 'live-dev-v2';
+      if (
+        health?.ok !== true ||
+        !validProfile ||
+        health.profile !== this.daemonProfile ||
+        !client.hasToken
+      ) {
         this.invalidateProfile();
         return;
       }
       const devices = await client.listDevices();
       if (seq !== this.refreshSeq) return;
-      // Never let DeviceBar's default-first selection replace a lost target.
+      if (this.daemonProfile === 'live-dev-v2') {
+        this.lastHealthFailed = false;
+        this.deviceBar.setDaemonHealth('online', health.version);
+        if (devices.length === 0) {
+          ++this.selectionSeq;
+          this.activeDeviceId = null;
+          this.stream?.close();
+          this.stream = null;
+          this.takeoverBanner.beginSelection();
+          this.deviceBar.setDevices([]);
+          this.inputBar.setInteractive(false);
+          this.stage.setInteractive(false, t('deviceBar.noDevices'));
+          return;
+        }
+        const next =
+          this.activeDeviceId === null
+            ? devices[0]
+            : devices.find(d => d.device_id === this.activeDeviceId) ?? devices[0];
+        if (!next) return;
+        this.deviceBar.setDevices(devices, next.device_id);
+        return this.selectDevice(next.device_id, next);
+      }
+      // `offline-simulation-v2`: never let default-first selection replace a lost target.
       const next = this.activeDeviceId === null ? devices[0] :
         devices.find(d => d.device_id === this.activeDeviceId);
       if (!next) {

@@ -1,13 +1,22 @@
 //! Stdio JSON-RPC 2.0 MCP server dispatching the 12 UnioDeck tools to `uniodeckd` using
 //! strictly `agent_token` from `$UNIODECK_STATE_DIR/daemon.json`.
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use uniodeck_adapters::ExternalLeaseState;
+use uniodeck_core::{ENV_DEVICE_LOCK_PATH, inspect_external_flock, read_session_registry_readonly};
 use uniodeck_daemon::{CALLER_SESSION_HEADER, DaemonRuntimeInfo, read_daemon_json};
+
+const DAEMON_BIN_NAME: &str = if cfg!(windows) {
+    "uniodeckd.exe"
+} else {
+    "uniodeckd"
+};
 
 use crate::tools::{build_tool_descriptors, format_bounded_mcp_text};
 
@@ -35,10 +44,24 @@ pub fn compute_request_timeout(requested_timeout_ms: Option<u64>) -> Duration {
     }
 }
 
+/// Default idle shutdown timeout (seconds) when `uniodeck-mcp` auto-starts `uniodeckd --live-dev`.
+pub const DEFAULT_MCP_IDLE_EXIT_SECS: u64 = 300;
+
+/// Environment variable overriding the idle auto-exit timeout for auto-started `uniodeckd --live-dev`.
+pub const ENV_MCP_IDLE_EXIT_SECS: &str = "UNIODECK_MCP_IDLE_EXIT_SECS";
+
+/// Environment variable enabling strict external flock presence verification even in `HeldBySelf`.
+pub const ENV_STRICT_EXTERNAL_FLOCK: &str = "UNIODECK_STRICT_EXTERNAL_FLOCK";
+
 /// Stdio JSON-RPC 2.0 server backed by a local `uniodeckd` instance.
 pub struct McpServer {
     state_dir: PathBuf,
     http: reqwest::Client,
+    registry_path_override: Option<PathBuf>,
+    device_lock_path_override: Option<PathBuf>,
+    daemon_bin_override: Option<PathBuf>,
+    idle_exit_secs_override: Option<u64>,
+    autostart_lock: tokio::sync::Mutex<()>,
 }
 
 impl McpServer {
@@ -52,7 +75,43 @@ impl McpServer {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { state_dir, http })
+        Ok(Self {
+            state_dir,
+            http,
+            registry_path_override: None,
+            device_lock_path_override: None,
+            daemon_bin_override: None,
+            idle_exit_secs_override: None,
+            autostart_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Overrides the read-only `SESSION-REGISTRY.md` path for hold-lock `live-dev` autostart.
+    #[must_use]
+    pub fn with_registry_path(mut self, path: Option<PathBuf>) -> Self {
+        self.registry_path_override = path.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// Overrides the read-only `/proc/locks` external collaborative lock path.
+    #[must_use]
+    pub fn with_device_lock_path(mut self, path: Option<PathBuf>) -> Self {
+        self.device_lock_path_override = path.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// Overrides the `uniodeckd` binary path used by hold-lock autostart (primarily for offline tests).
+    #[must_use]
+    pub fn with_daemon_bin(mut self, path: Option<PathBuf>) -> Self {
+        self.daemon_bin_override = path.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// Overrides `--idle-exit-secs` passed when `uniodeck-mcp` auto-starts `uniodeckd --live-dev`.
+    #[must_use]
+    pub fn with_idle_exit_secs(mut self, secs: Option<u64>) -> Self {
+        self.idle_exit_secs_override = secs.filter(|&n| n > 0);
+        self
     }
 
     /// Runs the line-delimited JSON-RPC 2.0 loop over arbitrary async streams (stdin/stdout or
@@ -212,6 +271,285 @@ impl McpServer {
         })
     }
 
+    fn effective_registry_path(&self) -> Option<PathBuf> {
+        self.registry_path_override.clone().or_else(|| {
+            std::env::var_os("UNIODECK_REGISTRY_PATH")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    }
+
+    fn effective_device_lock_path(&self) -> Option<PathBuf> {
+        self.device_lock_path_override.clone().or_else(|| {
+            std::env::var_os(ENV_DEVICE_LOCK_PATH)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    }
+
+    fn effective_idle_exit_secs(&self) -> u64 {
+        self.idle_exit_secs_override
+            .or_else(|| {
+                std::env::var(ENV_MCP_IDLE_EXIT_SECS)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+            })
+            .unwrap_or(DEFAULT_MCP_IDLE_EXIT_SECS)
+    }
+
+    async fn probe_daemon(&self) -> Result<(DaemonRuntimeInfo, bool), Value> {
+        let info = self.load_daemon_info()?;
+        if !is_pid_alive(info.pid) {
+            return Err(json!({
+                "ok": false,
+                "code": "ERR_DAEMON_UNAVAILABLE",
+                "message": format!("stale daemon.json in '{}' (pid {} is not alive)", self.state_dir.display(), info.pid),
+                "retryable": true
+            }));
+        }
+        let url = format!("{}/api/v1/health", info.base_url());
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|err| {
+                json!({
+                    "ok": false,
+                    "code": "ERR_DAEMON_CONNECT",
+                    "message": format!("failed to probe daemon /api/v1/health: {err}"),
+                    "retryable": true
+                })
+            })?;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(json!({
+                "ok": false,
+                "code": "ERR_DAEMON_UNAVAILABLE",
+                "message": format!("unhealthy daemon /api/v1/health HTTP {}", status.as_u16()),
+                "retryable": true
+            }));
+        }
+        let profile = body.get("profile").and_then(|v| v.as_str()).unwrap_or("");
+        match profile {
+            "offline-simulation-v2" => Ok((info, false)),
+            "live-dev-v2" => Ok((info, true)),
+            other => Err(json!({
+                "ok": false,
+                "code": "ERR_PROFILE_MISMATCH",
+                "message": format!("unsupported daemon profile '{other}'"),
+                "retryable": false
+            })),
+        }
+    }
+
+    async fn resolve_live_daemon(&self, args: &Value) -> Result<(DaemonRuntimeInfo, bool), Value> {
+        let probe_err = match self.probe_daemon().await {
+            Ok(found) => return Ok(found),
+            Err(err) => err,
+        };
+
+        let _guard = self.autostart_lock.lock().await;
+        if let Ok(found) = self.probe_daemon().await {
+            return Ok(found);
+        }
+
+        let Some(registry_path) = self.effective_registry_path() else {
+            return Err(probe_err);
+        };
+
+        let raw_caller = args.get("caller_session_id").and_then(|v| v.as_str());
+        let caller = raw_caller
+            .map(str::trim)
+            .filter(|s| raw_caller == Some(*s) && valid_explicit_caller(s))
+            .ok_or_else(|| {
+                json!({
+                    "ok": false,
+                    "http_status": 403,
+                    "code": "ERR_AUTOSTART_DENIED",
+                    "message": format!(
+                        "Fail-Closed: explicit non-placeholder caller_session_id is required to verify hold-lock ownership before auto-starting uniodeckd --live-dev (manual fallback: uniodeck daemon start --live-dev --registry-path '{}')",
+                        registry_path.display()
+                    ),
+                    "retryable": false
+                })
+            })?;
+
+        let lease = read_session_registry_readonly(&registry_path, caller);
+        let device_lock_path = self.effective_device_lock_path();
+        let flock = inspect_external_flock(device_lock_path.as_deref());
+
+        match lease.state {
+            ExternalLeaseState::Unlocked => {
+                if flock.locked || flock.error.is_some() {
+                    return Err(json!({
+                        "ok": false,
+                        "http_status": 403,
+                        "code": "ERR_EXTERNAL_FLOCK_CONFLICT",
+                        "holder_pids": flock.holder_pids,
+                        "message": format!(
+                            "Fail-Closed: external registry '{}' is IDLE but external collaborative flock is held or unreadable (pids={:?}, err={:?}); refusing live-dev autostart",
+                            registry_path.display(),
+                            flock.holder_pids,
+                            flock.error
+                        ),
+                        "retryable": true
+                    }));
+                }
+                return Err(json!({
+                    "ok": false,
+                    "http_status": 403,
+                    "code": "ERR_AUTOSTART_DENIED",
+                    "message": format!(
+                        "Fail-Closed: external registry '{}' is IDLE (unclaimed); session '{}' does not hold the lock so live-dev autostart is refused (manual fallback: uniodeck daemon start --live-dev --registry-path '{}')",
+                        registry_path.display(),
+                        caller,
+                        registry_path.display()
+                    ),
+                    "retryable": false
+                }));
+            }
+            ExternalLeaseState::HeldByOther => {
+                return Err(json!({
+                    "ok": false,
+                    "http_status": 403,
+                    "code": "ERR_LEASE_HELD_BY_OTHER",
+                    "holder_id": lease.holder_id,
+                    "message": format!(
+                        "Fail-Closed: external registry '{}' is held by '{}' (not '{}'); refusing live-dev autostart",
+                        registry_path.display(),
+                        lease.holder_id.as_deref().unwrap_or("unknown"),
+                        caller
+                    ),
+                    "retryable": true
+                }));
+            }
+            ExternalLeaseState::ParseErrorFailClosed => {
+                return Err(json!({
+                    "ok": false,
+                    "http_status": 403,
+                    "code": "ERR_REGISTRY_PARSE_ERROR",
+                    "message": format!(
+                        "Fail-Closed: external registry '{}' parse error ({}); refusing live-dev autostart",
+                        registry_path.display(),
+                        lease.reason.as_deref().unwrap_or("malformed")
+                    ),
+                    "retryable": false
+                }));
+            }
+            ExternalLeaseState::HeldBySelf => {
+                if let Some(ref err_msg) = flock.error {
+                    return Err(json!({
+                        "ok": false,
+                        "http_status": 403,
+                        "code": "ERR_EXTERNAL_FLOCK_CONFLICT",
+                        "holder_pids": flock.holder_pids,
+                        "message": format!(
+                            "Fail-Closed: collaborative flock probe error ({err_msg}); refusing live-dev autostart"
+                        ),
+                        "retryable": true
+                    }));
+                }
+                let strict_flock = std::env::var(ENV_STRICT_EXTERNAL_FLOCK)
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+                if strict_flock && flock.configured && !flock.locked {
+                    return Err(json!({
+                        "ok": false,
+                        "http_status": 403,
+                        "code": "ERR_EXTERNAL_FLOCK_CONFLICT",
+                        "holder_pids": flock.holder_pids,
+                        "message": "Fail-Closed: strict external flock enforcement requires active external flock under HeldBySelf",
+                        "retryable": true
+                    }));
+                }
+            }
+        }
+
+        let daemon_bin = discover_daemon_binary(self.daemon_bin_override.as_deref()).ok_or_else(|| {
+            json!({
+                "ok": false,
+                "code": "ERR_DAEMON_BIN_NOT_FOUND",
+                "message": format!("could not locate executable '{DAEMON_BIN_NAME}' for hold-lock live-dev autostart (build with 'cargo build --release -p uniodeck-daemon' or set UNIODECK_DAEMON_BIN)"),
+                "retryable": false
+            })
+        })?;
+
+        std::fs::create_dir_all(&self.state_dir).map_err(|err| {
+            json!({
+                "ok": false,
+                "code": "ERR_DAEMON_START_FAILED",
+                "message": format!("failed to prepare state dir '{}': {err}", self.state_dir.display()),
+                "retryable": false
+            })
+        })?;
+
+        let idle_exit_secs = self.effective_idle_exit_secs();
+        let mut cmd = Command::new(&daemon_bin);
+        cmd.arg("--live-dev")
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .arg("--registry-path")
+            .arg(&registry_path)
+            .arg("--idle-exit-secs")
+            .arg(idle_exit_secs.to_string())
+            .env("UNIODECK_STATE_DIR", &self.state_dir)
+            .env("UNIODECK_REGISTRY_PATH", &registry_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(ref lock_path) = device_lock_path {
+            cmd.arg("--device-lock-path").arg(lock_path);
+            cmd.env(ENV_DEVICE_LOCK_PATH, lock_path);
+        }
+        if let Some(tmp_dir) = std::env::var_os("UNIODECK_TMP_DIR").filter(|v| !v.is_empty()) {
+            cmd.env("UNIODECK_TMP_DIR", tmp_dir);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            json!({
+                "ok": false,
+                "code": "ERR_DAEMON_START_FAILED",
+                "message": format!("failed to spawn '{} --live-dev': {err}", daemon_bin.display()),
+                "retryable": true
+            })
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Ok((info, is_live_dev)) = self.probe_daemon().await {
+                if !is_live_dev {
+                    return Err(json!({
+                        "ok": false,
+                        "code": "ERR_PROFILE_MISMATCH",
+                        "message": "auto-started daemon reported unexpected profile (expected live-dev-v2)",
+                        "retryable": false
+                    }));
+                }
+                return Ok((info, true));
+            }
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                return Err(json!({
+                    "ok": false,
+                    "code": "ERR_DAEMON_START_FAILED",
+                    "message": format!("auto-started '{} --live-dev' exited early with status {exit_status}", daemon_bin.display()),
+                    "retryable": true
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        Err(json!({
+            "ok": false,
+            "code": "ERR_DAEMON_START_FAILED",
+            "message": format!("timed out waiting for auto-started '{} --live-dev' in '{}'", daemon_bin.display(), self.state_dir.display()),
+            "retryable": true
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn call_daemon(
         &self,
@@ -270,13 +608,13 @@ impl McpServer {
     }
 
     async fn dispatch_tool(&self, tool_name: &str, args: &Value) -> (Value, bool) {
-        let info = match self.load_daemon_info() {
-            Ok(i) => i,
+        let (info, is_live_dev) = match self.resolve_live_daemon(args).await {
+            Ok(pair) => pair,
             Err(err_val) => return (err_val, true),
         };
 
         let result = match tool_name {
-            "device_status" => self.tool_device_status(&info, args).await,
+            "device_status" => self.tool_device_status(&info, args, is_live_dev).await,
             "screen_capture" => self.tool_screen_capture(&info, args).await,
             "ui_tree" => self.tool_ui_tree(&info, args).await,
             "ui_act" => self.tool_ui_act(&info, args).await,
@@ -286,7 +624,7 @@ impl McpServer {
             "lifecycle_op" => self.tool_lifecycle_op(&info, args).await,
             "regression_run" => self.tool_regression_run(&info, args).await,
             "baseline_diff" => self.tool_baseline_diff(&info, args).await,
-            "takeover_status" => self.tool_takeover_status(&info, args).await,
+            "takeover_status" => self.tool_takeover_status(&info, args, is_live_dev).await,
             "hil_control" => self.tool_hil_control(&info, args).await,
             other => Err(json!({
                 "ok": false,
@@ -325,8 +663,38 @@ impl McpServer {
         &self,
         info: &DaemonRuntimeInfo,
         args: &Value,
+        is_live_dev: bool,
     ) -> Result<Value, Value> {
-        let (device_id, caller) = status_args(args)?;
+        let (device_id, caller) = status_args_for_mode(args, is_live_dev)?;
+        if is_live_dev && device_id == "*" {
+            let resp = self
+                .call_daemon(
+                    info,
+                    Method::GET,
+                    "/api/v1/devices",
+                    &[],
+                    Some(caller),
+                    None,
+                    compute_request_timeout(None),
+                )
+                .await?;
+            let devices = resp
+                .get("devices")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .ok_or_else(invalid_snapshot)?;
+            let live_read = resp
+                .get("live_read")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    devices.is_empty()
+                        || devices
+                            .iter()
+                            .any(|d| d.get("simulated").and_then(|s| s.as_bool()) == Some(false))
+                });
+            return Ok(json!({"devices": devices, "live_read": live_read}));
+        }
+
         let status = self
             .call_daemon(
                 info,
@@ -354,9 +722,17 @@ impl McpServer {
                 dev[key] = value.clone();
             }
         }
-        // A status DTO can be cached even when the refresh failed.
-        dev["live_read"] = json!(false);
-        Ok(json!({"devices":[dev],"live_read":false}))
+        // In offline-simulation-v2, keep strict false; in live-dev-v2, reflect server truth.
+        let live_read = if is_live_dev {
+            status
+                .get("live_read")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| dev.get("simulated").and_then(|v| v.as_bool()) == Some(false))
+        } else {
+            false
+        };
+        dev["live_read"] = json!(live_read);
+        Ok(json!({"devices":[dev],"live_read":live_read}))
     }
 
     async fn tool_screen_capture(
@@ -556,7 +932,7 @@ impl McpServer {
             )
             .await?;
         // Keep MCP payload lean (file paths + integrity hashes, never huge inline markdown).
-        Ok(json!({
+        let mut out = json!({
             "bundle_id": resp.get("bundle_id").cloned().unwrap_or(Value::Null),
             "bundle_dir": resp.get("bundle_dir").cloned().unwrap_or(Value::Null),
             "summary_path": resp.get("summary_path").cloned().unwrap_or(Value::Null),
@@ -566,7 +942,13 @@ impl McpServer {
             "outer_sha256sums_hash": resp.get("outer_sha256sums_hash").cloned().unwrap_or(Value::Null),
             "privacy_blanked_intervals": resp.get("privacy_blanked_intervals").cloned().unwrap_or_else(|| json!(0)),
             "redaction_timeline_path": resp.get("redaction_timeline_path").cloned().unwrap_or(Value::Null),
-        }))
+        });
+        if let Some(reason) = resp.get("ring_empty_reason").filter(|v| !v.is_null())
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("ring_empty_reason".to_owned(), reason.clone());
+        }
+        Ok(out)
     }
 
     async fn tool_lifecycle_op(
@@ -684,6 +1066,7 @@ impl McpServer {
         &self,
         info: &DaemonRuntimeInfo,
         args: &Value,
+        is_live_dev: bool,
     ) -> Result<Value, Value> {
         let (device_id, caller) = status_args(args)?;
         let mut resp = self
@@ -698,7 +1081,14 @@ impl McpServer {
             )
             .await?;
         check_target(&resp, device_id, true)?;
-        resp["live_read"] = json!(false);
+        let live_read = if is_live_dev {
+            resp.get("live_read")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        resp["live_read"] = json!(live_read);
         Ok(resp)
     }
 
@@ -832,21 +1222,109 @@ fn regression_target_matches(reply: &Value, device: &str, build: &str) -> bool {
         && reply.get("devices").is_none()
 }
 
+fn valid_explicit_caller(caller: &str) -> bool {
+    !caller.is_empty()
+        && !caller.ends_with(':')
+        && caller.bytes().all(|c| c.is_ascii_graphic() && c != b',')
+        && !matches!(caller, "agent-readonly" | "human-operator" | "uniodeck-cli")
+        && caller
+            .strip_prefix("py-sdk-")
+            .is_none_or(|s| !s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn discover_daemon_binary(explicit_override: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit_override.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(p.to_path_buf());
+    }
+    if let Some(env_bin) = std::env::var_os("UNIODECK_DAEMON_BIN").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env_bin));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(DAEMON_BIN_NAME));
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(parent) = dir.parent()
+        {
+            candidates.push(parent.join(DAEMON_BIN_NAME));
+        }
+    }
+    if let Some(repo) = std::env::var_os("UNIODECK_REPO_ROOT").filter(|v| !v.is_empty()) {
+        let root = PathBuf::from(repo);
+        candidates.push(root.join("target").join("release").join(DAEMON_BIN_NAME));
+        candidates.push(root.join("target").join("debug").join(DAEMON_BIN_NAME));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local").join("bin").join(DAEMON_BIN_NAME));
+        candidates.push(h.join(".cargo").join("bin").join(DAEMON_BIN_NAME));
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            candidates.push(dir.join(DAEMON_BIN_NAME));
+        }
+    }
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) only probes process existence without delivering a signal.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid > 0
+}
+
 fn status_args(args: &Value) -> Result<(&str, &str), Value> {
+    status_args_for_mode(args, false)
+}
+
+fn status_args_for_mode(args: &Value, allow_wildcard: bool) -> Result<(&str, &str), Value> {
     let device = required_str(args, "device_id")?;
     let caller = required_str(args, "caller_session_id")?;
+    let bad_device = matches!(device, "." | "..") || (!allow_wildcard && device == "*");
     if !args.as_object().is_some_and(|o| o.len() == 2)
         || args["device_id"] != device
         || args["caller_session_id"] != caller
-        || matches!(device, "." | ".." | "*")
+        || bad_device
         || device.contains(',')
         || device.chars().any(char::is_control)
-        || caller.ends_with(':')
-        || !caller.bytes().all(|c| c.is_ascii_graphic() && c != b',')
-        || matches!(caller, "agent-readonly" | "human-operator" | "uniodeck-cli")
-        || caller
-            .strip_prefix("py-sdk-")
-            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        || !valid_explicit_caller(caller)
     {
         return Err(
             json!({"ok":false,"code":"ERR_INVALID_PARAMS","message":"Expected one device_id and explicit caller_session_id","retryable":false}),

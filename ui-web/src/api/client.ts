@@ -267,13 +267,21 @@ function validTarget(id: unknown): id is string {
     !['.', '..', '*'].includes(id) && !/[,\x00-\x1f\x7f]/.test(id);
 }
 
-function validSnapshot(value: unknown, deviceId: string): boolean {
+export type DaemonProfile = 'offline-simulation-v2' | 'live-dev-v2';
+
+function validSnapshot(value: unknown, deviceId: string, allowLiveRead = false): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
+  const liveReadOk = allowLiveRead
+    ? !('live_read' in v) || typeof v.live_read === 'boolean'
+    : !('live_read' in v) || v.live_read === false;
+  const simulatedOk = allowLiveRead
+    ? !('simulated' in v) || typeof v.simulated === 'boolean'
+    : !('simulated' in v) || v.simulated === true;
   return (v.device_id === undefined || v.device_id === deviceId) &&
     (v.ok === undefined || v.ok === true) && (v.success === undefined || v.success === true) &&
     v.error == null && (v.truncated === undefined || v.truncated === false) && !('devices' in v) &&
-    (!('live_read' in v) || v.live_read === false) && (!('simulated' in v) || v.simulated === true) &&
+    liveReadOk && simulatedOk &&
     (!('external_lease' in v) || validLease(v.external_lease)) &&
     (!('substate' in v) || ALL_DEVICE_SUBSTATES.includes(v.substate as DeviceSubstate)) &&
     (!('gate_state' in v) || validGate(v.gate_state)) &&
@@ -281,15 +289,15 @@ function validSnapshot(value: unknown, deviceId: string): boolean {
       (!('gate_state' in v) || v.lease_state === v.gate_state)));
 }
 
-function validTelemetry(v: unknown, id: string): boolean {
-  return v == null || (typeof v === 'object' && validSnapshot(v, id) &&
+function validTelemetry(v: unknown, id: string, allowLiveRead = false): boolean {
+  return v == null || (typeof v === 'object' && validSnapshot(v, id, allowLiveRead) &&
     !('device' in v || 'telemetry' in v || 'gate_state' in v || 'lease_state' in v || 'external_lease' in v));
 }
 
-function validSummary(v: DeviceSummary, id: string): boolean {
-  return validTarget(id) && validSnapshot(v, id) && v.device_id === id && !('device' in v) &&
+function validSummary(v: DeviceSummary, id: string, allowLiveRead = false): boolean {
+  return validTarget(id) && validSnapshot(v, id, allowLiveRead) && v.device_id === id && !('device' in v) &&
     validGate(v.lease_state) && ALL_DEVICE_SUBSTATES.includes(v.substate) &&
-    (!('telemetry' in v) || validTelemetry(v.telemetry, id));
+    (!('telemetry' in v) || validTelemetry(v.telemetry, id, allowLiveRead));
 }
 
 // The daemon flattens its summary and also sends a nested copy. Compare
@@ -299,9 +307,9 @@ function sameTelemetry(a: object, b: object): boolean {
     Object.entries(a).every(([key, value]) => Object.hasOwn(b, key) && Reflect.get(b, key) === value);
 }
 
-function validStatus(v: DeviceStatusResponse, id: string): boolean {
-  return validSnapshot(v, id) && validSummary(v.device, id) &&
-    validTelemetry(v.telemetry, id) &&
+function validStatus(v: DeviceStatusResponse, id: string, allowLiveRead = false): boolean {
+  return validSnapshot(v, id, allowLiveRead) && validSummary(v.device, id, allowLiveRead) &&
+    validTelemetry(v.telemetry, id, allowLiveRead) &&
     (!v.telemetry || !('telemetry' in v.device) || !v.device.telemetry ||
       sameTelemetry(v.telemetry, v.device.telemetry as object)) &&
     !('external_lease' in v && 'external_lease' in v.device) &&
@@ -310,8 +318,8 @@ function validStatus(v: DeviceStatusResponse, id: string): boolean {
     (!('lease_state' in v) || v.lease_state === v.device.lease_state);
 }
 
-function validTakeover(v: TakeoverStatusResponse, id: string): boolean {
-  return validTarget(id) && validSnapshot(v, id) && v.device_id === id &&
+function validTakeover(v: TakeoverStatusResponse, id: string, allowLiveRead = false): boolean {
+  return validTarget(id) && validSnapshot(v, id, allowLiveRead) && v.device_id === id &&
     !('device' in v || 'telemetry' in v) && validGate(v.gate_state) && validLease(v.external_lease);
 }
 
@@ -370,6 +378,7 @@ export interface RedactionTimeline {
   device_id?: string;
   window_sec?: number;
   actual_coverage_sec?: number;
+  ring_empty_reason?: string | null;
   atomic_privacy_blank?: boolean;
   privacy_intervals?: RedactionInterval[];
   blanked_intervals?: RedactionInterval[];
@@ -385,6 +394,7 @@ export interface ForensicBundleResponse {
   sha256sums_path: string;
   outer_sha256sums_hash?: string;
   privacy_blanked_intervals?: number;
+  ring_empty_reason?: string | null;
   summary_markdown?: string;
   redaction_timeline_path?: string;
   redaction_timeline?: RedactionTimeline;
@@ -700,6 +710,7 @@ export interface LogsQueryResponse {
 
 export interface HealthResponse {
   profile?: string;
+  mode?: string;
   ok: boolean;
   version: string;
 }
@@ -1278,6 +1289,7 @@ export interface StreamSessionCallbacks {
 export interface ConnectStreamOptions {
   role: ClientRole;
   codecs: CodecOffer[];
+  allowLiveRead?: boolean;
   lockscreenPreview?: boolean;
   authTimeoutMs?: number;
   heartbeatIntervalMs?: number;
@@ -1292,6 +1304,7 @@ export class DeviceStreamSession {
 
   private readonly ws: WebSocket;
   private readonly token: string;
+  private readonly allowLiveRead: boolean;
   private readonly initialLockscreenPreview: boolean | undefined;
   private readonly authTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
@@ -1318,6 +1331,7 @@ export class DeviceStreamSession {
     this.deviceId = deviceId;
     this.token = token;
     this.role = options.role;
+    this.allowLiveRead = options.allowLiveRead === true;
     this.codecs = [...options.codecs];
     this.initialLockscreenPreview =
       options.lockscreenPreview !== undefined
@@ -1533,9 +1547,9 @@ export class DeviceStreamSession {
     const snapshot = update || msgType === 'auth_ok' || msgType === 'telemetry';
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
         ('device_id' in parsed && parsed.device_id !== id) ||
-        (msgType === 'device_status' && !validStatus(parsed as unknown as DeviceStatusResponse, id)) ||
-        (snapshot && (!validSnapshot(parsed, id) || 'device' in parsed ||
-          !validTelemetry(parsed.telemetry, id))) ||
+        (msgType === 'device_status' && !validStatus(parsed as unknown as DeviceStatusResponse, id, this.allowLiveRead)) ||
+        (snapshot && (!validSnapshot(parsed, id, this.allowLiveRead) || 'device' in parsed ||
+          !validTelemetry(parsed.telemetry, id, this.allowLiveRead))) ||
         (msgType === 'auth_ok' && (this.authenticated || !validGate(parsed.gate_state))) ||
         (msgType === 'auth_error' && this.authenticated) ||
         (!this.authenticated && (msgType === 'device_status' || update || msgType === 'telemetry')) ||
@@ -1782,6 +1796,7 @@ export class UnioDeckClient {
   private wsBaseUrl: string;
   private token: string;
   private role: ClientRole;
+  private daemonProfile: DaemonProfile = 'offline-simulation-v2';
   private readonly fetchImpl: typeof fetch;
   private readonly webSocketFactory?: (url: string) => WebSocket;
 
@@ -1801,6 +1816,18 @@ export class UnioDeckClient {
 
   get currentRole(): ClientRole {
     return this.role;
+  }
+
+  get isLiveDev(): boolean {
+    return this.daemonProfile === 'live-dev-v2';
+  }
+
+  get profile(): DaemonProfile {
+    return this.daemonProfile;
+  }
+
+  setDaemonProfile(profile: DaemonProfile): void {
+    this.daemonProfile = profile;
   }
 
   get hasToken(): boolean {
@@ -1825,6 +1852,7 @@ export class UnioDeckClient {
   connectDeviceStream(deviceId: string, options: Omit<ConnectStreamOptions, 'role'> & { role?: ClientRole }): DeviceStreamSession {
     return new DeviceStreamSession(this.wsBaseUrl, deviceId, this.token, {
       role: options.role ?? this.role,
+      allowLiveRead: options.allowLiveRead ?? this.isLiveDev,
       codecs: options.codecs,
       lockscreenPreview: options.lockscreenPreview,
       authTimeoutMs: options.authTimeoutMs,
@@ -1836,16 +1864,21 @@ export class UnioDeckClient {
 
   async getHealth(): Promise<HealthResponse> {
     const health = await this.request<HealthResponse>('GET', '/api/v1/health', undefined, false);
-    if (!validSnapshot(health, '')) throw new Error('Invalid health response');
+    const allowLive = health?.profile === 'live-dev-v2';
+    if (!validSnapshot(health, '', allowLive)) throw new Error('Invalid health response');
+    if (health.profile === 'live-dev-v2' || health.profile === 'offline-simulation-v2') {
+      this.daemonProfile = health.profile;
+    }
     return health;
   }
 
   async listDevices(): Promise<DeviceSummary[]> {
     const res = await this.request<DeviceSummary[] | { devices: DeviceSummary[] }>('GET', '/api/v1/devices');
+    const allowLive = this.isLiveDev;
     if (!Array.isArray(res)) {
       if (!res || typeof res !== 'object') throw new Error('Invalid device list');
       const { devices, ...meta } = res;
-      if (!validSnapshot(meta, '') || 'device' in meta || 'device_id' in meta ||
+      if (!validSnapshot(meta, '', allowLive) || 'device' in meta || 'device_id' in meta ||
           'gate_state' in meta || 'lease_state' in meta || !Array.isArray(devices)) {
         throw new Error('Invalid device list');
       }
@@ -1853,7 +1886,7 @@ export class UnioDeckClient {
     const rows = Array.isArray(res) ? res : res.devices;
     const seen = new Set<string>();
     for (const row of rows) {
-      if (!validSummary(row, row?.device_id) || seen.has(row.device_id)) {
+      if (!validSummary(row, row?.device_id, allowLive) || seen.has(row.device_id)) {
         throw new Error('Invalid or duplicate device');
       }
       seen.add(row.device_id);
@@ -1869,9 +1902,16 @@ export class UnioDeckClient {
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/status`,
     );
-    if (!validStatus(v, deviceId) || v.device_id !== deviceId ||
-        v.live_read !== false || v.simulated !== true) {
-      throw new Error('Invalid offline snapshot');
+    const allowLive = this.isLiveDev;
+    if (!validStatus(v, deviceId, allowLive) || v.device_id !== deviceId) {
+      throw new Error('Invalid device status snapshot');
+    }
+    if (!allowLive) {
+      if (v.live_read !== false || v.simulated !== true) {
+        throw new Error('Invalid offline snapshot');
+      }
+    } else if (typeof v.live_read !== 'boolean' || typeof v.simulated !== 'boolean') {
+      throw new Error('Invalid live-dev status snapshot');
     }
     return v;
   }
@@ -2022,8 +2062,16 @@ export class UnioDeckClient {
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/takeover`,
     );
-    if (!validTakeover(v, deviceId) || v.live_read !== false) {
-      throw new Error('Invalid offline snapshot');
+    const allowLive = this.isLiveDev;
+    if (!validTakeover(v, deviceId, allowLive)) {
+      throw new Error('Invalid takeover status snapshot');
+    }
+    if (!allowLive) {
+      if (v.live_read !== false) {
+        throw new Error('Invalid offline snapshot');
+      }
+    } else if (v.live_read !== undefined && typeof v.live_read !== 'boolean') {
+      throw new Error('Invalid live-dev takeover snapshot');
     }
     return v;
   }
@@ -2035,7 +2083,7 @@ export class UnioDeckClient {
       `/api/v1/devices/${encodeURIComponent(deviceId)}/takeover`,
       {},
     );
-    if (!validTakeover(status, deviceId)) throw new Error('Invalid takeover');
+    if (!validTakeover(status, deviceId, this.isLiveDev)) throw new Error('Invalid takeover');
     return status;
   }
 

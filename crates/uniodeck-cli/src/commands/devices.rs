@@ -46,8 +46,10 @@ pub async fn run(ctx: &CliContext, args: DevicesArgs) -> Result<String> {
         }
         DevicesAction::Status { device_id } => {
             let val = ctx.status_snapshot(&device_id, false).await?;
+            let live_read = val["live_read"].as_bool().unwrap_or(false);
             let text = format!(
-                "live_read=false device={} adapter={} substate={} lease={} soc={}",
+                "live_read={} device={} adapter={} substate={} lease={} soc={}",
+                live_read,
                 val["device_id"].as_str().unwrap_or(&device_id),
                 val["adapter"].as_str().unwrap_or("-"),
                 val["substate"].as_str().unwrap_or("-"),

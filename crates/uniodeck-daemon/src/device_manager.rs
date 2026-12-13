@@ -9,7 +9,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -43,21 +43,24 @@ use uniodeck_proto::{
     InputEvent, InputEventKind, LogLevel, LogSource, TelemetrySnapshot,
 };
 use uniodeck_transport::{
-    DeviceLifecycleHandle, SentinelError, SentinelShellExecutor, SimulatedShellTransport,
-    shell_single_quote,
+    DeviceLifecycleHandle, HdcShellTransport, SentinelError, SentinelShellExecutor,
+    SimulatedShellTransport, shell_single_quote,
 };
 use uuid::Uuid;
 
-use crate::agent_session::{AgentLinkKind, AgentSessionHandle};
+use crate::agent_session::{AgentLinkKind, AgentSessionHandle, HostTofuStore, spawn_agent_session};
 pub(crate) use crate::auth::now_epoch_ms;
 use crate::auth::{AuthIoError, ensure_state_dir_0700};
 use crate::h264_mjpeg_bridge::{BridgeOutputFormat, H264ToMjpegBridge};
-use crate::lifecycle_exec::{execute_physical_flash_plan, execute_physical_reboot};
-use crate::live_collector::{
-    capture_live_screenshot, collect_faultlogger_filenames, collect_live_logs, dump_live_ui_tree,
-    flatten_arkui_layout_json,
+use crate::lifecycle_exec::{
+    execute_physical_flash_plan, execute_physical_power_guard, execute_physical_reboot,
 };
-use crate::live_streamer::DeviceStreamHub;
+use crate::live_collector::{
+    capture_live_screenshot, collect_faultlogger_filenames, collect_live_logs,
+    collect_live_telemetry_and_privacy, dump_live_ui_tree, flatten_arkui_layout_json,
+    parse_image_dimensions, probe_device_identity_via_hdc,
+};
+use crate::live_streamer::{DeviceStreamHub, spawn_device_live_worker};
 use crate::regression_runner::{execute_regression_suite, suite_basename};
 
 const MAX_TELEMETRY_HISTORY: usize = 2048;
@@ -68,16 +71,178 @@ const WAIT_ELEMENT_LIVE_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const WAIT_ELEMENT_MAX_TIMEOUT_MS: u64 = 60_000;
 
 const MAX_LOG_DEDUP_HASHES: usize = 4096;
+const LIVE_TELEMETRY_CACHE_TTL_MS: u64 = 1_500;
 
-/// Minimal valid 1x1 PNG image written as deterministic placeholder capture when no hardware
-/// display tap is streaming yet.
-const PLACEHOLDER_PNG_1X1: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x78, 0xcf, 0xc0, 0x00,
-    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
-    0x44, 0xae, 0x42, 0x60, 0x82,
-];
+/// Explicit daemon operational profile selected at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DaemonProfile {
+    #[default]
+    OfflineSimulation,
+    LiveDev,
+}
+
+/// RAII guard tracking active WebSocket sessions for idle-exit watchdog arbitration.
+#[derive(Debug)]
+pub struct WsConnectionGuard {
+    active_ws: Arc<AtomicUsize>,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        self.active_ws.fetch_sub(1, Ordering::AcqRel);
+        self.last_activity_ms
+            .store(now_epoch_ms(), Ordering::Release);
+    }
+}
+
+/// Encodes a valid 8-bit grayscale solid-black PNG of exact pixel dimensions `(width, height)`
+/// using standard zlib/DEFLATE Fixed Huffman RLE encoding without external crates.
+pub(crate) fn encode_solid_black_png(
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, DeviceManagerError> {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Err(DeviceManagerError::InvalidArgument(format!(
+            "invalid solid-black PNG dimensions {width}x{height}"
+        )));
+    }
+    let row_len = (width as usize)
+        .checked_add(1)
+        .ok_or_else(|| DeviceManagerError::Operation("PNG row width overflow".into()))?;
+    let total_raw = (height as usize)
+        .checked_mul(row_len)
+        .ok_or_else(|| DeviceManagerError::Operation("PNG buffer size overflow".into()))?;
+
+    let mut png = Vec::with_capacity(128 + (total_raw / 256).min(128 * 1024));
+    png.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 0; // color type 0: grayscale
+    ihdr[10] = 0; // compression 0
+    ihdr[11] = 0; // filter 0
+    ihdr[12] = 0; // interlace 0
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    let idat = deflate_zlib_all_zeros(total_raw);
+    push_png_chunk(&mut png, b"IDAT", &idat);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let crc = crc32_png(tag, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32_png(tag: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn deflate_zlib_all_zeros(total_bytes: usize) -> Vec<u8> {
+    struct BitWriter {
+        out: Vec<u8>,
+        acc: u32,
+        bits: u8,
+    }
+    impl BitWriter {
+        fn new(cap: usize) -> Self {
+            Self {
+                out: Vec::with_capacity(cap),
+                acc: 0,
+                bits: 0,
+            }
+        }
+        fn push_lsb(&mut self, val: u32, count: u8) {
+            self.acc |= (val & ((1u32 << count) - 1)) << self.bits;
+            self.bits += count;
+            while self.bits >= 8 {
+                self.out.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn push_msb(&mut self, code: u16, count: u8) {
+            for shift in (0..count).rev() {
+                self.push_lsb(u32::from((code >> shift) & 1), 1);
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.out.push((self.acc & 0xFF) as u8);
+            }
+            self.out
+        }
+    }
+
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+
+    let mut bw = BitWriter::new(32 + (total_bytes / 258) * 3);
+    // Standard zlib header (CMF=0x78, FLG=0x9C).
+    bw.out.push(0x78);
+    bw.out.push(0x9C);
+    // BFINAL=1, BTYPE=01 (Fixed Huffman) in LSB-first order.
+    bw.push_lsb(1, 1);
+    bw.push_lsb(1, 2);
+
+    if total_bytes > 0 {
+        // First literal byte 0x00 (Fixed Huffman 8-bit code 0x30).
+        bw.push_msb(0x30, 8);
+        let mut remaining = total_bytes - 1;
+        while remaining >= 3 {
+            let chunk = remaining.min(258);
+            let idx = LEN_BASE.partition_point(|&b| b <= chunk).saturating_sub(1);
+            let sym = 257 + idx;
+            if sym <= 279 {
+                bw.push_msb((sym - 256) as u16, 7);
+            } else {
+                bw.push_msb((192 + (sym - 280)) as u16, 8);
+            }
+            let extra_bits = LEN_EXTRA[idx];
+            if extra_bits > 0 {
+                bw.push_lsb((chunk - LEN_BASE[idx]) as u32, extra_bits);
+            }
+            // Distance 1 in Fixed Huffman: 5-bit code 0, zero extra bits.
+            bw.push_msb(0, 5);
+            remaining -= chunk;
+        }
+        for _ in 0..remaining {
+            bw.push_msb(0x30, 8);
+        }
+    }
+    // End of block symbol 256: 7-bit code 0.
+    bw.push_msb(0, 7);
+    let mut out = bw.finish();
+
+    // Adler-32 of `total_bytes` all-zero bytes: s1 = 1 constant, s2 = (total_bytes % 65521).
+    // Verify with modular arithmetic for arbitrary byte counts: every 0x00 keeps s1=1 and increments s2 by 1.
+    let s1 = 1u32;
+    let s2 = (total_bytes % 65_521) as u32;
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
 
 /// Wire-compatible transport summary matching `ui-web/src/api/client.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +437,8 @@ pub struct ForensicBundleResponseDto {
     pub sha256sums_path: String,
     pub outer_sha256sums_hash: String,
     pub privacy_blanked_intervals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_empty_reason: Option<String>,
     pub redaction_timeline_path: String,
     pub redaction_timeline: serde_json::Value,
 }
@@ -509,11 +676,12 @@ pub enum DeviceManagerError {
 
 /// Shell execution backend bound to a [`ManagedDevice`].
 ///
-/// Simulated devices strictly execute inside pure in-memory [`SimulatedShellTransport`] (never
-/// spawning host `/bin/sh`). Physical devices cannot enter this registry.
+/// Simulated devices execute inside pure in-memory [`SimulatedShellTransport`] (never spawning
+/// host `/bin/sh`), while `--live-dev` physical devices execute through validated [`HdcShellTransport`].
 #[derive(Debug, Clone)]
 pub enum DeviceShellExecutor {
     Simulated(SentinelShellExecutor<SimulatedShellTransport>),
+    Hdc(SentinelShellExecutor<HdcShellTransport>),
 }
 
 impl DeviceShellExecutor {
@@ -531,6 +699,7 @@ impl DeviceShellExecutor {
     ) -> Result<ShellExecutionResult, SentinelError> {
         match self {
             Self::Simulated(exec) => exec.execute(command, timeout).await,
+            Self::Hdc(exec) => exec.execute(command, timeout).await,
         }
     }
 }
@@ -583,6 +752,10 @@ pub struct ManagedDevice {
     pub idr_requests: AtomicU64,
     pub crash_count: AtomicU64,
     pub avc_count: AtomicU64,
+    baseline_crash_count: AtomicU64,
+    baseline_avc_count: AtomicU64,
+    baseline_initialized: AtomicBool,
+    kmsg_probe_state: AtomicU8,
     pub selinux_mode: RwLock<String>,
     pub last_telemetry_refresh_ms: AtomicU64,
     pub recent_log_hashes: Mutex<VecDeque<u64>>,
@@ -624,11 +797,15 @@ impl ManagedDevice {
     }
     pub fn try_set_agent_session(
         &self,
-        _: Arc<AgentSessionHandle>,
+        handle: Arc<AgentSessionHandle>,
     ) -> Result<(), DeviceManagerError> {
-        Err(DeviceManagerError::InvalidArgument(
-            "agent attachment disabled".into(),
-        ))
+        if self.is_simulated() {
+            return Err(DeviceManagerError::InvalidArgument(
+                "agent attachment disabled".into(),
+            ));
+        }
+        *self.agent_session.write() = Some(handle);
+        Ok(())
     }
 
     /// Diagnostic snapshot only. Pre-run frames cannot certify a run.
@@ -798,7 +975,8 @@ impl ManagedDevice {
     }
 
     /// Updates runtime negotiated capabilities reported by `uniodeck-agent`, preserving adapter
-    /// high-DPI resolution metadata when the agent reports generic placeholders or zero dimensions.
+    /// high-DPI resolution metadata when the agent reports generic placeholders or zero dimensions,
+    /// as well as host-verified `kmsg_pstore` probe results.
     pub fn update_live_capabilities(&self, mut caps: CapabilityManifestDto) {
         if caps.primary_width == 0
             || caps.primary_height == 0
@@ -813,7 +991,81 @@ impl ManagedDevice {
             caps.secondary_width = self.raw_capabilities.secondary_width;
             caps.secondary_height = self.raw_capabilities.secondary_height;
         }
+        match self.kmsg_probe_state.load(Ordering::Acquire) {
+            1 => {
+                caps.kmsg_pstore = false;
+                upsert_kmsg_detail(&mut caps.details, false, "kmsg_permission_denied");
+            }
+            2 => {
+                caps.kmsg_pstore = true;
+                upsert_kmsg_detail(&mut caps.details, true, "kmsg_probe_verified");
+            }
+            _ => {}
+        }
+        self.media_recorder
+            .lock()
+            .set_atomic_privacy_blank(caps.atomic_privacy_blank);
         *self.live_capabilities.write() = caps;
+    }
+
+    /// Synchronizes host-verified `kmsg_pstore` capability state into `live_capabilities`.
+    pub fn sync_kmsg_capability(&self, available: bool) {
+        self.kmsg_probe_state
+            .store(if available { 2 } else { 1 }, Ordering::Release);
+        let mut caps = self.live_capabilities.write();
+        caps.kmsg_pstore = available;
+        upsert_kmsg_detail(
+            &mut caps.details,
+            available,
+            if available {
+                "kmsg_probe_verified"
+            } else {
+                "kmsg_permission_denied"
+            },
+        );
+    }
+
+    /// Latches the initial pre-run / connection-time crash and AVC inventory baseline once.
+    pub fn capture_initial_anomaly_baseline(&self, crash_count: u64, avc_count: u64) {
+        if self
+            .baseline_initialized
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.baseline_crash_count
+                .store(crash_count, Ordering::Release);
+            self.baseline_avc_count.store(avc_count, Ordering::Release);
+        }
+    }
+
+    /// Explicitly resets the crash and AVC inventory baseline snapshot.
+    pub fn reset_anomaly_baseline(&self, crash_count: u64, avc_count: u64) {
+        self.baseline_crash_count
+            .store(crash_count, Ordering::Release);
+        self.baseline_avc_count.store(avc_count, Ordering::Release);
+        self.crash_count.store(crash_count, Ordering::Release);
+        self.avc_count.store(avc_count, Ordering::Release);
+        self.baseline_initialized.store(true, Ordering::Release);
+    }
+
+    /// Returns the latched baseline crash count (`0` if uninitialized).
+    #[must_use]
+    pub fn baseline_crash_count(&self) -> u64 {
+        if self.baseline_initialized.load(Ordering::Acquire) {
+            self.baseline_crash_count.load(Ordering::Acquire)
+        } else {
+            0
+        }
+    }
+
+    /// Returns the latched baseline SELinux AVC count (`0` if uninitialized).
+    #[must_use]
+    pub fn baseline_avc_count(&self) -> u64 {
+        if self.baseline_initialized.load(Ordering::Acquire) {
+            self.baseline_avc_count.load(Ordering::Acquire)
+        } else {
+            0
+        }
     }
 
     /// Returns a human-readable label for the active live video source.
@@ -1161,6 +1413,7 @@ impl ManagedDevice {
 
 /// Central daemon composition root coordinating adapters, devices, LeaseGate, logs, SQLite, and HIL.
 pub struct DeviceManager {
+    runtime_mode: DaemonProfile,
     state_dir: PathBuf,
     hdc_bin: String,
     fastboot_bin: String,
@@ -1171,6 +1424,11 @@ pub struct DeviceManager {
     bundler: Arc<ForensicBundler>,
     store: Arc<SqliteStore>,
     hil: Arc<SimulatedHilProvider>,
+    tofu_store: Option<Arc<HostTofuStore>>,
+    live_runtime_enabled: AtomicBool,
+    live_runtime: RwLock<Option<(std::sync::Weak<DeviceManager>, watch::Receiver<bool>)>>,
+    last_activity_ms: Arc<AtomicU64>,
+    active_ws_connections: Arc<AtomicUsize>,
 }
 
 impl DeviceManager {
@@ -1189,12 +1447,58 @@ impl DeviceManager {
 
     pub fn try_enable_live_agent_runtime(
         &self,
-        _: Arc<DeviceManager>,
-        _: watch::Receiver<bool>,
+        manager: Arc<DeviceManager>,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<(), DeviceManagerError> {
-        Err(DeviceManagerError::InvalidArgument(
-            "live agent disabled".into(),
-        ))
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            return Err(DeviceManagerError::InvalidArgument(
+                "live agent disabled".into(),
+            ));
+        }
+        *self.live_runtime.write() = Some((Arc::downgrade(&manager), shutdown));
+        self.live_runtime_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Returns active daemon operational profile (`OfflineSimulation` or `LiveDev`).
+    #[must_use]
+    pub const fn runtime_mode(&self) -> DaemonProfile {
+        self.runtime_mode
+    }
+
+    /// Records HTTP/WS activity timestamp for `--idle-exit-secs` watchdog tracking.
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(now_epoch_ms(), Ordering::Release);
+    }
+
+    /// Returns the most recent activity epoch millisecond timestamp.
+    #[must_use]
+    pub fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms.load(Ordering::Acquire)
+    }
+
+    /// Returns the current number of connected WebSocket clients.
+    #[must_use]
+    pub fn active_ws_connections(&self) -> usize {
+        self.active_ws_connections.load(Ordering::Acquire)
+    }
+
+    /// Acquires an RAII guard incrementing active WebSocket count until dropped.
+    #[must_use]
+    pub fn ws_connection_guard(&self) -> WsConnectionGuard {
+        self.active_ws_connections.fetch_add(1, Ordering::AcqRel);
+        self.touch_activity();
+        WsConnectionGuard {
+            active_ws: Arc::clone(&self.active_ws_connections),
+            last_activity_ms: Arc::clone(&self.last_activity_ms),
+        }
+    }
+
+    /// Overrides host `hdc` / `fastboot` binary paths inside offline unit tests.
+    pub fn set_tool_bins_for_test(&mut self, hdc_bin: &str, fastboot_bin: &str) {
+        self.hdc_bin = hdc_bin.to_owned();
+        self.fastboot_bin = fastboot_bin.to_owned();
     }
     pub async fn register_offline_model(
         &self,
@@ -1254,6 +1558,7 @@ impl DeviceManager {
             .unwrap_or_else(|| "fastboot".to_owned());
 
         Ok(Self {
+            runtime_mode: DaemonProfile::OfflineSimulation,
             state_dir,
             hdc_bin,
             fastboot_bin,
@@ -1264,6 +1569,63 @@ impl DeviceManager {
             bundler,
             store,
             hil,
+            tofu_store: None,
+            live_runtime_enabled: AtomicBool::new(false),
+            live_runtime: RwLock::new(None),
+            last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            active_ws_connections: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// Builds a `live-dev-v2` composition root supporting controlled physical discovery,
+    /// `HdcShellTransport`, TOFU keystore, `RegistryWatcher`, and `/proc/locks` flock inspection.
+    pub fn new_live_dev(
+        state_dir: PathBuf,
+        tokens: TokenConfig,
+        external_lease: Arc<dyn ExternalLeaseProvider>,
+        lease_config: LeaseGateConfig,
+        external_lock_path: Option<PathBuf>,
+    ) -> Result<Self, DeviceManagerError> {
+        ensure_state_dir_0700(&state_dir)?;
+        let lease_gates = Arc::new(
+            LeaseGateManager::isolated(tokens, Arc::clone(&external_lease), lease_config)
+                .with_external_lock(external_lock_path, false),
+        );
+        let bundler = Arc::new(ForensicBundler::new(&state_dir)?);
+        let store = Arc::new(SqliteStore::open_in_state_dir(&state_dir)?);
+        let hil = Arc::new(SimulatedHilProvider::new(SimulatorConfig::default()));
+        let tofu_store = Arc::new(
+            HostTofuStore::load_or_create(&state_dir).map_err(DeviceManagerError::Operation)?,
+        );
+        #[allow(unused_mut)]
+        let mut adapters: Vec<Arc<dyn DeviceAdapter>> = vec![Arc::new(GenericOhosAdapter::new())];
+
+        let hdc_bin = std::env::var("UNIODECK_HDC_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "hdc".to_owned());
+        let fastboot_bin = std::env::var("UNIODECK_FASTBOOT_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "fastboot".to_owned());
+
+        Ok(Self {
+            runtime_mode: DaemonProfile::LiveDev,
+            state_dir,
+            hdc_bin,
+            fastboot_bin,
+            adapters,
+            devices: RwLock::new(BTreeMap::new()),
+            lease_gates,
+            external_lease,
+            bundler,
+            store,
+            hil,
+            tofu_store: Some(tofu_store),
+            live_runtime_enabled: AtomicBool::new(false),
+            live_runtime: RwLock::new(None),
+            last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            active_ws_connections: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1357,38 +1719,85 @@ impl DeviceManager {
         &self,
         identity: DeviceIdentity,
     ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
-        self.register_device_with_mode(identity).await
+        self.register_device_with_mode(identity, true).await
     }
 
-    /// Legacy discovery cannot supply an exclusive, bound supervisor channel.
+    /// Registers a newly auto-discovered physical HDC device in `LiveDev` mode; strictly rejected in `OfflineSimulation`.
     pub async fn register_physical_discovered_device(
         &self,
-        _: DeviceIdentity,
+        mut identity: DeviceIdentity,
     ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
-        Err(DeviceManagerError::InvalidArgument(
-            "physical registration disabled".into(),
-        ))
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            return Err(DeviceManagerError::InvalidArgument(
+                "physical registration disabled".into(),
+            ));
+        }
+        if identity.serial.trim().is_empty() {
+            identity.serial = identity.device_id.clone();
+        }
+        let hdc = HdcShellTransport::try_with_binary(&self.hdc_bin, &identity.serial)
+            .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+        let probe_shell = DeviceShellExecutor::Hdc(SentinelShellExecutor::new(hdc));
+        if let Ok(probed) = probe_device_identity_via_hdc(&probe_shell).await {
+            if identity.product.is_none() {
+                identity.product = probed.product;
+            }
+            if identity.alias.is_none() {
+                identity.alias = probed.name.or(probed.model);
+            }
+        }
+        let dev = self.register_device_with_mode(identity, false).await?;
+        let _ = self
+            .refresh_live_telemetry(&dev.identity.device_id, true)
+            .await;
+        if self.live_runtime_enabled.load(Ordering::Acquire) {
+            let runtime_pair = self.live_runtime.read().clone();
+            if let Some((weak_mgr, shutdown_rx)) = runtime_pair
+                && let Some(mgr_arc) = weak_mgr.upgrade()
+                && let Some(ref tofu) = self.tofu_store
+            {
+                spawn_device_live_worker(
+                    Arc::clone(&mgr_arc),
+                    Arc::clone(&dev),
+                    shutdown_rx.clone(),
+                );
+                let agent_handle =
+                    spawn_agent_session(mgr_arc, Arc::clone(&dev), Arc::clone(tofu), shutdown_rx);
+                let _ = dev.try_set_agent_session(agent_handle);
+            }
+        }
+        Ok(dev)
     }
 
-    /// Compatibility only for explicit simulator serials. Never infer from a device alias.
+    /// Registers a device: in `OfflineSimulation`, only explicit `SIM-`/`SIM_` simulated identities
+    /// are permitted; in `LiveDev`, physical identities bind [`HdcShellTransport`].
     pub async fn register_device(
         &self,
         identity: DeviceIdentity,
     ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
-        let serial = identity.serial.to_ascii_uppercase();
-        if !(serial.starts_with("SIM-") || serial.starts_with("SIM_")) || serial.len() <= 4 {
-            return Err(DeviceManagerError::InvalidArgument(
-                "simulation only".into(),
-            ));
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            let serial = identity.serial.to_ascii_uppercase();
+            if !(serial.starts_with("SIM-") || serial.starts_with("SIM_")) || serial.len() <= 4 {
+                return Err(DeviceManagerError::InvalidArgument(
+                    "simulation only".into(),
+                ));
+            }
+            return self.register_simulated_device(identity).await;
         }
-        self.register_simulated_device(identity).await
+        let simulated = is_simulated_identity(&identity);
+        self.register_device_with_mode(identity, simulated).await
     }
 
     async fn register_device_with_mode(
         &self,
         mut identity: DeviceIdentity,
+        simulated: bool,
     ) -> Result<Arc<ManagedDevice>, DeviceManagerError> {
-        let simulated = true;
+        if !simulated && self.runtime_mode != DaemonProfile::LiveDev {
+            return Err(DeviceManagerError::InvalidArgument(
+                "physical registration disabled in offline-simulation mode".into(),
+            ));
+        }
         if identity.device_id.trim().is_empty() {
             return Err(DeviceManagerError::InvalidArgument(
                 "device_id must not be empty".to_owned(),
@@ -1397,7 +1806,7 @@ impl DeviceManager {
         if identity.serial.trim().is_empty() {
             identity.serial = identity.device_id.clone();
         }
-        let shell_executor = {
+        let shell_executor = if simulated {
             if identity.serial.starts_with('-') || identity.serial.chars().any(char::is_control) {
                 return Err(DeviceManagerError::InvalidArgument(format!(
                     "invalid device serial '{}'",
@@ -1407,6 +1816,10 @@ impl DeviceManager {
             DeviceShellExecutor::Simulated(SentinelShellExecutor::new(
                 SimulatedShellTransport::new(),
             ))
+        } else {
+            let hdc = HdcShellTransport::try_with_binary(&self.hdc_bin, &identity.serial)
+                .map_err(|e| DeviceManagerError::InvalidArgument(e.to_string()))?;
+            DeviceShellExecutor::Hdc(SentinelShellExecutor::new(hdc))
         };
         let adapter = self.select_adapter(&identity);
         let raw_caps = adapter.default_capabilities();
@@ -1661,6 +2074,10 @@ impl DeviceManager {
             idr_requests: AtomicU64::new(0),
             crash_count: AtomicU64::new(0),
             avc_count: AtomicU64::new(0),
+            baseline_crash_count: AtomicU64::new(0),
+            baseline_avc_count: AtomicU64::new(0),
+            baseline_initialized: AtomicBool::new(false),
+            kmsg_probe_state: AtomicU8::new(0),
             selinux_mode: RwLock::new(initial_selinux_mode),
             last_telemetry_refresh_ms: AtomicU64::new(0),
             recent_log_hashes: Mutex::new(VecDeque::with_capacity(MAX_LOG_DEDUP_HASHES)),
@@ -1710,28 +2127,76 @@ impl DeviceManager {
         self.devices.read().keys().cloned().collect()
     }
 
-    /// No physical backend is installed in this manager.
+    /// Refreshes real hardware telemetry, privacy/DPMS state, `kmsg_pstore` probe capability,
+    /// and initial anomaly baselines in `LiveDev` mode; rejected in `OfflineSimulation`.
     pub async fn refresh_live_telemetry(
         &self,
         device_id: &str,
-        _force: bool,
+        force: bool,
     ) -> Result<(), DeviceManagerError> {
-        self.get_device(device_id)?;
-        Err(DeviceManagerError::InvalidArgument(
-            "no live telemetry in simulator".into(),
-        ))
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            self.get_device(device_id)?;
+            return Err(DeviceManagerError::InvalidArgument(
+                "no live telemetry in simulator".into(),
+            ));
+        }
+        let dev = self.get_device(device_id)?;
+        if dev.is_simulated() || dev.lifecycle.state() != DeviceSubstate::SubstateHmosOnline {
+            return Ok(());
+        }
+        let now_ms = now_epoch_ms();
+        let last = dev.last_telemetry_refresh_ms.load(Ordering::Relaxed);
+        if !force && now_ms.saturating_sub(last) < LIVE_TELEMETRY_CACHE_TTL_MS {
+            return Ok(());
+        }
+        let snap = collect_live_telemetry_and_privacy(&dev.shell_executor, now_ms).await?;
+        dev.update_telemetry(snap.telemetry, now_ms.saturating_mul(1000));
+        dev.set_privacy_state(snap.privacy);
+        if let Some(mode) = snap.selinux_mode {
+            dev.set_selinux_mode(mode);
+        }
+        if snap.crash_count.is_some() || snap.avc_count.is_some() {
+            dev.capture_initial_anomaly_baseline(
+                snap.crash_count.unwrap_or(0),
+                snap.avc_count.unwrap_or(0),
+            );
+        }
+        if let Some(crashes) = snap.crash_count {
+            dev.crash_count.store(crashes, Ordering::Relaxed);
+        }
+        if let Some(avcs) = snap.avc_count {
+            dev.avc_count.store(avcs, Ordering::Relaxed);
+        }
+        if let Some(kmsg_ok) = snap.kmsg_pstore_available {
+            dev.sync_kmsg_capability(kmsg_ok);
+        }
+        dev.last_telemetry_refresh_ms
+            .store(now_ms, Ordering::Relaxed);
+        Ok(())
     }
+
     pub async fn list_devices_live(&self) -> Vec<DeviceSummaryDto> {
+        if self.runtime_mode == DaemonProfile::LiveDev {
+            let ids = self.registered_device_ids();
+            for id in &ids {
+                let _ = self.refresh_live_telemetry(id, false).await;
+            }
+        }
         self.list_devices()
     }
+
     pub async fn device_status_live(
         &self,
         device_id: &str,
     ) -> Result<DeviceStatusDto, DeviceManagerError> {
-        self.get_device(device_id)?;
-        Err(DeviceManagerError::InvalidArgument(
-            "live status requires supervisor".into(),
-        ))
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            self.get_device(device_id)?;
+            return Err(DeviceManagerError::InvalidArgument(
+                "live status requires supervisor".into(),
+            ));
+        }
+        let _ = self.refresh_live_telemetry(device_id, false).await;
+        self.device_status(device_id)
     }
 
     /// Lists summaries for all registered devices.
@@ -1834,16 +2299,21 @@ impl DeviceManager {
         let mut real_luma_frame: Option<(u32, u32, Vec<u8>)> = None;
 
         if privacy_blanked {
-            // Privacy/lockscreen active: NEVER invoke snapshot_display on sensitive content.
-            write_file_0600(&image_path, PLACEHOLDER_PNG_1X1)?;
+            // Privacy/lockscreen active: NEVER invoke snapshot_display on sensitive content,
+            // and write a real solid-black PNG matching the declared pixel dimensions.
+            let black_png = encode_solid_black_png(width, height)?;
+            write_file_0600(&image_path, &black_png)?;
         } else if dev.is_simulated() {
-            let mut frame_bytes = PLACEHOLDER_PNG_1X1.to_vec();
+            let mut frame_bytes = encode_solid_black_png(width, height)?;
             if let Some(strategy) = dev.adapter.capture_strategy()
                 && let Ok(frame) = strategy.capture_single(display_id).await
                 && !frame.privacy_blanked
                 && !frame.data.is_empty()
             {
-                if frame.width > 0 && frame.height > 0 {
+                if let Some((dw, dh)) = parse_image_dimensions(&frame.data) {
+                    width = dw;
+                    height = dh;
+                } else if frame.width > 0 && frame.height > 0 {
                     width = frame.width;
                     height = frame.height;
                 }
@@ -2587,6 +3057,9 @@ impl DeviceManager {
             let sources = query.sources.as_deref().unwrap_or(&[]);
             let fetch_cap = query.limit.unwrap_or(200).clamp(50, 400);
             if let Ok(lines) = collect_live_logs(&dev.shell_executor, sources, fetch_cap).await {
+                if lines.iter().any(|l| l.source == LogSource::Kmsg) {
+                    dev.sync_kmsg_capability(true);
+                }
                 ingest_deduped_live_logs(&dev, lines);
             }
         }
@@ -2623,7 +3096,8 @@ impl DeviceManager {
         );
         req.device_serial = (!dev.is_simulated()).then(|| dev.identity.serial.clone());
         req.window_sec = window_sec;
-        req.atomic_privacy_blank = dev.raw_capabilities.atomic_privacy_blank;
+        let live_atomic = dev.live_capabilities.read().atomic_privacy_blank;
+        req.atomic_privacy_blank = live_atomic;
 
         let timeline: Vec<SubstateTimelineEvent> = dev
             .lifecycle
@@ -2651,22 +3125,24 @@ impl DeviceManager {
         req.ui_tree_privacy_blanked = dev.privacy_state.read().blanked;
         let observed_crashes = usize::try_from(dev.observed_crash_count()).unwrap_or(usize::MAX);
         let observed_avcs = usize::try_from(dev.observed_avc_count()).unwrap_or(usize::MAX);
+        let baseline_crashes = usize::try_from(dev.baseline_crash_count()).unwrap_or(usize::MAX);
+        let baseline_avcs = usize::try_from(dev.baseline_avc_count()).unwrap_or(usize::MAX);
         let avc_mode = if dev.selinux_mode.read().eq_ignore_ascii_case("enforcing") {
             AvcMode::Phase2Enforcing
         } else {
             AvcMode::Phase1Ledger
         };
         req.crash_delta = CrashDeltaReport {
-            baseline_count: 0,
+            baseline_count: baseline_crashes,
             after_count: observed_crashes,
-            delta: observed_crashes,
+            delta: observed_crashes.saturating_sub(baseline_crashes),
             ..CrashDeltaReport::default()
         };
         req.avc_delta = AvcDeltaReport {
             mode: avc_mode,
-            baseline_count: 0,
+            baseline_count: baseline_avcs,
             after_count: observed_avcs,
-            delta: observed_avcs,
+            delta: observed_avcs.saturating_sub(baseline_avcs),
             ..AvcDeltaReport::default()
         };
 
@@ -2681,19 +3157,38 @@ impl DeviceManager {
         ensure_dir_0700(&tmp_stage)?;
         let _stage_cleanup = TempDirCleanupGuard(tmp_stage.clone());
 
-        let split_res = {
+        let (split_res, recorder_enabled) = {
             let recorder = dev.media_recorder.lock();
-            if !recorder.ring().gops().is_empty() || !recorder.all_blank_intervals().is_empty() {
+            let enabled = recorder.is_recording_enabled();
+            let res = if !recorder.ring().gops().is_empty()
+                || !recorder.all_blank_intervals().is_empty()
+            {
                 recorder.export_split_clips(&tmp_stage, None, None).ok()
             } else {
                 None
-            }
+            };
+            (res, enabled)
         };
         if let Some(export) = split_res {
             for clip_path in &export.clip_paths {
                 let _ = tighten_existing_file_0600(clip_path);
             }
             let _ = req.attach_media_split_export(&export);
+        }
+        // Authoritative live `atomic_privacy_blank` overrides any stale cached recorder flag.
+        req.atomic_privacy_blank = live_atomic;
+        if req.media_clips.is_empty() {
+            let (tel, _) = *dev.telemetry.read();
+            let dpms_off = !tel.primary_dpms_on() && !tel.secondary_dpms_on();
+            req.ring_empty_reason = Some(if dpms_off {
+                "当前窗口无视频帧（0.00 s）：设备处于息屏状态（DPMS=OFF）且无实时推流输入，并非编码器或文件损坏".to_owned()
+            } else if !live_atomic && !recorder_enabled {
+                "当前窗口无视频帧（0.00 s）：atomic_privacy_blank=false 非原子隐私模式下默认关闭后台环录，并非编码器或文件损坏".to_owned()
+            } else if !req.privacy_intervals.is_empty() {
+                "当前窗口无视频帧（0.00 s）：观察窗口内画面全部处于隐私黑幕保护区间并已按规范拦截丢弃，并非编码器损坏".to_owned()
+            } else {
+                "当前窗口无视频帧（0.00 s）：当前窗口无推流编码帧写入环录缓冲（未开启推流服务或无屏幕刷新），并非编码器损坏".to_owned()
+            });
         }
 
         let output = self.bundler.create_bundle(&req)?;
@@ -2782,6 +3277,7 @@ impl DeviceManager {
             sha256sums_path: out.sha256sums_path.display().to_string(),
             outer_sha256sums_hash: out.outer_sha256sums_hash,
             privacy_blanked_intervals: out.privacy_blanked_intervals,
+            ring_empty_reason: out.ring_empty_reason,
             redaction_timeline_path: redaction_timeline_path.display().to_string(),
             redaction_timeline,
         })
@@ -2934,12 +3430,43 @@ impl DeviceManager {
             }
             "power_guard" => {
                 let policy = power_policy(params)?;
-                let result = dev.adapter.apply_power_guard(&dev.identity, &policy).await;
+                let result = if dev.is_simulated() || self.runtime_mode != DaemonProfile::LiveDev {
+                    dev.adapter.apply_power_guard(&dev.identity, &policy).await
+                } else {
+                    execute_physical_power_guard(&dev, &policy).await
+                };
                 Ok(power_response(dev.substate_str(), &policy, result))
             }
-            "stage1_read" | "stage1_exec" | "ms_bind" => Err(DeviceManagerError::InvalidArgument(
-                "physical operation disabled".into(),
-            )),
+            "stage1_read" | "stage1_exec" => {
+                if dev.is_simulated() || self.runtime_mode != DaemonProfile::LiveDev {
+                    return Err(DeviceManagerError::InvalidArgument(
+                        "physical operation disabled".into(),
+                    ));
+                }
+                Ok(LifecycleResponseDto {
+                    ok: false,
+                    substate: dev.substate_str().to_owned(),
+                    guard_verdict: None,
+                    detail: format!(
+                        "lifecycle op '{op}' requires a Stage-1 serial adapter (not enabled in this build)"
+                    ),
+                    artifact_path: None,
+                })
+            }
+            "ms_bind" => {
+                if dev.is_simulated() || self.runtime_mode != DaemonProfile::LiveDev {
+                    return Err(DeviceManagerError::InvalidArgument(
+                        "physical operation disabled".into(),
+                    ));
+                }
+                Ok(LifecycleResponseDto {
+                    ok: false,
+                    substate: dev.substate_str().to_owned(),
+                    guard_verdict: None,
+                    detail: "lifecycle op 'ms_bind' requires a privileged overlay adapter (not enabled in this build)".to_owned(),
+                    artifact_path: None,
+                })
+            }
             other => Err(DeviceManagerError::InvalidArgument(format!(
                 "unsupported lifecycle op '{other}'"
             ))),
@@ -3404,6 +3931,28 @@ struct TempDirCleanupGuard(PathBuf);
 impl Drop for TempDirCleanupGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_simulated_identity(identity: &DeviceIdentity) -> bool {
+    let serial_lower = identity.serial.trim().to_ascii_lowercase();
+    let id_lower = identity.device_id.trim().to_ascii_lowercase();
+    serial_lower.starts_with("sim-")
+        || serial_lower.starts_with("sim_")
+        || id_lower.starts_with("sim-")
+        || id_lower.starts_with("ohos-sim-")
+}
+
+fn upsert_kmsg_detail(details: &mut Vec<CapabilityItemDto>, available: bool, reason: &str) {
+    if let Some(item) = details.iter_mut().find(|it| it.name == "kmsg_pstore") {
+        item.available = available;
+        item.reason = reason.to_owned();
+    } else {
+        details.push(CapabilityItemDto {
+            name: "kmsg_pstore".to_owned(),
+            available,
+            reason: reason.to_owned(),
+        });
     }
 }
 
@@ -4052,5 +4601,177 @@ mod tests {
         assert_eq!(dev.stream_hub.human_yuv_preview_viewers(), 0);
         assert!(dev.normal_yuv_tx.borrow().is_none());
         assert!(dev.human_preview_yuv_tx.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn defect_2_3_4_5_6_audit_regressions() {
+        let work = test_state_dir("audit_5defects");
+        let mut mgr = DeviceManager::new_live_dev(
+            work.path().join("state"),
+            TokenConfig::new("h".repeat(64), "a".repeat(64)),
+            Arc::new(StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+            None,
+        )
+        .expect("live_dev mgr");
+        mgr.set_tool_bins_for_test(
+            "/nonexistent-hdc-binary-for-unit-test",
+            "/nonexistent-fastboot-binary-for-unit-test",
+        );
+
+        let dev = mgr
+            .register_physical_discovered_device(DeviceIdentity {
+                device_id: "MOCK-LIVE-AUDIT".to_owned(),
+                serial: "MOCK-LIVE-AUDIT".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..DeviceIdentity::default()
+            })
+            .await
+            .expect("register physical device in live_dev mode");
+        assert!(!dev.is_simulated());
+
+        // Defect #2: `capabilities.kmsg_pstore` syncs with verified telemetry/log acquisition and
+        // stays coherent across subsequent agent capability refreshes.
+        assert!(
+            !mgr.device_status("MOCK-LIVE-AUDIT")
+                .unwrap()
+                .capabilities
+                .kmsg_pstore
+        );
+        dev.sync_kmsg_capability(true);
+        let mut refreshed_caps = dev.live_capabilities.read().clone();
+        refreshed_caps.kmsg_pstore = false; // simulate agent lacking direct /dev/kmsg read
+        refreshed_caps.atomic_privacy_blank = false;
+        dev.update_live_capabilities(refreshed_caps);
+        let st_after_kmsg = mgr.device_status("MOCK-LIVE-AUDIT").unwrap();
+        assert!(st_after_kmsg.capabilities.kmsg_pstore);
+        assert!(
+            st_after_kmsg
+                .capabilities
+                .details
+                .iter()
+                .any(|d| d.name == "kmsg_pstore" && d.available)
+        );
+        dev.sync_kmsg_capability(false);
+        assert!(
+            !mgr.device_status("MOCK-LIVE-AUDIT")
+                .unwrap()
+                .capabilities
+                .kmsg_pstore
+        );
+
+        // Defect #3: `screen_capture` privacy-blanked PNG on disk IHDR MUST match JSON `width` & `height`.
+        {
+            let mut lc = dev.live_capabilities.write();
+            lc.primary_width = 1440;
+            lc.primary_height = 3200;
+        }
+        dev.set_privacy_state(PrivacyStateDto {
+            blanked: true,
+            flag_secure: false,
+            lockscreen_active: true,
+            password_input_focused: false,
+            reason: Some("lockscreen_active".to_owned()),
+            updated_at_ms: now_epoch_ms(),
+        });
+        let cap = mgr
+            .capture_screen("MOCK-LIVE-AUDIT", 0, false)
+            .await
+            .expect("blanked capture");
+        assert!(cap.privacy_blanked);
+        let png_bytes = fs::read(&cap.image_path).expect("read solid black PNG");
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let ihdr_w = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
+        let ihdr_h = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+        assert_eq!((ihdr_w, ihdr_h), (cap.width, cap.height));
+        assert_eq!(
+            parse_image_dimensions(&png_bytes),
+            Some((cap.width, cap.height))
+        );
+
+        // Verify valid zlib/DEFLATE solid-black decode using Python zlib if available.
+        let py_check = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import sys, struct, zlib; b = open(sys.argv[1], 'rb').read(); p = 8; idat = bytearray()\nwhile p < len(b):\n  l, t = struct.unpack('>I4s', b[p:p+8]);\n  if t == b'IDAT': idat.extend(b[p+8:p+8+l])\n  p += 12 + l\nraw = zlib.decompress(bytes(idat)); assert len(raw) == int(sys.argv[3]) * (1 + int(sys.argv[2])) and raw == bytes(len(raw))")
+            .arg(&cap.image_path)
+            .arg(cap.width.to_string())
+            .arg(cap.height.to_string())
+            .output()
+            .expect("run python3 zlib check");
+        assert!(
+            py_check.status.success(),
+            "solid-black PNG failed standard zlib check: {}",
+            String::from_utf8_lossy(&py_check.stderr)
+        );
+
+        // Defect #6: Crash & AVC baseline snapshot +delta computation (30 -> 30 => +0, 30 -> 32 => +2).
+        dev.reset_anomaly_baseline(30, 12);
+        // Simulate DPMS OFF for Defect #5 check.
+        dev.update_telemetry(TelemetrySnapshot::default(), 1_000_000);
+
+        // Defect #4 (atomic_privacy_blank = false) & Defect #5 (0.00s empty ring reason).
+        {
+            let mut lc = dev.live_capabilities.write();
+            lc.atomic_privacy_blank = false;
+            dev.media_recorder.lock().set_atomic_privacy_blank(false);
+        }
+        let fb_false = mgr
+            .create_forensic_bundle_dto("MOCK-LIVE-AUDIT", 60, "audit_check")
+            .expect("bundle with atomic=false");
+        assert_eq!(fb_false.redaction_timeline["atomic_privacy_blank"], false);
+        assert!(
+            fb_false
+                .summary_markdown
+                .contains("`atomic_privacy_blank`): `false`")
+        );
+        assert!(
+            fb_false
+                .ring_empty_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("息屏"))
+        );
+        assert!(
+            fb_false.redaction_timeline["ring_empty_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("息屏"))
+        );
+        assert!(
+            fb_false
+                .summary_markdown
+                .contains("新增崩溃数: **+0**（基线 `30` -> 运行后 `30`）")
+        );
+        assert!(
+            fb_false
+                .summary_markdown
+                .contains("SELinux AVC 增量: **+0**")
+        );
+
+        // Now simulate 2 new crashes + 3 new AVCs AND atomic_privacy_blank = true.
+        dev.record_crash(2);
+        dev.record_avc(3);
+        {
+            let mut lc = dev.live_capabilities.write();
+            lc.atomic_privacy_blank = true;
+            dev.media_recorder.lock().set_atomic_privacy_blank(true);
+        }
+        let fb_true = mgr
+            .create_forensic_bundle_dto("MOCK-LIVE-AUDIT", 60, "audit_check_true")
+            .expect("bundle with atomic=true");
+        assert_eq!(fb_true.redaction_timeline["atomic_privacy_blank"], true);
+        assert!(
+            fb_true
+                .summary_markdown
+                .contains("`atomic_privacy_blank`): `true`")
+        );
+        assert!(
+            fb_true
+                .summary_markdown
+                .contains("新增崩溃数: **+2**（基线 `30` -> 运行后 `32`）")
+        );
+        assert!(
+            fb_true
+                .summary_markdown
+                .contains("SELinux AVC 增量: **+3**")
+        );
     }
 }

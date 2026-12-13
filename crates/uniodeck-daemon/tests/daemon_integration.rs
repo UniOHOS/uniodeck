@@ -2035,3 +2035,286 @@ async fn phase7_privacy_blank_h264_lockscreen_preview_vs_agent_and_forensic_zero
 
     daemon.shutdown().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_dev_dual_mode_flock_gate_discovery_and_idle_exit_watchdog() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use uniodeck_daemon::discovery::{DiscoveryBackend, DiscoveryPollSnapshot};
+    use uniodeck_daemon::{DaemonProfile, start_live_dev_daemon};
+
+    struct MockDisc(DiscoveryPollSnapshot);
+    impl DiscoveryBackend for MockDisc {
+        fn poll(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DiscoveryPollSnapshot> + Send + '_>>
+        {
+            let s = self.0.clone();
+            Box::pin(async move { s })
+        }
+    }
+
+    let work = test_workdir("live_dev_e2e");
+    let state_dir = work.path().join("state");
+    let reg_path = work.path().join("SESSION-REGISTRY.md");
+    let lock_path = work.path().join("device.lock");
+    fs::write(&lock_path, b"").expect("create lock file");
+
+    let idle_doc = "\
+# Workspace Session Registry
+
+## 一、当前独占资源租约（Device Lease）
+
+| 字段 | 当前值 |
+| --- | --- |
+| **锁状态** | **`IDLE`（空闲测试）** |
+| **持锁会话** | 无 |
+";
+    let locked_doc = "\
+# Workspace Session Registry
+
+## 一、当前独占资源租约（Device Lease）
+
+| 字段 | 当前值 |
+| --- | --- |
+| **锁状态** | **`LIVE_LOCK`（实机验证）** |
+| **持锁会话** | **[11111111-2222-4333-8444-555555555555](conversation://11111111-2222-4333-8444-555555555555)**（实机联调） |
+";
+    fs::write(&reg_path, idle_doc).expect("write idle registry");
+
+    let py_script = r#"
+import fcntl, sys
+f = open(sys.argv[1], "r+")
+fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+print("LOCKED", flush=True)
+sys.stdin.read()
+"#;
+    let mut flock_child = Command::new("python3")
+        .arg("-c")
+        .arg(py_script)
+        .arg(&lock_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn flock child");
+    let child_pid = flock_child.id();
+    let mut ready = String::new();
+    BufReader::new(flock_child.stdout.take().expect("stdout"))
+        .read_line(&mut ready)
+        .expect("read LOCKED");
+    assert_eq!(ready.trim(), "LOCKED");
+
+    let mut cfg = DaemonLaunchConfig {
+        profile: DaemonProfile::LiveDev,
+        state_dir: state_dir.clone(),
+        registry_path: Some(reg_path.clone()),
+        device_lock_path: Some(lock_path),
+        auto_discover: true,
+        discovery_interval: Duration::from_millis(60),
+        idle_exit_timeout: Some(Duration::from_millis(280)),
+        discovery_backend: Some(Arc::new(MockDisc(DiscoveryPollSnapshot {
+            hdc_serials: vec!["MOCK-LIVE-DEV-01".to_owned()],
+            fastboot_targets: vec![],
+            stage1_serial_nodes: vec![],
+        }))),
+        hdc_bin: Some("/nonexistent-hdc-binary-for-unit-test".to_owned()),
+        fastboot_bin: Some("/nonexistent-fastboot-binary-for-unit-test".to_owned()),
+        ..DaemonLaunchConfig::default()
+    };
+    cfg.ui_dist_dir = None;
+
+    let mut daemon = start_live_dev_daemon(cfg).await.expect("start live-dev");
+    let daemon_json = daemon.daemon_json_path.clone();
+    assert!(daemon_json.is_file());
+
+    let client = loopback_http_client();
+    let base = daemon.base_url();
+    let human = daemon.runtime_info.human_token.clone();
+    let agent = daemon.runtime_info.agent_token.clone();
+    let self_caller = "kettu:11111111-2222-4333-8444-555555555555";
+
+    // 1. `/api/v1/health` advertises `live-dev-v2` + `mode: live-dev`.
+    let health: serde_json::Value = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .expect("health")
+        .json()
+        .await
+        .expect("health json");
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["profile"], "live-dev-v2");
+    assert_eq!(health["mode"], "live-dev");
+
+    // 2. `/api/v1/devices` & targeted status return `live_read: true` and `simulated: false`.
+    let list_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&human)
+        .send()
+        .await
+        .expect("devices list")
+        .json()
+        .await
+        .expect("list json");
+    assert_eq!(list_json["live_read"], true);
+    assert_eq!(list_json["devices"][0]["device_id"], "MOCK-LIVE-DEV-01");
+    assert_eq!(list_json["devices"][0]["simulated"], false);
+    assert_eq!(list_json["devices"][0]["live_read"], true);
+
+    let st_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/devices/MOCK-LIVE-DEV-01/status"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", self_caller)
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("status json");
+    assert_eq!(st_json["live_read"], true);
+    assert_eq!(st_json["simulated"], false);
+
+    // 3. IDLE registry + held flock blocks AI mutation with 403 ERR_EXTERNAL_FLOCK_CONFLICT.
+    let conflict = client
+        .post(format!("{base}/api/v1/devices/MOCK-LIVE-DEV-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", self_caller)
+        .json(&serde_json::json!({"action": "tap", "x": 100, "y": 100}))
+        .send()
+        .await
+        .expect("ui-act conflict");
+    assert_eq!(conflict.status(), StatusCode::FORBIDDEN);
+    let conflict_body: serde_json::Value = conflict.json().await.expect("conflict json");
+    assert_eq!(conflict_body["code"], "ERR_EXTERNAL_FLOCK_CONFLICT");
+
+    // 4. HeldBySelf registry allows LeaseGate check (passes 403/423) and records `holder_pids`.
+    let reg_tmp = work.path().join("SESSION-REGISTRY.md.tmp");
+    fs::write(&reg_tmp, locked_doc).expect("write tmp locked");
+    fs::rename(&reg_tmp, &reg_path).expect("rename locked");
+    let tk_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/devices/MOCK-LIVE-DEV-01/takeover"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", self_caller)
+        .send()
+        .await
+        .expect("takeover status")
+        .json()
+        .await
+        .expect("takeover json");
+    assert_eq!(tk_json["live_read"], true);
+    assert_eq!(tk_json["external_lease"]["state"], "held_by_self");
+    assert_eq!(tk_json["external_flock"]["locked"], true);
+    assert!(
+        tk_json["external_flock"]["holder_pids"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(u64::from(child_pid))))
+    );
+
+    let ui_res = client
+        .post(format!("{base}/api/v1/devices/MOCK-LIVE-DEV-01/ui-act"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", self_caller)
+        .json(&serde_json::json!({"action": "tap", "x": 100, "y": 100}))
+        .send()
+        .await
+        .expect("ui-act authorized");
+    // Must not fail at LeaseGate (403/423); fails at dummy nonexistent hdc transport instead.
+    assert_ne!(ui_res.status(), StatusCode::FORBIDDEN);
+    assert_ne!(ui_res.status(), StatusCode::LOCKED);
+
+    // 5. Active WebSocket keeps idle watchdog alive past idle timeout.
+    let ws_url = format!("{}/ws/v1/devices/MOCK-LIVE-DEV-01", daemon.ws_base_url());
+    let mut ws_req = ws_url.into_client_request().expect("ws req");
+    ws_req.headers_mut().insert(
+        "Origin",
+        HeaderValue::from_str(&base).expect("origin header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect");
+    ws.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "auth",
+            "token": human,
+            "role": "spectator",
+            "codecs": ["mjpeg"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("ws auth");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("auth_ok");
+
+    tokio::time::sleep(Duration::from_millis(360)).await;
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .expect("alive during ws")
+            .status(),
+        StatusCode::OK
+    );
+    assert!(daemon_json.is_file());
+
+    // 6. Disconnecting WS lets idle watchdog exit cleanly and remove daemon.json.
+    drop(ws);
+    tokio::time::timeout(Duration::from_secs(3), daemon.wait_for_stop())
+        .await
+        .expect("watchdog must stop daemon after WS closes and idle timeout elapses");
+    assert!(
+        !daemon_json.exists(),
+        "daemon.json MUST be removed on idle-exit shutdown"
+    );
+
+    drop(flock_child.stdin.take());
+    let _ = flock_child.wait();
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_watchdog_resets_on_http_activity_and_cleans_daemon_json() {
+    use uniodeck_daemon::{DaemonProfile, start_live_dev_daemon};
+
+    let work = test_workdir("live_dev_http_keepalive");
+    let mut cfg = DaemonLaunchConfig {
+        profile: DaemonProfile::LiveDev,
+        state_dir: work.path().join("state"),
+        auto_discover: false,
+        idle_exit_timeout: Some(Duration::from_millis(240)),
+        hdc_bin: Some("/nonexistent-hdc-binary-for-unit-test".to_owned()),
+        fastboot_bin: Some("/nonexistent-fastboot-binary-for-unit-test".to_owned()),
+        ..DaemonLaunchConfig::default()
+    };
+    cfg.ui_dist_dir = None;
+
+    let mut daemon = start_live_dev_daemon(cfg).await.expect("start daemon");
+    let daemon_json = daemon.daemon_json_path.clone();
+    let client = loopback_http_client();
+    let base = daemon.base_url();
+
+    // Ping every 100ms for 400ms (> 240ms timeout) -> HTTP activity resets timer and keeps daemon alive.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .expect("keepalive health")
+            .status();
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert!(daemon_json.is_file());
+
+    // Stop sending requests -> watchdog shuts down and cleans daemon.json.
+    tokio::time::timeout(Duration::from_secs(3), daemon.wait_for_stop())
+        .await
+        .expect("watchdog stops after HTTP goes idle");
+    assert!(!daemon_json.exists());
+    daemon.shutdown().await;
+}

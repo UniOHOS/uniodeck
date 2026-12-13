@@ -370,3 +370,181 @@ async fn missing_or_malformed_snapshot_identity_fails_before_state_access() {
         }
     }
 }
+
+#[tokio::test]
+async fn cli_supports_live_dev_daemon_flags_live_read_status_and_ui() {
+    let work = test_workdir("cli_live_dev");
+    let state_dir = work.path().join("state");
+    let state_str = state_dir.display().to_string();
+    let reg_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../uniodeck-core/tests/fixtures/kettu_live_lock.md");
+
+    // Verify `--live-dev` CLI parsing succeeds and rejects conflicting offline flags.
+    let parsed_live = Cli::try_parse_from([
+        "uniodeck",
+        "--state-dir",
+        &state_str,
+        "daemon",
+        "start",
+        "--live-dev",
+        "--registry-path",
+        &reg_path.display().to_string(),
+        "--device-lock-path",
+        &work.path().join("dev.lock").display().to_string(),
+        "--idle-exit-secs",
+        "120",
+        "--no-auto-discover",
+    ])
+    .expect("parse live-dev start");
+    match parsed_live.command {
+        uniodeck_cli::Commands::Daemon(da) => match da.action {
+            uniodeck_cli::commands::daemon::DaemonAction::Start {
+                bind,
+                registry_path,
+                sidecar_ports,
+                ui_dist,
+                live_dev,
+                offline_workbench,
+                sim_device,
+                device_lock_path,
+                idle_exit_secs,
+                no_auto_discover,
+            } => {
+                assert!(live_dev);
+                let (cfg, _) = uniodeck_cli::commands::daemon::build_launch_config(
+                    bind,
+                    state_dir.clone(),
+                    registry_path,
+                    sidecar_ports,
+                    ui_dist,
+                    live_dev,
+                    offline_workbench,
+                    sim_device,
+                    device_lock_path,
+                    idle_exit_secs,
+                    no_auto_discover,
+                )
+                .expect("build live-dev launch cfg");
+                assert_eq!(cfg.profile, uniodeck_daemon::DaemonProfile::LiveDev);
+                assert!(!cfg.auto_discover);
+                assert_eq!(
+                    cfg.idle_exit_timeout,
+                    Some(std::time::Duration::from_secs(120))
+                );
+            }
+            _ => panic!("expected Start"),
+        },
+        _ => panic!("expected Daemon"),
+    }
+
+    assert!(
+        uniodeck_cli::commands::daemon::build_launch_config(
+            "127.0.0.1:0".parse().unwrap(),
+            state_dir.clone(),
+            Some(reg_path.clone()),
+            vec![],
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .is_err(),
+        "offline daemon start must reject --registry-path"
+    );
+    assert!(
+        uniodeck_cli::commands::daemon::build_launch_config(
+            "127.0.0.1:0".parse().unwrap(),
+            state_dir.clone(),
+            None,
+            vec![],
+            None,
+            true,
+            true,
+            None,
+            None,
+            None,
+            false,
+        )
+        .is_err(),
+        "--live-dev must reject --offline-workbench"
+    );
+
+    // Spin up in-process live-dev daemon (zero physical hdc) and verify CLI `status`, `devices status`, `takeover status`, and `ui`.
+    let cfg = DaemonLaunchConfig {
+        profile: uniodeck_daemon::DaemonProfile::LiveDev,
+        state_dir: state_dir.clone(),
+        registry_path: Some(reg_path),
+        auto_discover: false,
+        hdc_bin: Some("/nonexistent-offline-hdc".to_owned()),
+        fastboot_bin: Some("/nonexistent-offline-fastboot".to_owned()),
+        ..DaemonLaunchConfig::default()
+    };
+    let daemon = uniodeck_daemon::start_live_dev_daemon(cfg)
+        .await
+        .expect("start live-dev daemon");
+    daemon
+        .state
+        .devices
+        .register_physical_discovered_device(DeviceIdentity {
+            device_id: "ohos-cli-live-01".to_owned(),
+            serial: "LIVE-CLI-01".to_owned(),
+            alias: Some("CLI Live Device".to_owned()),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register physical device");
+
+    let dm_status = run_cli(&state_str, &["--json", "daemon", "status"])
+        .await
+        .expect("daemon status");
+    let dm_json: Value = serde_json::from_str(&dm_status).unwrap();
+    assert_eq!(dm_json["profile"], "live-dev-v2");
+
+    let dev_st = run_cli(
+        &state_str,
+        &[
+            "--json",
+            "--caller-session-id",
+            "test:ui",
+            "devices",
+            "status",
+            "ohos-cli-live-01",
+        ],
+    )
+    .await
+    .expect("live devices status");
+    let dev_json: Value = serde_json::from_str(&dev_st).unwrap();
+    assert_eq!(dev_json["live_read"], Value::Bool(true));
+
+    let tk_st = run_cli(
+        &state_str,
+        &[
+            "--json",
+            "--caller-session-id",
+            "test:ui",
+            "takeover",
+            "status",
+            "ohos-cli-live-01",
+        ],
+    )
+    .await
+    .expect("live takeover status");
+    let tk_json: Value = serde_json::from_str(&tk_st).unwrap();
+    assert_eq!(tk_json["live_read"], Value::Bool(true));
+
+    let ui_out = run_cli(
+        &state_str,
+        &["--json", "--caller-session-id", "test:ui", "ui"],
+    )
+    .await
+    .expect("ui under live-dev-v2");
+    let ui_json: Value = serde_json::from_str(&ui_out).unwrap();
+    assert_eq!(ui_json["profile"], "live-dev-v2");
+    assert!(ui_json["url"].as_str().unwrap().contains("#token="));
+
+    daemon.shutdown().await;
+}

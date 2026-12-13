@@ -27,6 +27,11 @@ pub async fn run(ctx: &CliContext, args: UiArgs) -> Result<String> {
         "ui requires an explicit --caller-session-id namespace:session"
     );
     let info = ctx.load_daemon()?;
+    let profile = ctx
+        .get_health(&info)
+        .await
+        .ok()
+        .and_then(|h| h.get("profile").and_then(|v| v.as_str()).map(str::to_owned));
     let mut url = info.ui_bootstrap_for(&ctx.caller_session_id)?;
     if args.role == UiRole::Spectator {
         url.push_str("&role=spectator")
@@ -40,6 +45,7 @@ pub async fn run(ctx: &CliContext, args: UiArgs) -> Result<String> {
         "bind_addr": info.bind_addr,
         "role": role_str,
         "version": info.version,
+        "profile": profile,
     });
     ctx.render_output(&payload, &url)
 }

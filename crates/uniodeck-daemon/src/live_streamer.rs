@@ -848,7 +848,9 @@ pub fn spawn_device_live_worker(
     dev: Arc<ManagedDevice>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    if !dev.is_simulated(){return}
+    if !dev.is_simulated() {
+        return;
+    }
     tokio::spawn(async move {
         let mut last_tel_push = Instant::now() - Duration::from_secs(10);
         let mut last_log_push = Instant::now() - Duration::from_secs(10);

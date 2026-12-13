@@ -2,13 +2,15 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing::{error, info};
 use uniodeck_adapters::DeviceIdentity;
-use uniodeck_core::resolve_state_dir;
+use uniodeck_core::{ENV_DEVICE_LOCK_PATH, resolve_state_dir};
 use uniodeck_daemon::{
-    DaemonLaunchConfig, ENV_SIDECAR_WEB_PORT, discover_ui_dist_dir, run_selftest, start_daemon,
+    DaemonLaunchConfig, DaemonProfile, ENV_SIDECAR_WEB_PORT, discover_ui_dist_dir, run_selftest,
+    start_daemon,
 };
 
 #[derive(Debug, Parser)]
@@ -46,7 +48,19 @@ struct CliArgs {
     #[arg(long)]
     offline_workbench: bool,
 
-    /// Compatibility flag. Physical discovery is always disabled.
+    /// Explicit physical development control-plane mode (`live-dev-v2`).
+    #[arg(long)]
+    live_dev: bool,
+
+    /// Optional external collaborative advisory lock file checked strictly read-only via `/proc/locks`.
+    #[arg(long)]
+    device_lock_path: Option<PathBuf>,
+
+    /// Automatically shut down cleanly after N idle seconds with zero HTTP/WS activity.
+    #[arg(long)]
+    idle_exit_secs: Option<u64>,
+
+    /// Compatibility flag (disables discovery in offline/live-dev when set).
     #[arg(long)]
     no_auto_discover: bool,
 
@@ -66,9 +80,9 @@ async fn main() -> std::process::ExitCode {
         .init();
 
     let args = CliArgs::parse();
-    if !offline_allowed(&args) {
+    if !args.selftest && !launch_mode_allowed(&args) {
         error!(
-            "only explicit offline simulation supported here, use supervised managed_status for reads"
+            "explicit mode flag required (--offline-workbench, --sim-device, or --live-dev); registry/lock flags are valid only under --live-dev"
         );
         return std::process::ExitCode::FAILURE;
     }
@@ -99,28 +113,53 @@ async fn main() -> std::process::ExitCode {
         sidecar_ports.push(port);
     }
 
-    let registry_path = args.registry_path.or_else(|| {
-        std::env::var_os("UNIODECK_REGISTRY_PATH")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
+    let registry_path = if args.live_dev {
+        args.registry_path.or_else(|| {
+            std::env::var_os("UNIODECK_REGISTRY_PATH")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    } else {
+        None
+    };
+
+    let device_lock_path = if args.live_dev {
+        args.device_lock_path.or_else(|| {
+            std::env::var_os(ENV_DEVICE_LOCK_PATH)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    } else {
+        None
+    };
 
     let ui_dist_dir = args.ui_dist.or_else(discover_ui_dist_dir);
 
-    // Physical access is a separate, supervisor-only composition root.
-    let auto_discover = false;
+    let profile = if args.live_dev {
+        DaemonProfile::LiveDev
+    } else {
+        DaemonProfile::OfflineSimulation
+    };
+    let auto_discover = args.live_dev && !args.no_auto_discover;
+    let idle_exit_timeout = args
+        .idle_exit_secs
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs);
 
     let cfg = DaemonLaunchConfig {
+        profile,
         bind_addr: args.bind,
         state_dir,
         registry_path,
+        device_lock_path,
         sidecar_ports,
         ui_dist_dir,
         auto_discover,
+        idle_exit_timeout,
         ..DaemonLaunchConfig::default()
     };
 
-    let handle = match start_daemon(cfg).await {
+    let mut handle = match start_daemon(cfg).await {
         Ok(h) => h,
         Err(err) => {
             error!("failed to start uniodeckd: {err}");
@@ -145,11 +184,17 @@ async fn main() -> std::process::ExitCode {
     info!(
         bind_addr = %handle.bind_addr,
         daemon_json = %handle.daemon_json_path.display(),
+        profile = ?profile,
         adapters = ?handle.state.devices.registered_adapter_names(),
         "uniodeckd listening on loopback"
     );
 
-    wait_for_shutdown_signal().await;
+    tokio::select! {
+        () = wait_for_shutdown_signal() => {},
+        () = handle.wait_for_stop() => {
+            info!("uniodeckd idle-exit watchdog triggered clean shutdown");
+        }
+    }
     info!("uniodeckd shutting down");
     handle.shutdown().await;
     std::process::ExitCode::SUCCESS
@@ -181,9 +226,20 @@ async fn wait_for_shutdown_signal() {
 }
 
 fn offline_allowed(args: &CliArgs) -> bool {
-    !(args.registry_path.is_some()
-        || std::env::var_os("UNIODECK_REGISTRY_PATH").is_some()
-        || (!args.selftest && !args.offline_workbench && args.sim_device.is_none()))
+    !args.live_dev
+        && !(args.registry_path.is_some()
+            || args.device_lock_path.is_some()
+            || args.idle_exit_secs.is_some()
+            || std::env::var_os("UNIODECK_REGISTRY_PATH").is_some()
+            || (!args.selftest && !args.offline_workbench && args.sim_device.is_none()))
+}
+
+fn launch_mode_allowed(args: &CliArgs) -> bool {
+    if args.live_dev {
+        !args.offline_workbench && args.sim_device.is_none()
+    } else {
+        offline_allowed(args)
+    }
 }
 
 #[test]
@@ -195,8 +251,23 @@ fn launch_contract() {
     ] {
         let args = CliArgs::try_parse_from(std::iter::once("uniodeckd").chain(argv)).unwrap();
         assert!(offline_allowed(&args));
+        assert!(launch_mode_allowed(&args));
     }
-    assert!(!offline_allowed(
+    assert!(!launch_mode_allowed(
         &CliArgs::try_parse_from(["uniodeckd"]).unwrap()
     ));
+    let live_args = CliArgs::try_parse_from([
+        "uniodeckd",
+        "--live-dev",
+        "--registry-path",
+        "test_registry.md",
+        "--idle-exit-secs",
+        "300",
+    ])
+    .unwrap();
+    assert!(!offline_allowed(&live_args));
+    assert!(launch_mode_allowed(&live_args));
+    let conflicting =
+        CliArgs::try_parse_from(["uniodeckd", "--live-dev", "--offline-workbench"]).unwrap();
+    assert!(!launch_mode_allowed(&conflicting));
 }

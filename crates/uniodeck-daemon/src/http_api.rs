@@ -17,8 +17,12 @@ use uniodeck_hil::{HilError, HilStatus};
 use uniodeck_proto::{LogLevel, LogSource};
 
 use crate::AppState;
-use crate::auth::{ApiError, DAEMON_VERSION, authenticate_headers, validate_origin_header};
-use crate::device_manager::{DeviceManagerError, RegressionRequestDto, UiActRequestDto};
+use crate::auth::{
+    ApiError, AuthenticatedCaller, DAEMON_VERSION, authenticate_headers, validate_origin_header,
+};
+use crate::device_manager::{
+    DaemonProfile, DeviceManagerError, RegressionRequestDto, UiActRequestDto,
+};
 use crate::ws_hub::ws_device_handler;
 
 /// Builds the complete Axum router with outer exact-origin CORS middleware, all `/api/v1/*`,
@@ -80,6 +84,7 @@ async fn cors_origin_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    state.devices.touch_activity();
     let origin_header = req.headers().get(header::ORIGIN).cloned();
     let Some(raw_origin) = origin_header else {
         return next.run(req).await;
@@ -203,11 +208,20 @@ async fn health_handler(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     validate_origin_header(&headers, &state.origin_allowlist)?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "version": DAEMON_VERSION,
-        "profile":"offline-simulation-v2",
-    })))
+    let body = match state.devices.runtime_mode() {
+        DaemonProfile::OfflineSimulation => serde_json::json!({
+            "ok": true,
+            "version": DAEMON_VERSION,
+            "profile": "offline-simulation-v2",
+        }),
+        DaemonProfile::LiveDev => serde_json::json!({
+            "ok": true,
+            "profile": "live-dev-v2",
+            "mode": "live-dev",
+            "version": DAEMON_VERSION,
+        }),
+    };
+    Ok(Json(body))
 }
 
 /// `GET /api/v1/devices`
@@ -215,11 +229,54 @@ async fn list_devices_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
-    let devices = state.devices.list_devices();
-    Ok(Json(
-        serde_json::json!({ "devices": devices,"live_read":false }),
-    ))
+    let caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    if state.devices.runtime_mode() == DaemonProfile::OfflineSimulation {
+        let devices = state.devices.list_devices();
+        return Ok(Json(
+            serde_json::json!({ "devices": devices, "live_read": false }),
+        ));
+    }
+
+    // `live-dev-v2`: require human_token OR an agent caller with an explicit valid X-UnioDeck-Caller.
+    if let AuthenticatedCaller::Agent {
+        caller_session_id, ..
+    } = &caller
+    {
+        let valid = caller_session_id
+            .as_deref()
+            .filter(|id| {
+                !id.is_empty()
+                    && !id.ends_with(':')
+                    && id.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+                    && !matches!(*id, "agent-readonly" | "human-operator" | "uniodeck-cli")
+                    && id
+                        .strip_prefix("py-sdk-")
+                        .is_none_or(|s| !s.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .is_some();
+        if !valid {
+            return Err(ApiError::from_lease_gate(
+                LeaseGateError::MissingCallerSessionId,
+            ));
+        }
+    }
+    let devices = state.devices.list_devices_live().await;
+    let live_read = devices.is_empty() || devices.iter().any(|d| !d.simulated);
+    let device_vals: Vec<serde_json::Value> = devices
+        .into_iter()
+        .map(|d| {
+            let dev_live = !d.simulated;
+            let mut val = serde_json::to_value(d).unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("live_read".to_owned(), serde_json::Value::Bool(dev_live));
+            }
+            val
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "devices": device_vals,
+        "live_read": live_read,
+    })))
 }
 
 /// `GET /api/v1/devices/{id}/status`
@@ -249,12 +306,29 @@ async fn device_status_handler(
             "Expected a single target",
         ));
     }
-    let status = state
-        .devices
-        .device_status(&device_id)
-        .map_err(map_manager_error)?;
+    let (status, live_read) = match state.devices.runtime_mode() {
+        DaemonProfile::OfflineSimulation => {
+            let st = state
+                .devices
+                .device_status(&device_id)
+                .map_err(map_manager_error)?;
+            (st, false)
+        }
+        DaemonProfile::LiveDev => {
+            let st = state
+                .devices
+                .device_status_live(&device_id)
+                .await
+                .map_err(map_manager_error)?;
+            let lr = !st.simulated;
+            (st, lr)
+        }
+    };
     let mut val = serde_json::to_value(status).map_err(|e| ApiError::internal(e.to_string()))?;
-    val["live_read"] = false.into();
+    val["live_read"] = live_read.into();
+    if let Some(dev_obj) = val.get_mut("device").and_then(|v| v.as_object_mut()) {
+        dev_obj.insert("live_read".to_owned(), live_read.into());
+    }
     Ok(Json(val))
 }
 
@@ -634,14 +708,15 @@ async fn get_takeover_handler(
             "Expected a single target",
         ));
     }
-    let _ = state
+    let dev = state
         .devices
         .get_device(&device_id)
         .map_err(map_manager_error)?;
     let gate = state.devices.lease_gates().gate_for(&device_id);
     let status = gate.status(_id).await;
+    let live_read = state.devices.runtime_mode() == DaemonProfile::LiveDev && !dev.is_simulated();
     let mut val = serde_json::to_value(status).map_err(|e| ApiError::internal(e.to_string()))?;
-    val["live_read"] = false.into();
+    val["live_read"] = live_read.into();
     Ok(Json(val))
 }
 
