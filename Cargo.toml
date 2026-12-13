@@ -26,7 +26,7 @@ anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "json"] }
 base64 = "0.22"
-blake2 = "0.10"
+blake2 = "0.11"
 bytes = "1"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
