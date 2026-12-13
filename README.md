@@ -1,21 +1,166 @@
+**English** | [简体中文](./README.zh-CN.md)
+
 # UnioDeck
 
-UnioDeck is a full-lifecycle HarmonyOS NEXT / OpenHarmony device testing, real-time mirroring and control, multi-source observability, forensic bundling, and automation platform.
+**Full-Lifecycle HarmonyOS NEXT / OpenHarmony Device Testing, Real-Time Mirroring, Forensic Bundling, and Lease-Gated Automation Platform**
 
-For the Chinese overview, see [README.zh-CN.md](./README.zh-CN.md).
-For frozen protocol and control-plane specifications, see [protocol/spec/](./protocol/spec/).
+[![CI Status](https://img.shields.io/github/actions/workflow/status/UniOHOS/uniodeck/ci.yml?branch=main&label=CI&style=flat-square&color=0A59F7)](https://github.com/UniOHOS/uniodeck/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v0.2.0-0A59F7?style=flat-square)](https://github.com/UniOHOS/uniodeck/releases/tag/v0.2.0)
+[![License](https://img.shields.io/badge/License-Apache--2.0-0A59F7?style=flat-square)](./LICENSE)
+[![Docs Portal](https://img.shields.io/badge/Docs-Portal-090D16?style=flat-square)](https://uniohos.github.io/docs/tools/uniodeck)
 
-## Architecture Overview
+<p align="center">
+  <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck Six-Layer Unidirectional Architecture" />
+</p>
 
-UnioDeck follows a strict 6-layer unidirectional dependency design with a single local control-plane daemon (`uniodeckd`):
+UnioDeck is a pure-source, cross-platform host workbench designed for HarmonyOS NEXT and OpenHarmony system bring-up, kernel/driver diagnostics, and deterministic regression verification across **Fastboot**, **Stage-1 early serial**, **Recovery**, and **running OS** stages. Governed by a single loopback daemon (`uniodeckd` bound strictly to `127.0.0.1`), it delivers an identical human UI across a standalone **Tauri v2 desktop app** (`uniodeck-desktop`) and **browser workbench** (`uniodeck ui`), alongside a **lean 12-tool MCP server** (`uniodeck-mcp`), a **13-command CLI** (`uniodeck`), and a **Python/YAML regression SDK**.
 
-1. `protocol/` - Fixed 16-byte stream-multiplexing header + Protobuf (`nanopb` / `prost`) control plane (`Ch0`) + zero-copy binary media/input/log streams (`Ch1..Ch6`) + cross-language golden vectors.
-2. `device-agent/` - Pure C11 OHOS musl `aarch64` PIE (`uniodeck-agent`) with vendored `Monocypher` (`Noise_IK`) and `nanopb`, supporting USB-to-Wi-Fi hot-failover and source-level Privacy Blanker.
-3. `crates/` - Single-owner Rust daemon (`uniodeckd`, supporting dual profiles `offline-simulation-v2` and `--live-dev` / `live-dev-v2`), 9-substate lifecycle engine, 60s compressed GOP ring buffer + zero-reencode MP4 remuxer, read-only `SESSION-REGISTRY.md` watcher + `/proc/locks` flock probe + atomic `LeaseGate`, SQLite WAL cross-version baseline store, 12-tool lean MCP server (`uniodeck-mcp` with hold-lock `--live-dev` autostart), and CLI (`uniodeck`).
-4. `adapters/` - Pluggable device and HIL boundary (`generic-ohos`, optional external device adapters, and `hil` hardware-in-the-loop providers). Core layers contain zero device-specific identifiers.
-5. `integrations/` - Self-contained Antigravity plugin (lean 12-tool non-eager MCP server + `uniodeck` skill, no embedded Sidecar) and Python/YAML regression SDK.
-6. `ui-web/` & `desktop-tauri/` - Shared TypeScript Web UI with polymorphic `<VideoSurface>` (WebCodecs / fMP4 / MJPEG fallback), served identically in the standalone Tauri v2 desktop app (`uniodeck-desktop`, `--live-dev` by default with `--offline` fallback) and browser (`uniodeck ui`).
+> **Frozen Specifications & Scope**: Wire multiplexing (`mux-frame-v1`), `Noise_IK` transport encryption (`noise-ik-v1`), daemon REST/WebSocket contracts (`daemon-api-v1`), and the 12-tool MCP surface (`mcp-tools-v1`) live in [`protocol/spec/`](./protocol/spec/). This public repository contains pure source code, cross-language golden test vectors, and documentation only (zero proprietary binaries or device-specific identifiers in core layers).
 
-## License
+---
 
-Core platform licensed under Apache-2.0. Vendored third-party components (`third_party/monocypher`, `third_party/nanopb`) retain their respective permissive licenses (CC0/BSD-2-Clause and zlib).
+## 1. Why UnioDeck & Core Capabilities
+
+| Capability | Engineering Design & Guarantees |
+| :--- | :--- |
+| **Dual-Profile Isolation Safety** | Strictly separates **`offline-simulation-v2`** (`--offline-workbench` / `--sim-device`) from **`live-dev-v2`** (`--live-dev`) via `/api/v1/health`. Bare no-flag `uniodeckd` invocation fails closed and refuses startup. |
+| **High-FPS Polymorphic Mirroring** | Fixed 16-byte little-endian priority multiplexer (`Ch0..Ch6`, `CH_CONTROL > CH_INPUT > CH_TELEMETRY > CH_AUDIO > CH_VIDEO_* > CH_LOGS`), USB `hdc fport` (`SO_PEERCRED` `uid 0/2000`) with `Noise_IK_25519_ChaChaPoly_BLAKE2b` Wi-Fi hot-failover, source-level `FLAG_PRIVACY_BLANK` zero-pixel blanking, and polymorphic `<VideoSurface>` (WebCodecs / WebGL2 YUV / MSE fMP4 / MJPEG). |
+| **60s Zero-Reencode GOP Forensics** | In-memory `<= 96 MiB` compressed H.264/H.265 GOP ring buffer exports compliant MP4 clips alongside linear-time 18-category PII redaction across dual directories (`redacted_shareable/` + `raw_private/` `0700` + dual `SHA256SUMS`). |
+| **Read-Only Lease & Flock Gate** | `RegistryWatcher` (`O_RDONLY \| O_NOFOLLOW`) and non-intrusive `/proc/locks` flock inspection feed a 4-state `LeaseGate` (`STANDALONE_IDLE`, `AI_ACTIVE`, `DRAINING_ATOMIC`, `HUMAN_OWNED`) with `403 ERR_EXTERNAL_FLOCK_CONFLICT` and `423` human-takeover protection. |
+| **Lean 12-Tool Non-Eager MCP** | Self-contained workspace plugin (`integrations/antigravity-plugin`) exposing 12 coarse-grained `mcp_uniodeck_ctl_*` tools (`23..32` chars `<= 64`-char host limit), zero Base64 image bloat (`<= 4096 B` inline JSON with disk spill), and hold-lock `--live-dev` autostart with idle shutdown. |
+| **Consistent UI & Honest Baselines** | Native Tauri v2 `uniodeck-desktop` and browser `uniodeck ui` share `@uniodeck/ui` without IDE Sidecar coupling. SQLite WAL cross-version comparisons enforce a 17-field SHA-256 result commitment and emit `INCONCLUSIVE` whenever hardware evidence is incomplete. |
+
+---
+
+## 2. Six-Layer Architecture & Workspace Layout
+
+UnioDeck enforces strict unidirectional dependencies from the wire protocol and C11 target agent up through pluggable adapters and host interfaces:
+
+| Layer | Directory / Crate | Role & Key Artifacts |
+| :---: | :--- | :--- |
+| **L1** | [`protocol/`](./protocol/) & `uniodeck-proto` | Protobuf v3 schema (`control.proto`), `prost` / `nanopb` bindings, 16-byte mux framing, `Noise_IK` spec & codecs, fixed binary `CH_INPUT` / `CH_LOGS` / `CH_TELEMETRY`, and `34` binary golden test vectors (`protocol/vectors/*.bin`). |
+| **L2** | [`device-agent/`](./device-agent/) | Pure C11 OHOS `aarch64` musl PIE (`uniodeck-agent`) and host verification build (`uniodeck-agent-host`), `uitest-ext/`, vendored `third_party/monocypher` and `third_party/nanopb`, flight ring, `TOFU` peer allowlist, and Privacy Blanker. |
+| **L3** | [`crates/`](./crates/) & [`tests/adversarial/`](./tests/adversarial/) | Host control plane across focused Rust crates: `uniodeck-transport` (13-variant lifecycle FSM, `hdc` tunnel, Wi-Fi failover, sentinel shell), `uniodeck-media` (Annex-B parser, 60s fMP4 ring, privacy splitter, visual anomaly detector), `uniodeck-core` (`LeaseGate`, `/proc/locks`, `RegistryWatcher`, redactor, forensic bundler, SQLite WAL & `baseline_diff`), `uniodeck-adapters`, `uniodeck-hil`, `uniodeck-daemon` (`uniodeckd`), `uniodeck-mcp` (`uniodeck-mcp`), `uniodeck-cli` (`uniodeck`), plus `tools/managed-read/` isolated host reference. |
+| **L4** | [`adapters/`](./adapters/) | Trait boundary (`uniodeck-adapters`) decoupling all core layers from device specifics. Ships [`adapters/generic-ohos/`](./adapters/generic-ohos/) (`uniodeck-adapter-generic`) and `helper_bridge_hap/` portable ArkUI bridge reference. |
+| **L5** | [`integrations/`](./integrations/) | [`integrations/antigravity-plugin/`](./integrations/antigravity-plugin/) (self-contained MCP plugin + `uniodeck` operational skill) and [`integrations/python-sdk/`](./integrations/python-sdk/) (Python `>= 3.10` / YAML regression runner, action recorder, baseline assertions). |
+| **L6** | [`ui-web/`](./ui-web/) & [`desktop-tauri/`](./desktop-tauri/) | Shared TypeScript `@uniodeck/ui` frontend (Vite + WebGL2/WebCodecs/fMP4/MJPEG `<VideoSurface>`, dual-screen stage, forensic drawer, takeover banner, baseline diff view) packaged identically for browser serving and standalone Tauri v2 `uniodeck-desktop` (excluded from root Cargo workspace so headless builds need zero desktop GUI libraries). |
+
+<details>
+<summary><strong>Reference: 13 CLI Subcommands (<code>uniodeck</code>) &amp; 12 MCP Tools (<code>mcp_uniodeck_ctl_*</code>)</strong></summary>
+
+- **CLI Subcommands (`uniodeck <subcommand>`)**: `daemon` (`status | start | selftest`), `devices` (`list | status`), `shell`, `capture`, `logs`, `forensic`, `flash-check`, `stage1` (`capabilities | read | exec`), `recovery`, `takeover` (`status | acquire | handback | force-unlock`), `baseline` (`diff | regression`), `hil`, `ui` (`--role control | spectator`).
+- **12 MCP Tools (`protocol/spec/mcp-tools-v1.md`)**:
+  - *Read-only / Snapshot*: `device_status`, `screen_capture`, `ui_tree`, `logs_query`, `forensic_bundle`, `baseline_diff`, `takeover_status`
+  - *LeaseGate / Atomic-Gated*: `ui_act`, `shell_exec`, `lifecycle_op`, `regression_run`, `hil_control`
+
+</details>
+
+---
+
+## 3. 30-Second Quick Start
+
+All commands below operate purely from public sources with zero physical hardware required.
+
+### Prerequisites (Ubuntu 24.04 / Linux)
+
+- Rust stable toolchain (`edition = "2024"`), `protobuf-compiler`, `clang`, `ffmpeg`, and `pnpm` (with Node.js) for `@uniodeck/ui`.
+
+```bash
+git clone https://github.com/UniOHOS/uniodeck.git
+cd uniodeck
+```
+
+### Step A: Build & Verify Core Workspace and C11 Host Agent
+
+```bash
+# Rust workspace compilation & full test suite (runs offline-simulation-v2 tests deterministically)
+cargo check --workspace
+cargo test --workspace
+
+# Release binaries: target/release/{uniodeckd,uniodeck,uniodeck-mcp}
+cargo build --release --bins
+
+# Pure-C11 device-agent host build & 5-mode test suite
+make -C device-agent host
+make -C device-agent test
+```
+
+### Step B: Launch Isolated Offline Workbench (`offline-simulation-v2`)
+
+Keep all state and temporary paths on NVMe disk (never `/tmp` or `/dev/shm`), and unset any external registry environment variable before launching `offline-simulation-v2`:
+
+```bash
+export UNIODECK_STATE_DIR="$HOME/.local/state/uniodeck-demo"
+export UNIODECK_TMP_DIR="$UNIODECK_STATE_DIR/tmp"
+mkdir -p "$UNIODECK_STATE_DIR" "$UNIODECK_TMP_DIR"
+
+# 1. Run built-in daemon loopback self-test
+./target/release/uniodeckd --selftest
+
+# 2. Start isolated loopback daemon with simulated battery device
+env -u UNIODECK_REGISTRY_PATH ./target/release/uniodeckd \
+  --offline-workbench --sim-device demo &
+DAEMON_PID=$!
+
+# 3. Query daemon profile, simulated device telemetry, and browser bootstrap URL
+./target/release/uniodeck daemon status
+./target/release/uniodeck --caller-session-id demo:quickstart devices status demo
+./target/release/uniodeck --caller-session-id demo:quickstart ui
+
+# 4. Stop the demo daemon cleanly
+kill "$DAEMON_PID"
+```
+
+### Step C: Verify Shared Web UI (`@uniodeck/ui`) & Python SDK
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter @uniodeck/ui typecheck
+pnpm --filter @uniodeck/ui test
+pnpm --filter @uniodeck/ui build
+```
+
+> **Live Hardware Mode (`live-dev-v2`)**: Connect an OpenHarmony / HarmonyOS device over `hdc` (or attach `--registry-path` / `--device-lock-path` read-only) and launch `uniodeckd --live-dev` or `uniodeck daemon start --live-dev`. Note that `cargo run` / `uniodeck-desktop` packaging of `desktop-tauri/src-tauri` is intentionally excluded from the root Cargo workspace and built via `pnpm --filter uniodeck-desktop tauri build --no-bundle` when system WebKitGTK / Tauri dependencies are installed.
+
+---
+
+## 4. Dual-Profile Safety & Lease Gate
+
+The active runtime mode is declared unconditionally by `GET /api/v1/health` (`profile` field):
+
+| Dimension | `offline-simulation-v2` | `live-dev-v2` |
+| :--- | :--- | :--- |
+| **Entry Points** | `uniodeckd --offline-workbench`, `uniodeckd --sim-device <id>`, `uniodeck-desktop --offline`, workspace test suites | `uniodeckd --live-dev`, `uniodeck daemon start --live-dev`, `uniodeck-desktop` (default), or hold-lock `uniodeck-mcp` autostart |
+| **Physical Access & `"*"`** | `live_read=false`; zero physical discovery (`hdc`/`fastboot`/serial disabled); wildcard `"*"` device queries rejected | `live_read=true` for connected hardware; supports `device_status(device_id="*")` and `--idle-exit-secs` watchdog shutdown |
+| **External Lease & `/proc/locks`** | Rejects attaching `--registry-path` or `--device-lock-path` | Watches external `SESSION-REGISTRY.md` strictly read-only (`O_RDONLY \| O_NOFOLLOW`) and probes `/proc/locks` flock state (`403 ERR_EXTERNAL_FLOCK_CONFLICT` on lock mismatch) |
+| **Caller & Token Scope** | Requires explicit `caller_session_id` (`namespace:session`); never leaks `agent_token` to UI | `uniodeck-desktop` defaults to `desktop:human-<pid>`; browser URL uses `#token=<human_token>&caller=<namespace:session>` fragment cleared immediately via `history.replaceState` |
+| **Human Arbitration** | Simulates `LeaseGate` (`423 ERR_PAUSED_BY_HUMAN_TAKEOVER`) and `HumanInterventionSummary` | Enforces observer read-only mode when an external lease is `held_by_other` until the operator clicks **Take Over** |
+
+- **Storage & Path Hygiene**: `$UNIODECK_STATE_DIR/daemon.json` is written atomically with `0600` permissions inside a `0700` directory, holding separate 256-bit `human_token` and `agent_token` secrets. Both `UNIODECK_STATE_DIR` and `UNIODECK_TMP_DIR` strictly forbid `/tmp` and `/dev/shm`.
+- **Pluggable Adapter Isolation**: Core layers (`protocol/`, `device-agent/`, `crates/`, `integrations/`, `ui-web/`, `desktop-tauri/`) contain zero device-specific identifiers; target-specific logic binds strictly through `uniodeck-adapters` traits.
+
+---
+
+## 5. UniOHOS Ecosystem Integration
+
+`UniOHOS/uniodeck` serves as the host-side observability, screen mirroring, and verification companion across the UniOHOS platform:
+
+| Repository | Ecosystem Relationship |
+| :--- | :--- |
+| [`UniOHOS/docs`](https://github.com/UniOHOS/docs) | Bilingual VitePress documentation portal ([English UnioDeck Guide](https://uniohos.github.io/docs/tools/uniodeck) \| [中文指南](https://uniohos.github.io/docs/zh/tools/uniodeck)). |
+| [`UniOHOS/core`](https://github.com/UniOHOS/core) | Target-side OpenHarmony runtime (`early-bringup`, `sidecar-runtime`, `hybris-bridge`, `device-parts`) observed via `uniodeckd` `Ch5` logs (`hilog`/`kmsg`/`avc`) and `Ch6` telemetry. |
+| [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery) | Graphical recovery & `fastbootd` counterpart verified via `uniodeck flash-check`, `uniodeck recovery`, and 13-substate lifecycle transitions. |
+| [`UniOHOS/builder`](https://github.com/UniOHOS/builder) | Declarative `device.yaml` build & BYOF synthesis toolchain whose candidate images are regression-tested and compared via `uniodeck baseline regression` and `diff`. |
+| [`UniOHOS/devices`](https://github.com/UniOHOS/devices) & [`UniOHOS/.github`](https://github.com/UniOHOS/.github) | Supported target registry and community governance (`LEGAL.md`, `CONTRIBUTING.md`, `DEVICE-GUIDELINES.md`, shared CI). |
+
+---
+
+## 6. License & Compliance
+
+- **Core Platform License**: [Apache License, Version 2.0](./LICENSE).
+- **Vendored Permissive Components**:
+  - [`third_party/monocypher/`](./third_party/monocypher/LICENCE.md) — dual-licensed under `CC0-1.0 OR BSD-2-Clause` (used inside `device-agent/` for `Noise_IK_25519_ChaChaPoly_BLAKE2b`).
+  - [`third_party/nanopb/`](./third_party/nanopb/LICENSE.txt) — `zlib` License (static-allocation Protobuf v3 codec for C11 `device-agent/`).
+- **Source-Only Policy & Binary Allowlist**: Public releases distribute source code, specifications, and explicit allowlisted test vectors/icons only (enforced by [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)).
+- **Contributing & DCO 1.1**: All commits and pull requests require a valid Developer Certificate of Origin sign-off (`git commit -s`, adding `Signed-off-by: Name <email>`). Review [`CONTRIBUTING.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.md) and [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) before submitting PRs.
+- **Non-Affiliation**: UniOHOS is an independent open-source community project and is not affiliated with any silicon or hardware manufacturer; vendor and OS names are used solely for technical interoperability identification.
