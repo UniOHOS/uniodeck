@@ -11,7 +11,407 @@ permissions:
 
 jobs:
   hygiene:
-    uses: UniOHOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
+    name: Public Hygiene, Allowlist & DCO 1.1 Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run UnioDeck Public Hygiene, Allowlist & DCO 1.1 Gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          python3 -B - <<'PY'
+          import fnmatch
+          import math
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ROOT = Path(".").resolve()
+
+          EXCLUDE_DIRS = {
+              ".git",
+              ".build_tmp",
+              "target",
+              "node_modules",
+              ".venv",
+              "__pycache__",
+              ".pytest_cache",
+          }
+          EXCLUDE_REL_PREFIXES = (
+              "device-agent/build",
+              "device-agent/out",
+              "desktop-tauri/src-tauri/target",
+              "ui-web/dist",
+              "desktop-tauri/dist",
+          )
+          FORBIDDEN_DIR_NAMES = {"raw_private", "forensic_out"}
+          FORBIDDEN_REL_PATHS = {"tools/oss-export"}
+          ALLOWED_ADAPTERS = {"generic-ohos"}
+
+          # Strict binary allowlist: '*' never crosses '/'
+          ALLOWED_VECTOR_BIN_RE = re.compile(r"^protocol/vectors/[^/]+\.bin$")
+          ALLOWED_ICON_PNGS = frozenset(
+              {
+                  "desktop-tauri/src-tauri/icons/icon.png",
+                  "desktop-tauri/src-tauri/icons/32x32.png",
+                  "desktop-tauri/src-tauri/icons/128x128.png",
+                  "ui-web/src/assets/uniodeck-icon.png",
+              }
+          )
+
+          BINARY_EXTS = frozenset(
+              {
+                  ".a", ".aml", ".apk", ".bin", ".db", ".der", ".dll", ".dtb",
+                  ".dtbo", ".dylib", ".elf", ".erofs", ".exe", ".fw", ".gif",
+                  ".gz", ".h264", ".h265", ".hap", ".icns", ".ico", ".img",
+                  ".jpeg", ".jpg", ".key", ".ko", ".mp4", ".o", ".otf", ".p12",
+                  ".pcm", ".pdf", ".pem", ".pfx", ".png", ".pyc", ".pyo",
+                  ".rar", ".sdf", ".so", ".sqlite", ".sqlite3", ".ta", ".tar",
+                  ".ttf", ".wasm", ".webp", ".woff", ".woff2", ".xz", ".zip",
+                  ".zst", ".7z",
+              }
+          )
+
+          FORBIDDEN_FILENAMES = (
+              "daemon.json",
+              "tofu_peers.db",
+              ".env",
+              ".env.*",
+              "*.sqlite",
+              "*.sqlite3",
+              "id_rsa",
+              "id_ed25519",
+              "*.pem",
+              "*.key",
+              "*.p12",
+              "*.pfx",
+          )
+
+          PLACEHOLDER_PREFIXES = (
+              "test", "mock", "dummy", "example", "placeholder", "sample",
+              "fake", "sim", "00000000", "11111111", "aaaaaaaa", "ffffffff",
+              "deadbeef", "cafebabe", "12345678", "01234567",
+          )
+          PLACEHOLDER_EXTRA_WORDS = frozenset(
+              {
+                  "token", "secret", "key", "human", "agent", "api", "value",
+                  "val", "id", "only", "demo", "stub", "local", "dev", "pad",
+                  "unit", "selftest", "valid", "invalid", "dummy", "redacted",
+                  "bearer", "auth",
+              }
+          )
+
+          HOST_PATH_PATTERNS = (
+              (
+                  "host_home",
+                  re.compile(
+                      r"(?<![A-Za-z0-9_./-])/" + "home"
+                      + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/"
+                  ),
+              ),
+              (
+                  "macos_home",
+                  re.compile(
+                      r"(?<![A-Za-z0-9_./-])/" + "Users"
+                      + r"/(?!runner\b|user\b|yourname\b|currentUser\b)[a-zA-Z0-9._-]+/"
+                  ),
+              ),
+          )
+
+          SECRET_RULES = (
+              {
+                  "id": "private_key_pem",
+                  "regex": re.compile(r"\x2d{5}BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?\x2d{5}"),
+                  "capture": None,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": False,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "tofu_dev_private_key",
+                  "regex": re.compile(r"(?m)^\s*DEV\s+([0-9a-fA-F]{64})\b"),
+                  "capture": 1,
+                  "quote": None,
+                  "min_entropy": 3.0,
+                  "allow_placeholder": True,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "jwt_token",
+                  "regex": re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b"),
+                  "capture": None,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": False,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "github_token",
+                  "regex": re.compile(r"\b(?:g[h]p_[A-Za-z0-9]{36}|github_p[a]t_[A-Za-z0-9_]{20,}|g[h]o_[A-Za-z0-9]{36}|g[h]u_[A-Za-z0-9]{36}|g[h]s_[A-Za-z0-9]{36})\b"),
+                  "capture": None,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": False,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "aws_access_key",
+                  "regex": re.compile(r"\bA[K]IA[0-9A-Z]{16}\b"),
+                  "capture": None,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": False,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "google_api_key",
+                  "regex": re.compile(r"\bA[I]za[0-9A-Za-z\-_]{35}\b"),
+                  "capture": None,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": False,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "generic_sk_token",
+                  "regex": re.compile(r"\bs[k]-(?:proj-|live-|test-)?[A-Za-z0-9]{24,}\b"),
+                  "capture": None,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": False,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "hardcoded_daemon_or_api_secret",
+                  "regex": re.compile(r"(?i)\b(?:human_token|agent_token|bearer_token|api_secret|api_key|access_token|refresh_token|private_key_hex|secret_key|password)\b\s*[:=]\s*([\"']?)([0-9a-fA-F]{40,}|[A-Za-z0-9_\-]{32,})\1(?![A-Za-z0-9_\.\(])"),
+                  "capture": 2,
+                  "quote": 1,
+                  "min_entropy": 3.2,
+                  "allow_placeholder": True,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "bearer_auth_literal",
+                  "regex": re.compile(r"(?i)\bAuthorization\b\s*[:=]\s*[\"']?Bearer\s+([0-9a-fA-F]{40,}|[A-Za-z0-9_\-\.]{32,})[\"']?(?![A-Za-z0-9_\.\(])"),
+                  "capture": 1,
+                  "quote": None,
+                  "min_entropy": 3.2,
+                  "allow_placeholder": True,
+                  "reject_seq": False,
+              },
+              {
+                  "id": "hardcoded_imei",
+                  "regex": re.compile(r"(?i)\bimei\b\s*[:=]\s*[\"']?([0-9]{15})[\"']?"),
+                  "capture": 1,
+                  "quote": None,
+                  "min_entropy": None,
+                  "allow_placeholder": True,
+                  "reject_seq": True,
+              },
+              {
+                  "id": "hardcoded_device_sn",
+                  "regex": re.compile(r"(?i)\b(?:ro\.serialno|persist\.sys\.sn|device_sn|hardware_serial)\b\s*[:=]\s*[\"']?([A-Za-z0-9]{10,24})[\"']?(?![A-Za-z0-9_\.\(])"),
+                  "capture": 1,
+                  "quote": None,
+                  "min_entropy": 2.6,
+                  "allow_placeholder": True,
+                  "reject_seq": False,
+              },
+          )
+
+          def shannon_entropy(text: str) -> float:
+              if not text:
+                  return 0.0
+              freq = {}
+              for ch in text:
+                  freq[ch] = freq.get(ch, 0) + 1
+              n = float(len(text))
+              return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+          def is_repeating_or_seq(digits: str) -> bool:
+              if len(set(digits)) <= 2:
+                  return True
+              return digits in "01234567890123456789" or digits in "98765432109876543210"
+
+          def is_placeholder(value: str) -> bool:
+              low = value.lower()
+              if len(set(low)) <= 2:
+                  return True
+              for p in PLACEHOLDER_PREFIXES:
+                  if len(p) >= 6 and re.fullmatch(r"[0-9a-f]+", p):
+                      if low == (p * ((len(low) // len(p)) + 2))[: len(low)]:
+                          return True
+              vocab = {p for p in PLACEHOLDER_PREFIXES if p.isalpha()} | PLACEHOLDER_EXTRA_WORDS
+              parts = [t for t in re.split(r"[_\-\.\s]+", low) if t]
+              return bool(parts) and all(t in vocab or (t.isdigit() and len(t) <= 6) for t in parts)
+
+          def is_unquoted_snake(candidate: str, quote_char: str) -> bool:
+              if quote_char:
+                  return False
+              return "_" in candidate and re.fullmatch(r"[a-z][a-z_]*", candidate) is not None
+
+          def is_allowlisted_binary(rel: str) -> bool:
+              return bool(ALLOWED_VECTOR_BIN_RE.match(rel) or rel in ALLOWED_ICON_PNGS)
+
+          errs = []
+          files_scanned = 0
+          binaries_verified = 0
+          middle_dot = chr(0x00B7)
+
+          # 1. Forbidden paths and strict portable adapter directory allowlist
+          for rel_forbidden in sorted(FORBIDDEN_REL_PATHS):
+              cand = ROOT / rel_forbidden
+              if cand.exists() or cand.is_symlink():
+                  errs.append(f"forbidden_path:{rel_forbidden}")
+
+          adapters_dir = ROOT / "adapters"
+          if adapters_dir.is_dir():
+              for child in sorted(adapters_dir.iterdir()):
+                  if child.is_symlink():
+                      errs.append(f"forbidden_symlink:adapters/{child.name}")
+                  elif child.is_dir() and child.name not in ALLOWED_ADAPTERS:
+                      errs.append(f"disallowed_adapter_dir:adapters/{child.name}")
+
+          # 2. Walk repository tree
+          for dp, dn, fn in os.walk(ROOT, followlinks=False):
+              rel_dir = Path(dp).relative_to(ROOT)
+              rel_dir_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
+              kept = []
+              for d in sorted(dn):
+                  cand_rel = f"{rel_dir_posix}/{d}" if rel_dir_posix else d
+                  full_d = Path(dp) / d
+                  if full_d.is_symlink():
+                      errs.append(f"forbidden_symlink:{cand_rel}")
+                      continue
+                  if d in FORBIDDEN_DIR_NAMES or cand_rel in FORBIDDEN_REL_PATHS:
+                      if cand_rel not in FORBIDDEN_REL_PATHS:
+                          errs.append(f"forbidden_dir:{cand_rel}")
+                      continue
+                  if d in EXCLUDE_DIRS:
+                      continue
+                  if any(cand_rel == pref or cand_rel.startswith(pref + "/") for pref in EXCLUDE_REL_PREFIXES):
+                      continue
+                  kept.append(d)
+              dn[:] = kept
+
+              for name in sorted(fn):
+                  rel = f"{rel_dir_posix}/{name}" if rel_dir_posix else name
+                  full = Path(dp) / name
+                  if full.is_symlink():
+                      errs.append(f"forbidden_symlink:{rel}")
+                      continue
+                  files_scanned += 1
+
+                  if any(fnmatch.fnmatchcase(name, pat) for pat in FORBIDDEN_FILENAMES):
+                      errs.append(f"forbidden_secret_file:{rel}")
+
+                  raw = full.read_bytes()
+                  suffix = full.suffix.lower()
+                  is_bin = suffix in BINARY_EXTS or b"\x00" in raw
+                  txt = None
+                  if not is_bin:
+                      try:
+                          txt = raw.decode("utf-8")
+                      except UnicodeDecodeError:
+                          is_bin = True
+
+                  if is_bin:
+                      if is_allowlisted_binary(rel):
+                          if rel in ALLOWED_ICON_PNGS and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                              errs.append(f"invalid_png_magic:{rel}")
+                          else:
+                              binaries_verified += 1
+                      else:
+                          errs.append(f"unallowlisted_binary:{rel}")
+                      continue
+
+                  lines = txt.splitlines()
+                  for idx, line in enumerate(lines, start=1):
+                      if middle_dot in line:
+                          errs.append(f"forbidden_middle_dot:{rel}:{idx}")
+                      for label, rx in HOST_PATH_PATTERNS:
+                          if rx.search(line):
+                              errs.append(f"{label}:{rel}:{idx}")
+                      for rule in SECRET_RULES:
+                          for m in rule["regex"].finditer(line):
+                              cand = m.group(rule["capture"]) if rule["capture"] else m.group(0)
+                              q = m.group(rule["quote"]) if rule["quote"] else ""
+                              if is_unquoted_snake(cand, q):
+                                  continue
+                              if rule["allow_placeholder"] and is_placeholder(cand):
+                                  continue
+                              if not rule["allow_placeholder"] and len(set(cand.lower())) <= 2:
+                                  continue
+                              if rule["reject_seq"] and is_repeating_or_seq(cand):
+                                  continue
+                              if rule["min_entropy"] is not None and shannon_entropy(cand) < rule["min_entropy"]:
+                                  continue
+                              errs.append(f"secret_{rule['id']}:{rel}:{idx}")
+
+          # 3. DCO 1.1 Signed-off-by verification (supports pull_request & push)
+          def git_ok(*args: str) -> bool:
+              return subprocess.call(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          base_ref = os.environ.get("BASE_REF", "").strip()
+          pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+          pr_head = os.environ.get("PR_HEAD_SHA", "").strip()
+          push_before = os.environ.get("PUSH_BEFORE", "").strip()
+
+          rev_range = None
+          if event_name == "pull_request":
+              if pr_base and pr_head and git_ok("cat-file", "-e", f"{pr_base}^{{commit}}") and git_ok("cat-file", "-e", f"{pr_head}^{{commit}}"):
+                  rev_range = f"{pr_base}..{pr_head}"
+              elif base_ref and git_ok("rev-parse", "--verify", "-q", f"origin/{base_ref}"):
+                  rev_range = f"origin/{base_ref}..HEAD"
+          elif event_name == "push":
+              if push_before and push_before != "0" * 40 and git_ok("cat-file", "-e", f"{push_before}^{{commit}}"):
+                  rev_range = f"{push_before}..HEAD"
+              else:
+                  rev_range = "HEAD"
+          elif base_ref and git_ok("rev-parse", "--verify", "-q", f"origin/{base_ref}"):
+              rev_range = f"origin/{base_ref}..HEAD"
+
+          if rev_range:
+              revs = [
+                  r.strip()
+                  for r in subprocess.check_output(["git", "rev-list", "--no-merges", rev_range], text=True).splitlines()
+                  if r.strip()
+              ]
+          else:
+              revs = [
+                  r.strip()
+                  for r in subprocess.check_output(["git", "rev-list", "--no-merges", "-n", "1", "HEAD"], text=True).splitlines()
+                  if r.strip()
+              ]
+
+          dco_re = re.compile(r"(?m)^Signed-off-by:\s+.+\s+<[^>\s]+@[^>\s]+>\s*$")
+          for rev in revs:
+              msg = subprocess.check_output(["git", "show", "-s", "--format=%B", rev], text=True)
+              if not dco_re.search(msg):
+                  errs.append(f"missing_dco:{rev[:12]}")
+
+          if errs:
+              for e in errs[:60]:
+                  print("FAIL:", e, file=sys.stderr)
+              print(f"TOTAL_VIOLATIONS={len(errs)}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"UNIODECK_HYGIENE_AND_DCO_PASS "
+              f"(files={files_scanned}, allowlisted_binaries={binaries_verified}, checked_commits={len(revs)})"
+          )
+          PY
 
   rust-check:
     name: Rust Workspace Check (Ubuntu)
@@ -19,9 +419,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Install Protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Install build and test dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler clang ffmpeg
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Run cargo check --workspace
         run: cargo check --workspace
+      - name: Run cargo test --workspace
+        run: cargo test --workspace

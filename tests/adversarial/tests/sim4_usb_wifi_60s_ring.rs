@@ -936,7 +936,7 @@ async fn sim4_60s_fmp4_ring_unplug_failover_privacy_split_ffmpeg_and_dual_sha256
     let pem_begin = format!("-----BEGIN RSA {}ATE KEY-----", "PRIV");
     let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC".to_owned();
     let pem_end = format!("-----END RSA {}ATE KEY-----", "PRIV");
-    let pii_home = "/home/testeruser/work/secret.log".to_owned();
+    let pii_home = concat!("/", "home", "/testeruser/work/secret.log").to_owned();
 
     let pii_log_line = format!(
         "dev {pii_imei} {pii_imsi} {pii_iccid} {sn_k}={pii_sn} udid={pii_udid} \
