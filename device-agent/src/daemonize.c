@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/random.h>
@@ -121,6 +122,16 @@ void ud_config_init_defaults(ud_agent_config_t *cfg, const char *state_dir)
     (void)snprintf(cfg->lock_path, sizeof(cfg->lock_path), "%s/agent.lock", base_short);
     (void)snprintf(cfg->tofu_path, sizeof(cfg->tofu_path), "%s/tofu.store", base_short);
     (void)snprintf(cfg->dev_tap_path, sizeof(cfg->dev_tap_path), "%s/run/tap.sock", base_short);
+    const char *env_audio_tap = getenv("UNIODECK_AUDIO_TAP_SOCK");
+    if (env_audio_tap != NULL) {
+        cfg->audio_tap_auto_discover = false;
+        if (env_audio_tap[0] != '\0' && strcmp(env_audio_tap, "none") != 0) {
+            ud_strlcpy(cfg->audio_tap_path, env_audio_tap, sizeof(cfg->audio_tap_path));
+        }
+    } else {
+        ud_strlcpy(cfg->audio_tap_path, UD_DEFAULT_AUDIO_TAP_SOCK, sizeof(cfg->audio_tap_path));
+        cfg->audio_tap_auto_discover = true;
+    }
     (void)snprintf(cfg->bridge_2b_path, sizeof(cfg->bridge_2b_path), "%s/run/bridge2b.sock", base_short);
     ud_strlcpy(cfg->wifi_iface, UD_DEFAULT_WIFI_IFACE, sizeof(cfg->wifi_iface));
     ud_strlcpy(cfg->device_serial, "generic-ohos-01", sizeof(cfg->device_serial));

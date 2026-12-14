@@ -82,7 +82,7 @@ const FLAGSHIP_CAPS: CapabilityManifest = {
   details: [],
 };
 
-describe('Stage interaction polish, resolution decoupling, lockscreen preview, wake overlay, FPS backfill, and log hygiene', () => {
+describe('Stage interaction polish, resolution decoupling, lockscreen preview, wake overlay, independent FPS, and log hygiene', () => {
   const originalCreateImageBitmap = (globalThis as Record<string, unknown>)['createImageBitmap'];
 
   beforeEach(() => {
@@ -458,10 +458,10 @@ describe('Stage interaction polish, resolution decoupling, lockscreen preview, w
     session.close();
   });
 
-  it('backfills TelemetryPanel FPS from client decoder when server fps_x10_primary is 0, and surfaces stage toasts on abort-touch and WS errors', async () => {
+  it('keeps desktop presentation separate when server fps_x10_primary is 0, and surfaces stage toasts on abort-touch and WS errors', async () => {
     vi.useFakeTimers();
 
-    // 1) TelemetryPanel client FPS backfill vs server override.
+    // 1) TelemetryPanel client independent FPS vs server override.
     const panel = new TelemetryPanel();
     const zeroFpsSnapshot: TelemetrySnapshot = {
       battery_mv: 4120,
@@ -484,9 +484,10 @@ describe('Stage interaction polish, resolution decoupling, lockscreen preview, w
 
     panel.updateClientFps(0, 15.2);
     expect(panel.element.textContent).toContain('15.2 fps');
-    expect(panel.getFpsHistory().at(-1)).toBe(15.2);
+    expect(panel.getFpsHistory()).toEqual([0]);
+    expect(panel.element.textContent).toContain('设备采集 0.0 fps');
 
-    // Next server snapshot still reports 0 -> keeps using client 15.2 fps.
+    // Desktop presentation stays independent of zero device capture.
     panel.update(zeroFpsSnapshot);
     expect(panel.element.textContent).toContain('15.2 fps');
 
@@ -585,7 +586,7 @@ describe('Stage interaction polish, resolution decoupling, lockscreen preview, w
     stage.dispose();
   });
 
-  it('deduplicates replayed logs, drops stale >5000ms backwards backfill lines, toggles line wrap, and sets row title tooltip', () => {
+  it('deduplicates replayed logs, retains late events, toggles line wrap, and sets row title tooltip', () => {
     const logs = new LogConsole();
     const tLatest = new Date(2026, 11, 10, 15, 18, 0, 0).getTime();
     const tStaleTwoMinAgo = tLatest - 120_000;
@@ -600,19 +601,19 @@ describe('Stage interaction polish, resolution decoupling, lockscreen preview, w
       pts_us: 100n,
       line: 'ERR_INPUT_DISPATCH detailed diagnostic payload for hover tooltip',
     });
-    // Exact duplicate replay (same wall_ts_ms|source|line) must be dropped.
+    // Exact duplicate replay (same event identity) must be dropped.
     logs.append({
       source_id: 2,
       source: 'KMSG',
       level_id: 3,
       level: 'WARN',
       wall_ts_ms: tLatest,
-      pts_us: 101n,
+      pts_us: 100n,
       line: 'ERR_INPUT_DISPATCH detailed diagnostic payload for hover tooltip',
     });
     expect(logs.getTotalCount()).toBe(1);
 
-    // Stale 2-minute-older backfill line must not be appended backwards under 15:18.
+    // A late event is still evidence.
     logs.append({
       source_id: 2,
       source: 'KMSG',
@@ -622,7 +623,7 @@ describe('Stage interaction polish, resolution decoupling, lockscreen preview, w
       pts_us: 50n,
       line: 'stale 15:16 backfill line',
     });
-    expect(logs.getTotalCount()).toBe(1);
+    expect(logs.getTotalCount()).toBe(2);
 
     // Small <=5000ms jitter across multi-source log streams is still accepted.
     logs.append({
@@ -634,7 +635,7 @@ describe('Stage interaction polish, resolution decoupling, lockscreen preview, w
       pts_us: 90n,
       line: 'within 5s window hilog line',
     });
-    expect(logs.getTotalCount()).toBe(2);
+    expect(logs.getTotalCount()).toBe(3);
 
     // Row carries full raw line as hover title tooltip.
     const firstRow = logs.element.querySelector('.log-row') as HTMLDivElement;

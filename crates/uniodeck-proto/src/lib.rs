@@ -49,3 +49,14 @@ pub use telemetry_bin::{
     TELEMETRY_SNAPSHOT_LEN, TelemetryBinError, TelemetryFrameWrapError, TelemetrySnapshot,
     VALID_DPMS_FLAGS_MASK,
 };
+
+/// Process-local host receipt clock shared across producers.
+#[must_use]
+pub fn ingest_now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+        + 1
+}

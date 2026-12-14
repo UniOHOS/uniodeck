@@ -27,6 +27,7 @@ LIB_SRCS=(
   "$AGENT_DIR/src/dev_tap_ingest.c"
   "$AGENT_DIR/src/privacy_blanker.c"
   "$AGENT_DIR/src/log_collector.c"
+  "$AGENT_DIR/src/log_stream.c"
   "$AGENT_DIR/src/telemetry.c"
   "$REPO_ROOT/protocol/generated/control.pb.c"
   "$REPO_ROOT/third_party/nanopb/pb_common.c"
@@ -43,6 +44,7 @@ TEST_NAMES=(
   "test_2b_ime_restore"
   "test_concurrent_loop"
   "test_uitest_bridge"
+  "test_log_stream"
 )
 
 INCLUDES=(

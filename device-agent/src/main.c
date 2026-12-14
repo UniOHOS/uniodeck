@@ -65,9 +65,9 @@ static void print_usage(void)
            "  uniodeck-agent --noise-vector-test\n"
            "  uniodeck-agent --noise-vector-test --responder <rs_priv> <re_priv> <is_pub> <msg1> [ct1] [pt2]\n"
 #ifdef UNIODECK_TESTING
-           "  uniodeck-agent [--serve-uds <socket_path>] [--serve-wifi <ip:port>] [--state-dir <dir>] [--daemon] [--live-collectors] [--allow-caller-uid] [--max-sessions N]\n",
+           "  uniodeck-agent [--serve-uds <socket_path>] [--serve-wifi <ip:port>] [--state-dir <dir>] [--audio-tap-sock <path>] [--daemon] [--live-collectors] [--allow-caller-uid] [--max-sessions N]\n",
 #else
-           "  uniodeck-agent [--serve-uds <socket_path>] [--serve-wifi <ip:port>] [--state-dir <dir>] [--daemon] [--live-collectors] [--max-sessions N]\n",
+           "  uniodeck-agent [--serve-uds <socket_path>] [--serve-wifi <ip:port>] [--state-dir <dir>] [--audio-tap-sock <path>] [--daemon] [--live-collectors] [--max-sessions N]\n",
 #endif
            UNIODECK_AGENT_VERSION,
            UNIODECK_PROTOCOL_VERSION);
@@ -767,6 +767,7 @@ int main(int argc, char **argv)
     const char *serve_uds = NULL;
     const char *serve_wifi = NULL;
     const char *state_dir = getenv("UNIODECK_STATE_DIR");
+    const char *audio_tap_sock = NULL;
     bool daemon_mode = false;
     bool allow_caller_uid = false;
     bool enable_live_collectors = false;
@@ -779,6 +780,8 @@ int main(int argc, char **argv)
             serve_wifi = argv[++i];
         } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
             state_dir = argv[++i];
+        } else if (strcmp(argv[i], "--audio-tap-sock") == 0 && i + 1 < argc) {
+            audio_tap_sock = argv[++i];
         } else if (strcmp(argv[i], "--daemon") == 0) {
             daemon_mode = true;
         } else if (strcmp(argv[i], "--live-collectors") == 0) {
@@ -802,6 +805,14 @@ int main(int argc, char **argv)
 
     ud_agent_config_t cfg;
     ud_config_init_defaults(&cfg, state_dir);
+    if (audio_tap_sock != NULL) {
+        cfg.audio_tap_auto_discover = false;
+        if (audio_tap_sock[0] == '\0' || strcmp(audio_tap_sock, "none") == 0) {
+            cfg.audio_tap_path[0] = '\0';
+        } else {
+            ud_strlcpy(cfg.audio_tap_path, audio_tap_sock, sizeof(cfg.audio_tap_path));
+        }
+    }
     cfg.daemonize = daemon_mode;
     cfg.allow_caller_uid = allow_caller_uid;
     cfg.enable_live_collectors = enable_live_collectors;

@@ -14,6 +14,12 @@ use thiserror::Error;
 
 const DAEMON_BIN_NAME: &str = "uniodeckd";
 const EXPECTED_PRODUCT_NAME: &str = "UnioDeck";
+/// Shared bootstrap readiness timeout aligned with frontend Tauri IPC bootstrap wait.
+pub const DAEMON_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Grace period after sending SIGTERM to an owned `uniodeckd` child during desktop exit.
+/// Strictly exceeds daemon's parallel 3s agent cleanup deadline so cleanup finishes cleanly.
+const DAEMON_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPECTED_IDENTIFIER: &str = "org.uniohos.uniodeck";
 const TOKEN_HEX_LEN: usize = 64;
 const MAX_DAEMON_JSON_BYTES: u64 = 64 * 1024;
@@ -993,7 +999,7 @@ impl DaemonSupervisor {
                     libc::kill(pid, libc::SIGTERM);
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = Instant::now() + DAEMON_SHUTDOWN_GRACE_TIMEOUT;
             let mut exited = false;
             while Instant::now() < deadline {
                 if !matches!(child.try_wait(), Ok(None)) {
@@ -1274,7 +1280,7 @@ async fn ensure_daemon_running(
     supervisor: tauri::State<'_, Arc<DaemonSupervisor>>,
 ) -> Result<FrontendBootstrapConfig, String> {
     let sup = Arc::clone(&supervisor);
-    tauri::async_runtime::spawn_blocking(move || sup.ensure_running(Duration::from_secs(8)))
+    tauri::async_runtime::spawn_blocking(move || sup.ensure_running(DAEMON_BOOTSTRAP_TIMEOUT))
         .await
         .map_err(|err| format!("daemon supervisor task failed: {err}"))?
         .map_err(|e| e.to_string())
@@ -1308,7 +1314,7 @@ pub fn run_gui_with_mode(mode: DaemonMode) {
                 .ok_or("tauri.conf.json is missing 'main' window configuration")?;
             let sup = app.state::<Arc<DaemonSupervisor>>();
             let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?;
-            match sup.ensure_running(Duration::from_secs(8)) {
+            match sup.ensure_running(DAEMON_BOOTSTRAP_TIMEOUT) {
                 Ok(cfg) => match build_bootstrap_init_script(&cfg) {
                     Ok(script) => {
                         builder = builder.initialization_script(&script);
@@ -1740,5 +1746,11 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(off_args, vec!["--offline-workbench"]);
+    }
+
+    #[test]
+    fn bootstrap_and_shutdown_timeouts_match_frontend_and_daemon_budgets() {
+        assert_eq!(DAEMON_BOOTSTRAP_TIMEOUT, Duration::from_secs(8));
+        assert!(DAEMON_SHUTDOWN_GRACE_TIMEOUT >= Duration::from_secs(5));
     }
 }

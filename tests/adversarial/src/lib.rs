@@ -239,6 +239,7 @@ fn build_host_device_agent_into_tmp() -> PathBuf {
         "device-agent/src/dev_tap_ingest.c",
         "device-agent/src/privacy_blanker.c",
         "device-agent/src/log_collector.c",
+        "device-agent/src/log_stream.c",
         "device-agent/src/telemetry.c",
         "device-agent/src/uitest_bridge.c",
         "protocol/generated/control.pb.c",

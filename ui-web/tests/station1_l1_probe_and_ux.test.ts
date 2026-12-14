@@ -350,7 +350,7 @@ describe('Station 1 UX fixes and L1 physical display health UI', () => {
     panel.update(makeTelemetry({ dropped_frames_total: 4 }));
     panel.setClientRenderStats({ clientDroppedFrames: 2 });
     const cards = Array.from(panel.element.querySelectorAll('.telemetry-card'));
-    expect(cards[5]?.querySelector('.telemetry-value')?.textContent).toBe('6');
+    expect(cards[5]?.querySelector('.telemetry-value')?.textContent).toBe('6 帧');
     expect(cards[5]?.querySelector('.telemetry-sub')?.textContent).toBe('设备 4 / 桌面 2');
     panel.dispose();
   });

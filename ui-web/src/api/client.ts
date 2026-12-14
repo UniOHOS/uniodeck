@@ -200,6 +200,16 @@ export interface PhysicalDisplayHealthSnapshot {
 }
 
 export interface VideoStreamStats {
+  sample_seq?: number;
+  sampled_at_ms?: number;
+  stream_epoch?: number;
+  sample_window_ms?: number;
+  video_valid?: boolean;
+  audio_valid?: boolean;
+  stale?: boolean;
+  audio_inbound_kbps?: number;
+  audio_inbound_frames_per_sec?: number;
+  audio_inbound_frames_total?: number;
   inbound_bitrate_kbps: number;
   frame_interval_ms_x10: number;
   inbound_frames_total: number;
@@ -258,6 +268,13 @@ export interface PrivacyState {
 }
 
 export interface LogEntry {
+  event_seq?: number;
+  stream_epoch?: number;
+  boot_epoch?: number;
+  source_clock?: string;
+  source_pts_us?: number;
+  ingest_mono_us?: number;
+  time_quality?: string;
   source_id: number;
   source: LogSourceName;
   level_id: number;
@@ -265,6 +282,68 @@ export interface LogEntry {
   wall_ts_ms: number;
   pts_us: bigint;
   line: string;
+  pid?: number;
+  tid?: number;
+  domain?: string;
+  tag?: string;
+}
+
+export type FaultLogType =
+  | 'cppcrash'
+  | 'jscrash'
+  | 'appfreeze'
+  | 'sysfreeze'
+  | 'sanitizer'
+  | 'other';
+
+export interface FaultLogEntry {
+  id: string;
+  filename: string;
+  fault_type: FaultLogType;
+  process_name: string;
+  pid: number | null;
+  timestamp_text: string;
+  size_bytes: number;
+  summary: string;
+}
+
+export interface FaultLogListResponse {
+  status?: 'complete' | 'unsupported' | 'failed';
+  device_id: string;
+  live_read: boolean;
+  simulated: boolean;
+  entries: FaultLogEntry[];
+}
+
+export interface FaultLogDetailResponse {
+  device_id: string;
+  live_read: boolean;
+  simulated: boolean;
+  filename: string;
+  fault_type: FaultLogType;
+  process_name: string;
+  size_bytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface PstoreFileEntry {
+  filename: string;
+  size_bytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface PstoreResponse {
+  status?: 'complete' | 'unsupported' | 'failed' | 'partial';
+  boot_epoch?: number;
+  pstore_read?: boolean;
+  kmsg_live?: boolean;
+  device_id: string;
+  live_read: boolean;
+  simulated: boolean;
+  available: boolean;
+  files: PstoreFileEntry[];
 }
 
 export type ExternalLeaseState =
@@ -409,6 +488,10 @@ export interface RedactionClip {
 }
 
 export interface RedactionTimeline {
+  capture_window?: { start_mono_us: number; end_mono_us: number; end_wall_ms: number };
+  media_status?: 'complete' | 'failed' | 'empty' | 'redacted' | 'disabled';
+  media_error?: string | null;
+  pstore_status?: string;
   bundle_id?: string;
   device_id?: string;
   window_sec?: number;
@@ -421,6 +504,7 @@ export interface RedactionTimeline {
 }
 
 export interface ForensicBundleResponse {
+  partial?: boolean;
   bundle_id: string;
   bundle_dir: string;
   summary_path: string;
@@ -809,15 +893,26 @@ export interface WsStreamModeMessage {
 }
 
 export interface LogsQueryParams {
+  before_seq?: number;
+  exclude_tag?: string;
   sources?: LogSourceName[];
   since_ms?: number;
   until_ms?: number;
   min_level?: LogLevelName;
   keyword?: string;
   limit?: number;
+  regex?: boolean;
+  exclude?: string;
+  tag?: string;
+  pid?: number;
+  domain?: string;
 }
 
 export interface LogsQueryResponse {
+  total_matched?: number;
+  limited_count?: number;
+  next_before_seq?: number | null;
+  truncated?: boolean;
   count: number;
   entries: LogEntry[];
   spill_path?: string;
@@ -849,6 +944,7 @@ export interface InputEventRecord {
 }
 
 export interface WsAuthRequest {
+  log_events?: boolean;
   type: 'auth';
   token: string;
   role: ClientRole;
@@ -866,6 +962,7 @@ export interface WsAuthOkMessage {
   stream_source?: string;
   physical_display_health?: PhysicalDisplayHealthSnapshot;
   physical_stall_detected?: boolean;
+  stream_stats?: VideoStreamStats;
 }
 
 export interface RuntimeConfig {
@@ -1080,6 +1177,187 @@ export function encodeInputMuxFrame(record: InputEventRecord, ptsUs?: bigint): U
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
+export interface ParsedLogMetadata {
+  pid?: number;
+  tid?: number;
+  domain?: string;
+  tag?: string;
+}
+
+const HILOG_DATE_RE = /^(?:\d{4}-)?\d{2}-\d{2}$/;
+const HILOG_TIME_RE = /^\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/;
+const HILOG_LEVEL_SET = new Set(['D', 'I', 'W', 'E', 'F']);
+const ASCII_ALNUM_RE = /^[A-Za-z0-9]+$/;
+const KMSG_TAG_CHAR_RE = /^[A-Za-z0-9_.\-/]+$/;
+const HILOG_DOMAIN_TAG_FALLBACK_RE = /\b([CA0-9][0-9A-Fa-f]{4,6})\/((?:[^:\s]|::)+):/;
+const PID_TOKEN_RE = /(?:^|[^A-Za-z0-9_])pid[=:\s]+(\d+)\b/i;
+const TID_TOKEN_RE = /(?:^|[^A-Za-z0-9_])tid[=:\s]+(\d+)\b/i;
+const AVC_COMM_RE = /\bcomm="([^"]+)"/;
+
+function splitSingleColonPrefix(token: string): { prefix: string; hasColon: boolean } {
+  for (let i = 0; i < token.length; i += 1) {
+    if (token[i] === ':') {
+      if (i + 1 < token.length && token[i + 1] === ':') {
+        i += 1;
+        continue;
+      }
+      return { prefix: token.slice(0, i), hasColon: true };
+    }
+  }
+  return { prefix: token, hasColon: false };
+}
+
+function extractKmsgTag(rest: string): string | undefined {
+  let cur = rest.trimStart();
+  if (cur.startsWith('[pid=')) {
+    const close = cur.indexOf(']');
+    if (close >= 0) {
+      cur = cur.slice(close + 1).trimStart();
+    }
+  }
+  if (cur.startsWith('[')) {
+    const close = cur.indexOf(']');
+    if (close > 1) {
+      const inner = cur.slice(1, close).trim();
+      if (inner.length > 0 && inner.length <= 64 && KMSG_TAG_CHAR_RE.test(inner)) {
+        return inner;
+      }
+    }
+  }
+  const first = cur.split(/\s+/, 1)[0] ?? '';
+  if (first.endsWith(':') && first.length > 1) {
+    const prefix = first.slice(0, -1);
+    if (prefix.length > 0 && prefix.length <= 64 && KMSG_TAG_CHAR_RE.test(prefix)) {
+      return prefix;
+    }
+  }
+  return undefined;
+}
+
+export function parseLogLineMetadata(source: LogSourceName, line: string): ParsedLogMetadata {
+  const trimmed = line.trim();
+  if (!trimmed) {
+    return {};
+  }
+
+  // 1. Standard HarmonyOS HiLog / `hilog -t kmsg` header (MM-DD or YYYY-MM-DD, with or without date/time):
+  //    `12-10 13:11:32.327  2420  3554 W C05320/HiviewDFX: dump started`
+  //    `2026-12-10 13:11:32.327  1124  1190 E C01406/OHOS::RS/RenderService: vsync drop`
+  //    `12-10 13:11:32.327  1124  1190 W MyTag:compact_payload`
+  const parts = trimmed.split(/\s+/);
+  let headerOffset = -1;
+  if (parts.length >= 6 && HILOG_DATE_RE.test(parts[0]!) && HILOG_TIME_RE.test(parts[1]!)) {
+    headerOffset = 2;
+  } else if (parts.length >= 4 && /^\d+$/.test(parts[0]!) && /^\d+$/.test(parts[1]!) && HILOG_LEVEL_SET.has(parts[2]!)) {
+    headerOffset = 0;
+  }
+
+  if (headerOffset >= 0) {
+    const pidTok = parts[headerOffset]!;
+    const tidTok = parts[headerOffset + 1]!;
+    const lvlTok = parts[headerOffset + 2]!;
+    const domTagTok = parts[headerOffset + 3];
+    if (/^\d+$/.test(pidTok) && /^\d+$/.test(tidTok) && HILOG_LEVEL_SET.has(lvlTok)) {
+      const pid = Number.parseInt(pidTok, 10);
+      const tid = Number.parseInt(tidTok, 10);
+      const out: ParsedLogMetadata = {
+        ...(Number.isSafeInteger(pid) ? { pid } : {}),
+        ...(Number.isSafeInteger(tid) ? { tid } : {}),
+      };
+      if (domTagTok) {
+        const { prefix, hasColon } = splitSingleColonPrefix(domTagTok);
+        const slashIdx = prefix.indexOf('/');
+        if (slashIdx > 0) {
+          const dom = prefix.slice(0, slashIdx);
+          const tagRest = prefix.slice(slashIdx + 1).replace(/:+$/, '').trim();
+          if (dom && ASCII_ALNUM_RE.test(dom)) {
+            out.domain = dom;
+          }
+          if (tagRest) {
+            out.tag = tagRest;
+          }
+        } else if (hasColon && prefix.trim().length > 0) {
+          out.tag = prefix.trim();
+        }
+      }
+      return out;
+    }
+  }
+
+  const domainTagMatch = HILOG_DOMAIN_TAG_FALLBACK_RE.exec(trimmed);
+  if (domainTagMatch) {
+    const domain = domainTagMatch[1]!.trim();
+    const tag = domainTagMatch[2]!.replace(/:+$/, '').trim();
+    const pidMatch = PID_TOKEN_RE.exec(trimmed);
+    const tidMatch = TID_TOKEN_RE.exec(trimmed);
+    const pid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : undefined;
+    const tid = tidMatch ? Number.parseInt(tidMatch[1]!, 10) : undefined;
+    return {
+      ...(pid !== undefined && Number.isSafeInteger(pid) ? { pid } : {}),
+      ...(tid !== undefined && Number.isSafeInteger(tid) ? { tid } : {}),
+      domain,
+      ...(tag ? { tag } : {}),
+    };
+  }
+
+  // 2. Raw kernel KMSG / AVC / PSTORE / UEFILOG / RECOVERY fallback without HiLog prefix
+  if (source === 'AVC') {
+    const pidMatch = PID_TOKEN_RE.exec(trimmed);
+    const tidMatch = TID_TOKEN_RE.exec(trimmed);
+    const commMatch = AVC_COMM_RE.exec(trimmed);
+    const pid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : undefined;
+    const tid = tidMatch ? Number.parseInt(tidMatch[1]!, 10) : undefined;
+    const kmsgTag = extractKmsgTag(trimmed);
+    return {
+      ...(pid !== undefined && Number.isSafeInteger(pid) ? { pid } : {}),
+      ...(tid !== undefined && Number.isSafeInteger(tid) ? { tid } : {}),
+      tag: commMatch?.[1] || kmsgTag || 'SELinux',
+    };
+  }
+
+  if (source === 'KMSG' || source === 'PSTORE' || source === 'UEFILOG' || source === 'RECOVERY') {
+    let rest = trimmed;
+    // Strip optional `<N>` syslog priority prefix.
+    if (rest.startsWith('<')) {
+      const close = rest.indexOf('>');
+      if (close >= 2 && close <= 4 && /^\d+$/.test(rest.slice(1, close))) {
+        rest = rest.slice(close + 1).trimStart();
+      }
+    }
+    // Strip optional `[ 123.456789]` monotonic kernel timestamp prefix.
+    if (rest.startsWith('[')) {
+      const close = rest.indexOf(']');
+      if (close > 1) {
+        const inner = rest.slice(1, close).trim();
+        if (inner.length > 0 && /^[\d.\s]+$/.test(inner)) {
+          rest = rest.slice(close + 1).trimStart();
+        }
+      }
+    }
+    const pidMatch = PID_TOKEN_RE.exec(rest);
+    const tidMatch = TID_TOKEN_RE.exec(rest);
+    const pid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : undefined;
+    const tid = tidMatch ? Number.parseInt(tidMatch[1]!, 10) : undefined;
+    const tag = extractKmsgTag(rest);
+    return {
+      ...(pid !== undefined && Number.isSafeInteger(pid) ? { pid } : {}),
+      ...(tid !== undefined && Number.isSafeInteger(tid) ? { tid } : {}),
+      ...(tag ? { tag } : {}),
+    };
+  }
+
+  const pidMatch = PID_TOKEN_RE.exec(trimmed);
+  const tidMatch = TID_TOKEN_RE.exec(trimmed);
+  const pid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : undefined;
+  const tid = tidMatch ? Number.parseInt(tidMatch[1]!, 10) : undefined;
+  const genericTag = /^\[([A-Za-z0-9_.\-]+)\]/.exec(trimmed)?.[1];
+  return {
+    ...(pid !== undefined && Number.isSafeInteger(pid) ? { pid } : {}),
+    ...(tid !== undefined && Number.isSafeInteger(tid) ? { tid } : {}),
+    ...(genericTag ? { tag: genericTag } : {}),
+  };
+}
+
 export function decodeLogPayload(bytes: Uint8Array, ptsUs = 0n): LogEntry {
   if (bytes.byteLength < LOG_SUBHEADER_LEN) {
     throw new MuxFrameError(
@@ -1112,14 +1390,17 @@ export function decodeLogPayload(bytes: Uint8Array, ptsUs = 0n): LogEntry {
     );
   }
   const line = utf8Decoder.decode(textBytes);
+  const source = LOG_SOURCE_BY_ID[sourceId] ?? 'AGENT';
+  const parsedMeta = parseLogLineMetadata(source, line);
   return {
     source_id: sourceId,
-    source: LOG_SOURCE_BY_ID[sourceId] ?? 'AGENT',
+    source,
     level_id: levelId,
     level: LOG_LEVEL_BY_ID[levelId] ?? 'INFO',
     wall_ts_ms: wallTsMs,
     pts_us: ptsUs,
     line,
+    ...parsedMeta,
   };
 }
 
@@ -1244,6 +1525,17 @@ export function extractAndClearHashToken(win: Window = window): HashBootstrapRes
   return { token, role, baseUrl, callerSessionId: ids.length === 1 ? ids[0] : undefined };
 }
 
+export const TAURI_BOOTSTRAP_TIMEOUT_MS = 9_000;
+
+export class WsTransportError extends Error {
+  readonly kind = 'transport' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WsTransportError';
+  }
+}
+
 export async function resolveRuntimeConfig(win: Window = window): Promise<RuntimeConfig> {
   const defaultOrigin =
     win.location.origin && win.location.origin !== 'null'
@@ -1283,7 +1575,7 @@ export async function resolveRuntimeConfig(win: Window = window): Promise<Runtim
       const cfg = await Promise.race<InjectedBootstrapConfig | null>([
         tauriInvoke<InjectedBootstrapConfig>('ensure_daemon_running'),
         new Promise<null>((resolve) => {
-          timerId = setTimeout(() => resolve(null), 6000);
+          timerId = setTimeout(() => resolve(null), TAURI_BOOTSTRAP_TIMEOUT_MS);
         }),
       ]);
       if (cfg && cfg.token && cfg.baseUrl) {
@@ -1375,7 +1667,33 @@ function normalizeJsonLogEntry(raw: Record<string, unknown>): LogEntry {
     ptsUs = BigInt(rawPts);
   }
 
+  const line = typeof raw['line'] === 'string' ? raw['line'] : String(raw['message'] ?? '');
+  const fallbackMeta = parseLogLineMetadata(source, line);
+  const pid =
+    typeof raw['pid'] === 'number' && Number.isSafeInteger(raw['pid'])
+      ? raw['pid']
+      : fallbackMeta.pid;
+  const tid =
+    typeof raw['tid'] === 'number' && Number.isSafeInteger(raw['tid'])
+      ? raw['tid']
+      : fallbackMeta.tid;
+  const domain =
+    typeof raw['domain'] === 'string' && raw['domain'].trim().length > 0
+      ? raw['domain'].trim()
+      : fallbackMeta.domain;
+  const tag =
+    typeof raw['tag'] === 'string' && raw['tag'].trim().length > 0
+      ? raw['tag'].trim()
+      : fallbackMeta.tag;
+
   return {
+    event_seq: Number(raw['event_seq'] ?? raw['seq']) || undefined,
+    stream_epoch: Number(raw['stream_epoch'] ?? 0),
+    boot_epoch: Number(raw['boot_epoch'] ?? 0),
+    source_clock: String(raw['source_clock'] ?? 'legacy'),
+    source_pts_us: Number(raw['source_pts_us'] ?? ptsUs),
+    ingest_mono_us: Number(raw['ingest_mono_us'] ?? 0),
+    time_quality: String(raw['time_quality'] ?? 'unknown'),
     source_id: sourceId,
     source,
     level_id: levelId,
@@ -1385,7 +1703,11 @@ function normalizeJsonLogEntry(raw: Record<string, unknown>): LogEntry {
         ? raw['wall_ts_ms']
         : Date.now(),
     pts_us: ptsUs,
-    line: typeof raw['line'] === 'string' ? raw['line'] : String(raw['message'] ?? ''),
+    line,
+    ...(pid !== undefined ? { pid } : {}),
+    ...(tid !== undefined ? { tid } : {}),
+    ...(domain !== undefined ? { domain } : {}),
+    ...(tag !== undefined ? { tag } : {}),
   };
 }
 
@@ -1394,13 +1716,19 @@ export interface StreamSessionCallbacks {
   onAuthError?: (err: Error) => void;
   onVideoFrame?: (displayId: 0 | 1, frame: MuxFrame) => void;
   onAudioFrame?: (frame: MuxFrame) => void;
+  onLogGap?: (missed: number) => void;
   onLogEntry?: (entry: LogEntry) => void;
   onTelemetry?: (snapshot: TelemetrySnapshot) => void;
+  onStreamStats?: (stats: VideoStreamStats) => void;
   onPhysicalDisplayHealth?: (health: PhysicalDisplayHealthSnapshot, stallDetected?: boolean) => void;
   onPrivacyState?: (state: PrivacyState) => void;
   onInvalidSnapshot?: () => void;
   onTakeoverChange?: (status: TakeoverStatusResponse) => void;
-  onDeviceStatus?: (status: DeviceSummary, telemetry?: TelemetrySnapshot) => void;
+  onDeviceStatus?: (
+    status: DeviceSummary,
+    telemetry?: TelemetrySnapshot,
+    streamStats?: VideoStreamStats,
+  ) => void;
   onStreamControlAck?: (ack: WsStreamControlAckMessage) => void;
   onStreamMode?: (msg: WsStreamModeMessage) => void;
   onClose?: (event: CloseEvent) => void;
@@ -1437,6 +1765,7 @@ export class DeviceStreamSession {
   private negotiatedVideo: NegotiatedVideoMode | null = null;
   private gateState: LeaseGateState = 'STANDALONE_IDLE';
   private closed = false;
+  private readySettled = false;
 
   readonly ready: Promise<WsAuthOkMessage>;
   private resolveReady!: (msg: WsAuthOkMessage) => void;
@@ -1486,10 +1815,10 @@ export class DeviceStreamSession {
     });
     this.ws.addEventListener('error', () => {
       if (this.closed) return;
-      const err = new Error('WebSocket transport error');
+      const err = new WsTransportError('WebSocket transport error');
       this.callbacks.onError?.(err);
       if (!this.authenticated) {
-        this.failAuth(err);
+        this.failTransport(err);
       }
     });
   }
@@ -1576,6 +1905,7 @@ export class DeviceStreamSession {
       token: this.token,
       role: this.role,
       codecs: this.codecs,
+      log_events: true,
       ...(this.initialLockscreenPreview !== undefined
         ? { lockscreen_preview: this.initialLockscreenPreview }
         : {}),
@@ -1673,11 +2003,15 @@ export class DeviceStreamSession {
           !validTelemetry(parsed.telemetry, id, this.allowLiveRead))) ||
         (msgType === 'auth_ok' && (this.authenticated || !validGate(parsed.gate_state))) ||
         (msgType === 'auth_error' && this.authenticated) ||
-        (!this.authenticated && (msgType === 'device_status' || update || msgType === 'telemetry' || msgType === 'physical_display_health')) ||
+        (!this.authenticated && (msgType === 'device_status' || update || msgType === 'telemetry' || msgType === 'physical_display_health' || msgType === 'stream_stats')) ||
         (update && ('telemetry' in parsed || 'lease_state' in parsed ||
           !('gate_state' in parsed || 'external_lease' in parsed)))) {
       this.close(4002, 'invalid_snapshot');
       this.callbacks.onInvalidSnapshot?.();
+      if (!this.readySettled) {
+        this.readySettled = true;
+        this.rejectReady(new Error('WebSocket closed: invalid_snapshot'));
+      }
       return;
     }
     if (msgType === 'auth_ok') {
@@ -1706,6 +2040,10 @@ export class DeviceStreamSession {
         physical_stall_detected:
           typeof parsed['physical_stall_detected'] === 'boolean'
             ? parsed['physical_stall_detected']
+            : undefined,
+        stream_stats:
+          typeof parsed['stream_stats'] === 'object' && parsed['stream_stats'] !== null
+            ? (parsed['stream_stats'] as VideoStreamStats)
             : undefined,
       };
       this.authenticated = true;
@@ -1740,7 +2078,10 @@ export class DeviceStreamSession {
           transport: parsed['stream_source'],
         });
       }
-      this.resolveReady(msg);
+      if (!this.readySettled) {
+        this.readySettled = true;
+        this.resolveReady(msg);
+      }
       return;
     }
 
@@ -1795,6 +2136,15 @@ export class DeviceStreamSession {
     }
 
     if (
+      msgType === 'stream_stats' &&
+      typeof parsed['stream_stats'] === 'object' &&
+      parsed['stream_stats'] !== null
+    ) {
+      this.callbacks.onStreamStats?.(parsed['stream_stats'] as VideoStreamStats);
+      return;
+    }
+
+    if (
       msgType === 'physical_display_health' &&
       typeof parsed['physical_display_health'] === 'object' &&
       parsed['physical_display_health'] !== null
@@ -1808,6 +2158,7 @@ export class DeviceStreamSession {
       return;
     }
 
+    if (msgType === 'log_gap') { this.callbacks.onLogGap?.(Number(parsed['missed'])); return; }
     if (msgType === 'log') {
       const candidate =
         typeof parsed['entry'] === 'object' && parsed['entry'] !== null
@@ -1878,7 +2229,11 @@ export class DeviceStreamSession {
         typeof parsed['telemetry'] === 'object' && parsed['telemetry'] !== null
           ? (parsed['telemetry'] as TelemetrySnapshot)
           : undefined;
-      this.callbacks.onDeviceStatus?.(parsed['device'] as DeviceSummary, telemetry);
+      const streamStats =
+        typeof parsed['stream_stats'] === 'object' && parsed['stream_stats'] !== null
+          ? (parsed['stream_stats'] as VideoStreamStats)
+          : undefined;
+      this.callbacks.onDeviceStatus?.(parsed['device'] as DeviceSummary, telemetry, streamStats);
     }
   }
 
@@ -1886,8 +2241,17 @@ export class DeviceStreamSession {
     this.closed = true;
     this.clearAuthTimer();
     this.clearHeartbeatTimer();
-    if (!this.authenticated) {
-      this.failAuth(new Error(`WebSocket closed before auth_ok (code=${event.code})`));
+    if (!this.authenticated && !this.readySettled) {
+      if (event.code === 4001 || event.code === 4003) {
+        this.failAuth(new Error(`WebSocket auth closed before auth_ok (code=${event.code})`));
+      } else if (event.code === 4002) {
+        this.readySettled = true;
+        this.rejectReady(new Error(`WebSocket closed due to invalid snapshot (code=${event.code})`));
+      } else {
+        this.failTransport(
+          new WsTransportError(`WebSocket closed before auth_ok (code=${event.code})`),
+        );
+      }
     }
     this.callbacks.onClose?.(event);
   }
@@ -1896,7 +2260,19 @@ export class DeviceStreamSession {
     this.clearAuthTimer();
     this.clearHeartbeatTimer();
     this.callbacks.onAuthError?.(err);
-    this.rejectReady(err);
+    if (!this.readySettled) {
+      this.readySettled = true;
+      this.rejectReady(err);
+    }
+  }
+
+  private failTransport(err: WsTransportError): void {
+    this.clearAuthTimer();
+    this.clearHeartbeatTimer();
+    if (!this.readySettled) {
+      this.readySettled = true;
+      this.rejectReady(err);
+    }
   }
 
   private clearAuthTimer(): void {
@@ -2149,12 +2525,22 @@ export class UnioDeckClient {
     if (params.since_ms !== undefined) query.set('since_ms', String(params.since_ms));
     if (params.until_ms !== undefined) query.set('until_ms', String(params.until_ms));
     if (params.min_level) query.set('min_level', params.min_level);
+    if (params.before_seq) query.set('before_seq', String(params.before_seq));
+    if (params.exclude_tag) query.set('exclude_tag', params.exclude_tag);
     if (params.keyword) query.set('keyword', params.keyword);
     if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.regex === true) query.set('regex', 'true');
+    if (params.exclude) query.set('exclude', params.exclude);
+    if (params.tag) query.set('tag', params.tag);
+    if (params.pid !== undefined && Number.isSafeInteger(params.pid)) {
+      query.set('pid', String(params.pid));
+    }
+    if (params.domain) query.set('domain', params.domain);
     const qs = query.toString();
     const path = `/api/v1/devices/${encodeURIComponent(deviceId)}/logs${qs ? `?${qs}` : ''}`;
     const raw = await this.request<{
       count?: number;
+      total_matched?: number; limited_count?: number; next_before_seq?: number | null; truncated?: boolean;
       entries?: Array<Record<string, unknown>>;
       spill_path?: string;
     }>('GET', path);
@@ -2164,8 +2550,85 @@ export class UnioDeckClient {
     return {
       count: typeof raw.count === 'number' ? raw.count : entries.length,
       entries,
+      total_matched: raw.total_matched, limited_count: raw.limited_count,
+      next_before_seq: raw.next_before_seq, truncated: raw.truncated,
       spill_path: raw.spill_path,
     };
+  }
+
+  async listFaultLogs(deviceId: string, limit = 50): Promise<FaultLogListResponse> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    try {
+      const res = await this.request<FaultLogListResponse>(
+        'GET',
+        `/api/v1/devices/${encodeURIComponent(deviceId)}/faultlogs?${qs.toString()}`,
+      );
+      if (res.device_id !== deviceId || !Array.isArray(res.entries)) throw new Error('Invalid diagnostic response');
+      return {
+        ...res,
+        status: res.status ?? (res.live_read || res.simulated ? 'complete' : 'failed'),
+        device_id: res.device_id ?? deviceId,
+        live_read: Boolean(res.live_read),
+        simulated: Boolean(res.simulated),
+        entries: Array.isArray(res.entries) ? res.entries : [],
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        return {
+          status: 'unsupported',
+          device_id: deviceId,
+          live_read: false,
+          simulated: false,
+          entries: [],
+        };
+      }
+      throw err;
+    }
+  }
+
+  async getFaultLog(deviceId: string, filename: string): Promise<FaultLogDetailResponse | null> {
+    try {
+      return await this.request<FaultLogDetailResponse>(
+        'GET',
+        `/api/v1/devices/${encodeURIComponent(deviceId)}/faultlogs/${encodeURIComponent(filename)}`,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async getPstore(deviceId: string): Promise<PstoreResponse> {
+    try {
+      const res = await this.request<PstoreResponse>(
+        'GET',
+        `/api/v1/devices/${encodeURIComponent(deviceId)}/pstore`,
+      );
+      if (res.device_id !== deviceId || !Array.isArray(res.files)) throw new Error('Invalid diagnostic response');
+      return {
+        ...res,
+        status: res.status ?? (res.live_read || res.simulated ? 'complete' : 'failed'),
+        device_id: res.device_id ?? deviceId,
+        live_read: Boolean(res.live_read),
+        simulated: Boolean(res.simulated),
+        available: Boolean(res.available),
+        files: Array.isArray(res.files) ? res.files : [],
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        return {
+          status: 'unsupported',
+          device_id: deviceId,
+          live_read: false,
+          simulated: false,
+          available: false,
+          files: [],
+        };
+      }
+      throw err;
+    }
   }
 
   async runRegression(deviceId: string, req: RegressionRequest): Promise<RegressionResponse> {
@@ -2184,6 +2647,9 @@ export class UnioDeckClient {
     op: LifecycleOpName | string,
     params: Record<string, unknown> = {},
   ): Promise<LifecycleResponse> {
+    if (!validTarget(deviceId)) {
+      throw new Error('Single target required');
+    }
     return this.request<LifecycleResponse>(
       'POST',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/lifecycle`,
@@ -2373,6 +2839,9 @@ export class UnioDeckClient {
       headers,
       body: encodedBody,
       redirect: 'error',
+    }).catch((error: unknown) => {
+      if (error instanceof TypeError) throw new ApiError(0, 'TRANSPORT', 'Connection unavailable', true);
+      throw error;
     });
 
     if (!resp.ok) {

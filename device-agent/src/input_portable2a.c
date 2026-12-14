@@ -23,9 +23,11 @@ static void reap_killed_child(pid_t pid)
     }
 }
 
-ud_status_t ud_input_2a_exec_safe(const char *bin_path,
-                                  char *const argv[],
-                                  int timeout_ms)
+ud_status_t ud_input_2a_exec_safe_cancelable(const char *bin_path,
+                                             char *const argv[],
+                                             int timeout_ms,
+                                             ud_cancel_check_fn should_cancel,
+                                             void *cancel_ctx)
 {
     if (bin_path == NULL || argv == NULL || argv[0] == NULL) {
         return UD_ERR_INVALID_ARG;
@@ -33,12 +35,16 @@ ud_status_t ud_input_2a_exec_safe(const char *bin_path,
     if (access(bin_path, X_OK) != 0) {
         return UD_ERR_UNSUPPORTED;
     }
+    if (should_cancel != NULL && should_cancel(cancel_ctx)) {
+        return UD_ERR_TIMEOUT;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
         return UD_ERR_IO;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             (void)dup2(dn, STDIN_FILENO);
@@ -48,11 +54,12 @@ ud_status_t ud_input_2a_exec_safe(const char *bin_path,
                 close(dn);
             }
         }
-        char env_path[] = "PATH=/system/bin:/vendor/bin";
+        char env_path[] = "PATH=/system/bin:/vendor/bin:/usr/bin:/bin";
         char *const envp[] = {env_path, NULL};
         execve(bin_path, argv, envp);
         _exit(127);
     }
+    (void)setpgid(pid, pid);
 
     uint64_t deadline = ud_monotonic_us() +
                         (uint64_t)(timeout_ms > 0 ? timeout_ms : 2000) * 1000ULL;
@@ -71,7 +78,9 @@ ud_status_t ud_input_2a_exec_safe(const char *bin_path,
             }
             return UD_ERR_IO;
         }
-        if (ud_monotonic_us() >= deadline) {
+        if ((should_cancel != NULL && should_cancel(cancel_ctx)) ||
+            ud_monotonic_us() >= deadline) {
+            (void)kill(-pid, SIGKILL);
             (void)kill(pid, SIGKILL);
             reap_killed_child(pid);
             return UD_ERR_TIMEOUT;
@@ -81,6 +90,13 @@ ud_status_t ud_input_2a_exec_safe(const char *bin_path,
         ts.tv_nsec = 5000000L; /* 5 ms */
         (void)nanosleep(&ts, NULL);
     }
+}
+
+ud_status_t ud_input_2a_exec_safe(const char *bin_path,
+                                  char *const argv[],
+                                  int timeout_ms)
+{
+    return ud_input_2a_exec_safe_cancelable(bin_path, argv, timeout_ms, NULL, NULL);
 }
 
 ud_status_t ud_input_2a_exec_capture(const char *bin_path,

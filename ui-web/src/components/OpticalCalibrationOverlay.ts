@@ -190,12 +190,15 @@ export class OpticalCalibrationOverlay {
   private readonly onChangeCallback?: (quad: OpticalCornerQuad, validation: QuadValidationResult) => void;
   private readonly handlePointerMove: (event: PointerEvent) => void;
   private readonly handlePointerUp: (event: PointerEvent) => void;
+  private readonly resizeObserver: ResizeObserver | null;
 
   private quad: OpticalCornerQuad;
   private validation: QuadValidationResult;
   private draggingCorner: OpticalCornerKey | null = null;
   private draggingPointerId: number | null = null;
   private disabled = false;
+  private viewW = 400;
+  private viewH = 400;
 
   constructor(options: OpticalCalibrationOverlayOptions = {}) {
     this.quad = cloneOpticalQuad(options.initialQuad ?? DEFAULT_OPTICAL_QUAD);
@@ -215,8 +218,7 @@ export class OpticalCalibrationOverlay {
     this.emptyEl.className = 'optical-calibration-empty';
 
     this.svgEl = document.createElementNS(SVG_NS, 'svg');
-    this.svgEl.setAttribute('viewBox', '0 0 1000 1000');
-    this.svgEl.setAttribute('preserveAspectRatio', 'none');
+    this.svgEl.setAttribute('viewBox', `0 0 ${this.viewW} ${this.viewH}`);
     this.svgEl.classList.add('optical-calibration-svg');
 
     this.polygonEl = document.createElementNS(SVG_NS, 'polygon');
@@ -239,16 +241,16 @@ export class OpticalCalibrationOverlay {
       group.setAttribute('tabindex', '0');
 
       const ring = document.createElementNS(SVG_NS, 'circle');
-      ring.setAttribute('r', '22');
+      ring.setAttribute('r', '10');
       ring.classList.add('optical-corner-ring');
 
       const dot = document.createElementNS(SVG_NS, 'circle');
-      dot.setAttribute('r', '7');
+      dot.setAttribute('r', '3.5');
       dot.classList.add('optical-corner-dot');
 
       const label = document.createElementNS(SVG_NS, 'text');
       label.setAttribute('x', '0');
-      label.setAttribute('y', '-30');
+      label.setAttribute('y', '-15');
       label.setAttribute('text-anchor', 'middle');
       label.classList.add('optical-corner-label');
       label.textContent = CORNER_LABELS[corner];
@@ -311,6 +313,14 @@ export class OpticalCalibrationOverlay {
     window.addEventListener('pointercancel', this.handlePointerUp);
 
     this.element.append(this.emptyEl, this.imgEl, this.svgEl);
+    if (typeof ResizeObserver === 'function') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.syncViewportSize();
+      });
+      this.resizeObserver.observe(this.element);
+    } else {
+      this.resizeObserver = null;
+    }
     this.renderSvg();
   }
 
@@ -360,15 +370,27 @@ export class OpticalCalibrationOverlay {
   }
 
   dispose(): void {
+    this.resizeObserver?.disconnect();
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('pointercancel', this.handlePointerUp);
     this.imgEl.removeAttribute('src');
   }
 
+  private syncViewportSize(): void {
+    const w = Math.round(this.element.clientWidth);
+    const h = Math.round(this.element.clientHeight);
+    if (w > 20 && h > 20 && (w !== this.viewW || h !== this.viewH)) {
+      this.viewW = w;
+      this.viewH = h;
+      this.svgEl.setAttribute('viewBox', `0 0 ${this.viewW} ${this.viewH}`);
+      this.renderSvg();
+    }
+  }
+
   private renderSvg(): void {
-    const sx = (v: number) => (v * 1000).toFixed(1);
-    const sy = (v: number) => (v * 1000).toFixed(1);
+    const sx = (v: number) => (v * this.viewW).toFixed(1);
+    const sy = (v: number) => (v * this.viewH).toFixed(1);
 
     const pointsAttr = CORNER_KEYS.map((k) => `${sx(this.quad[k].x)},${sy(this.quad[k].y)}`).join(' ');
     this.polygonEl.setAttribute('points', pointsAttr);

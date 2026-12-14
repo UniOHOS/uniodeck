@@ -1,17 +1,55 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <title>UnioDeck</title>
-  <rect x="12" y="12" width="104" height="104" rx="24" fill="#141923" stroke="#2D384B" stroke-width="2.5"/>
-  <!-- Secondary / telemetry deck panel -->
-  <rect x="62" y="34" width="38" height="54" rx="7" fill="#1C2636" stroke="#38BDF8" stroke-width="2.5"/>
-  <path d="M70 57 L76 57 L80 49 L85 65 L89 57 L93 57" fill="none" stroke="#2DD4BF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="70" y1="73" x2="92" y2="73" stroke="#64748B" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="70" y1="80" x2="84" y2="80" stroke="#64748B" stroke-width="2.5" stroke-linecap="round"/>
-  <!-- Primary device display panel -->
-  <rect x="28" y="28" width="42" height="66" rx="8" fill="#1F2937" stroke="#E6EDF3" stroke-width="3"/>
-  <rect x="34" y="37" width="30" height="44" rx="3" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
-  <circle cx="49" cy="87.5" r="2.2" fill="#E6EDF3"/>
-  <!-- Unified deck dock base -->
-  <path d="M36 101 L92 101" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
-  <!-- Live link status indicator -->
-  <circle cx="91" cy="43" r="3.5" fill="#2DD4BF"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="160" y1="80" x2="850" y2="952">
+      <stop stop-color="#42C9FF"/>
+      <stop offset=".27" stop-color="#168BFF"/>
+      <stop offset=".58" stop-color="#1767E8"/>
+      <stop offset=".82" stop-color="#2447C9"/>
+      <stop offset="1" stop-color="#292B92"/>
+    </linearGradient>
+    <linearGradient id="porcelain" x2="0" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".48" stop-color="#F5FCFF"/>
+      <stop offset="1" stop-color="#CAE8FF"/>
+    </linearGradient>
+    <linearGradient id="ice" x2="0" y2="1">
+      <stop stop-color="#D7FAFF"/>
+      <stop offset=".45" stop-color="#8DE6FF"/>
+      <stop offset="1" stop-color="#49C1FF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M512 64
+    C762.5 64 844 64 902 122
+    C960 180 960 261.5 960 512
+    C960 762.5 960 844 902 902
+    C844 960 762.5 960 512 960
+    C261.5 960 180 960 122 902
+    C64 844 64 762.5 64 512
+    C64 261.5 64 180 122 122
+    C180 64 261.5 64 512 64
+    Z"/>
+  <path id="window" fill="url(#porcelain)" fill-rule="evenodd" d="M428 168 H596
+    Q680 168 680 252
+    V532 Q680 616 596 616
+    H428 Q344 616 344 532
+    V252 Q344 168 428 168 Z
+    M428 228 H596
+    Q620 228 620 252
+    V532 Q620 556 596 556
+    H428 Q404 556 404 532
+    V252 Q404 228 428 228 Z"/>
+  <path id="deck" fill="url(#ice)" d="M248 600
+    L497 697
+    Q512 703 527 697
+    L776 600
+    Q800 591 800 617
+    V654
+    Q800 670 784 676
+    L530 775
+    Q512 782 494 775
+    L240 676
+    Q224 670 224 654
+    V617
+    Q224 591 248 600
+    Z"/>
 </svg>

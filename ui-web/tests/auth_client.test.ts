@@ -182,6 +182,7 @@ describe('Auth bootstrap, URL #token scrubbing, WS first-frame auth, and Mux cod
     const firstFrame = JSON.parse(String(createdWs!.sent[0])) as Record<string, unknown>;
     expect(firstFrame).toEqual({
       type: 'auth',
+      log_events: true,
       token,
       role: 'spectator',
       codecs: ['webcodecs-h264', 'mse-fmp4-h264', 'mjpeg'],

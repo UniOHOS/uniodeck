@@ -64,7 +64,8 @@ pub use lease_gate::{
 };
 pub use log_aggregator::{
     AggregatedLogEntry, DEFAULT_INLINE_LIMIT_BYTES, DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_BYTES,
-    LogAggregator, LogAggregatorError, LogQuery, LogQueryResult,
+    LogAggregator, LogAggregatorError, LogQuery, LogQueryResult, ParsedOhosLogFields,
+    parse_ohos_log_fields,
 };
 pub use physical_display_health::{
     DEFAULT_PHYSICAL_HEALTH_RECOVERY_QUIET_SECS, DEFAULT_PHYSICAL_HEALTH_WINDOW_SECS,

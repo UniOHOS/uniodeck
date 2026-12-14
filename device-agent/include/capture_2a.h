@@ -157,9 +157,16 @@ ud_status_t ud_input_engine_abort_all(ud_input_engine_t *eng, uint64_t now_us);
 ud_status_t ud_input_2a_dispatch(const ud_input_event_t *ev,
                                  ud_input_exec_fn opt_exec_fn,
                                  void *user_ctx);
+typedef bool (*ud_cancel_check_fn)(void *user_ctx);
+
 ud_status_t ud_input_2a_exec_safe(const char *bin_path,
                                   char *const argv[],
                                   int timeout_ms);
+ud_status_t ud_input_2a_exec_safe_cancelable(const char *bin_path,
+                                             char *const argv[],
+                                             int timeout_ms,
+                                             ud_cancel_check_fn should_cancel,
+                                             void *cancel_ctx);
 ud_status_t ud_input_2a_exec_capture(const char *bin_path,
                                      char *const argv[],
                                      int timeout_ms,

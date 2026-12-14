@@ -2,12 +2,13 @@
 //! strictly `agent_token` from `$UNIODECK_STATE_DIR/daemon.json`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child as AsyncChild, Command as AsyncCommand};
 use uniodeck_adapters::ExternalLeaseState;
 use uniodeck_core::{ENV_DEVICE_LOCK_PATH, inspect_external_flock, read_session_registry_readonly};
 use uniodeck_daemon::{CALLER_SESSION_HEADER, DaemonRuntimeInfo, read_daemon_json};
@@ -532,7 +533,7 @@ impl McpServer {
         })?;
 
         let idle_exit_secs = self.effective_idle_exit_secs();
-        let mut cmd = Command::new(&daemon_bin);
+        let mut cmd = AsyncCommand::new(&daemon_bin);
         cmd.arg("--live-dev")
             .arg("--state-dir")
             .arg(&self.state_dir)
@@ -544,7 +545,8 @@ impl McpServer {
             .env("UNIODECK_REGISTRY_PATH", &registry_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
         if let Some(ref lock_path) = device_lock_path {
             cmd.arg("--device-lock-path").arg(lock_path);
             cmd.env(ENV_DEVICE_LOCK_PATH, lock_path);
@@ -566,6 +568,7 @@ impl McpServer {
         while Instant::now() < deadline {
             if let Ok((info, is_live_dev)) = self.probe_daemon().await {
                 if !is_live_dev {
+                    terminate_and_reap_child(child);
                     return Err(json!({
                         "ok": false,
                         "code": "ERR_PROFILE_MISMATCH",
@@ -573,6 +576,7 @@ impl McpServer {
                         "retryable": false
                     }));
                 }
+                reap_child_in_background(child);
                 return Ok((info, true));
             }
             if let Ok(Some(exit_status)) = child.try_wait() {
@@ -586,6 +590,7 @@ impl McpServer {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        terminate_and_reap_child(child);
         Err(json!({
             "ok": false,
             "code": "ERR_DAEMON_START_FAILED",
@@ -1497,6 +1502,25 @@ fn encode_segment(raw: &str) -> String {
     out
 }
 
+/// Spawns a non-blocking async reaper task (`tokio::process::Child::wait().await`) so an
+/// auto-started `uniodeckd` child never lingers as a zombie (`<defunct>`) while `uniodeck-mcp`
+/// stays alive, AND never blocks Tokio runtime shutdown when MCP stdin closes while the 300s
+/// idle daemon continues running in the background (`kill_on_drop(false)`).
+fn reap_child_in_background(mut child: AsyncChild) {
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+}
+
+/// Terminates and asynchronously reaps an auto-started child whose startup failed or timed out.
+fn terminate_and_reap_child(mut child: AsyncChild) {
+    tokio::spawn(async move {
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill().await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,6 +1584,90 @@ mod tests {
         assert_eq!(
             compute_request_timeout(Some(500_000)),
             Duration::from_secs(360)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_child_in_background_prevents_zombie_process() {
+        let child = AsyncCommand::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id().expect("child pid");
+        reap_child_in_background(child);
+
+        let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        while Instant::now() < deadline {
+            match std::fs::read_to_string(&stat_path) {
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(content) => {
+                    if !content.contains(") Z ") {
+                        // Still running briefly; wait a little more.
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reaped,
+            "background reaper must reap child pid {pid} without zombie residue"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_child_in_background_does_not_block_runtime_shutdown_on_long_lived_child() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build isolated runtime");
+
+        let child_pid: u32 = rt.block_on(async {
+            let child = AsyncCommand::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(false)
+                .spawn()
+                .expect("spawn long-lived child");
+            let pid = child.id().expect("child pid");
+            reap_child_in_background(child);
+            tokio::task::yield_now().await;
+            pid
+        });
+
+        let drop_start = Instant::now();
+        drop(rt);
+        let drop_elapsed = drop_start.elapsed();
+
+        let raw_pid = i32::try_from(child_pid).expect("pid fits i32");
+        let still_alive = unsafe { libc::kill(raw_pid, 0) } == 0;
+        // Clean up the long-lived test process immediately so zero stray sleep processes remain.
+        unsafe {
+            let _ = libc::kill(raw_pid, libc::SIGKILL);
+            let mut status: libc::c_int = 0;
+            let _ = libc::waitpid(raw_pid, &mut status, 0);
+        }
+
+        assert!(
+            drop_elapsed < Duration::from_millis(500),
+            "Tokio runtime drop (parent MCP exit on stdin EOF) must not be stalled by a 30s child; took {drop_elapsed:?}"
+        );
+        assert!(
+            still_alive,
+            "detached daemon child must remain alive when MCP runtime shuts down"
         );
     }
 }

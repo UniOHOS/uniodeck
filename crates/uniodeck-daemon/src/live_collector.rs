@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use uniodeck_core::{Redactor, is_forbidden_path};
 use uniodeck_proto::{
     DPMS_PRIMARY_ON, DPMS_SECONDARY_ON, DisplayId, LogLevel, LogSource, MAX_BRIGHTNESS_PRIMARY,
     TelemetrySnapshot,
@@ -35,6 +37,17 @@ pub const DEFAULT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 pub const DEFAULT_FILE_RECV_TIMEOUT: Duration = Duration::from_secs(12);
 /// Maximum lines fetched per source in a single live `logs_query` pull.
 pub const MAX_LIVE_LOG_LINES_PER_SOURCE: usize = 400;
+/// Default entry cap for `GET /api/v1/devices/{id}/faultlogs`.
+pub const DEFAULT_FAULTLOG_LIST_LIMIT: usize = 50;
+/// Maximum entry cap for `GET /api/v1/devices/{id}/faultlogs`.
+pub const MAX_FAULTLOG_LIST_LIMIT: usize = 200;
+/// Hard per-file read truncation cap for `GET /api/v1/devices/{id}/faultlogs/{filename}` (`256 KiB`).
+pub const MAX_FAULTLOG_CONTENT_BYTES: usize = 256 * 1024;
+/// Hard per-file read truncation cap for `GET /api/v1/devices/{id}/pstore` (`128 KiB`).
+pub const MAX_PSTORE_FILE_BYTES: usize = 128 * 1024;
+/// Supported HarmonyOS FaultLogger filename prefixes.
+pub const FAULTLOG_ALLOWED_PREFIXES: &[&str] =
+    &["cppcrash", "jscrash", "appfreeze", "sysfreeze", "sanitizer"];
 
 /// Host subprocess output with timeout indicator.
 #[derive(Debug, Clone)]
@@ -1019,37 +1032,173 @@ pub(crate) async fn dump_live_ui_tree(
     Ok((raw_json, flattened))
 }
 
+fn contains_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_valid_ohos_date_tok(tok: &str) -> bool {
+    tok.len() >= 3
+        && tok.contains('-')
+        && tok.bytes().any(|b| b.is_ascii_digit())
+        && tok.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_ohos_time_tok(tok: &str) -> bool {
+    tok.len() >= 5
+        && tok.contains(':')
+        && tok.bytes().any(|b| b.is_ascii_digit())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+}
+
+fn extract_ohos_col5_level(line: &str) -> Option<&str> {
+    let mut parts = line.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let pid = parts.next()?;
+    let tid = parts.next()?;
+    let col5 = parts.next()?;
+    if col5.len() == 1
+        && is_valid_ohos_date_tok(date)
+        && is_valid_ohos_time_tok(time)
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !tid.is_empty()
+        && tid.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(col5)
+    } else {
+        None
+    }
+}
+
+fn has_syslog_prio(line: &str, digit: u8) -> bool {
+    let h = line.as_bytes();
+    if h.len() < 3 {
+        return false;
+    }
+    for i in 0..=(h.len() - 3) {
+        if h[i] == b'<'
+            && h[i + 1] == digit
+            && h[i + 2] == b'>'
+            && (i == 0 || !is_ident_byte(h[i - 1]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_word_prefix_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if i > 0 && is_ident_byte(h[i - 1]) {
+            continue;
+        }
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_kmsg_keywords(line: &str) -> LogLevel {
+    if contains_icase(line, "Kernel panic")
+        || contains_word_prefix_icase(line, "BUG:")
+        || contains_word_prefix_icase(line, "Oops:")
+        || contains_icase(line, "Unable to handle kernel")
+        || contains_icase(line, "watchdog timeout")
+        || contains_icase(line, "hung_task")
+    {
+        return LogLevel::Fatal;
+    }
+    if contains_icase(line, "[DPU-E]")
+        || contains_icase(line, "underflow")
+        || contains_icase(line, "need_restart_dpu_display")
+        || contains_icase(line, "dsi_tmg_te_det")
+        || contains_icase(line, "fence wait failed")
+        || contains_word_prefix_icase(line, "ERR:")
+    {
+        return LogLevel::Error;
+    }
+    LogLevel::Info
+}
+
+/// Parses a HarmonyOS `hilog` or `hilog -t kmsg` line to infer `(LogSource, LogLevel)`.
+///
+/// Strictly aligned with C11 `device-agent/src/log_stream.c`:
+/// - `avc:` inside `Kmsg` splits into `(LogSource::Avc, LogLevel::Warn)`
+/// - KMSG severity priority: `<0>..<2>/<3>/<4..5>/<7>` -> OHOS 5th column single-letter ->
+///   high-risk kernel FATAL/ERROR keywords.
+#[must_use]
+pub fn classify_ohos_source_and_level(source: LogSource, line: &str) -> (LogSource, LogLevel) {
+    if source == LogSource::Kmsg && contains_word_prefix_icase(line, "avc:") {
+        return (LogSource::Avc, LogLevel::Warn);
+    }
+    (source, classify_ohos_log_level(source, line))
+}
+
 /// Parses a HarmonyOS `hilog` or `hilog -t kmsg` line to infer [`LogLevel`].
 #[must_use]
 pub fn classify_ohos_log_level(source: LogSource, line: &str) -> LogLevel {
     if source == LogSource::Avc {
         return LogLevel::Warn;
     }
-    if source == LogSource::Kmsg {
-        if line.contains("<0>") || line.contains("<1>") || line.contains("<2>") {
-            return LogLevel::Fatal;
-        }
-        if line.contains("<3>") {
-            return LogLevel::Error;
-        }
-        if line.contains("<4>") || line.contains("<5>") {
+    if matches!(source, LogSource::Kmsg | LogSource::Pstore) {
+        if source == LogSource::Kmsg && contains_word_prefix_icase(line, "avc:") {
             return LogLevel::Warn;
         }
-        if line.contains("<7>") {
+        // Priority 1: syslog angle-bracket priorities (guarded against mid-identifier false hits).
+        if has_syslog_prio(line, b'0') || has_syslog_prio(line, b'1') || has_syslog_prio(line, b'2')
+        {
+            return LogLevel::Fatal;
+        }
+        if has_syslog_prio(line, b'3') {
+            return LogLevel::Error;
+        }
+        if has_syslog_prio(line, b'4') || has_syslog_prio(line, b'5') {
+            return LogLevel::Warn;
+        }
+        if has_syslog_prio(line, b'7') {
             return LogLevel::Debug;
         }
-        return LogLevel::Info;
+        // Priority 2: OHOS `hilog -t kmsg` standard 5th-column single-letter severity.
+        if let Some(col5) = extract_ohos_col5_level(line) {
+            match col5 {
+                "F" => return LogLevel::Fatal,
+                "E" => return LogLevel::Error,
+                "W" => return LogLevel::Warn,
+                "D" => return LogLevel::Debug,
+                "I" => return classify_kmsg_keywords(line),
+                _ => {}
+            }
+        }
+        // Priority 3: high-risk kernel keyword fallback.
+        return classify_kmsg_keywords(line);
     }
 
     // Known benign HarmonyOS initialization lines logged at `E` despite `init succ`.
-    if line.contains("ffrt_hcs_init") && line.to_ascii_lowercase().contains("init succ") {
+    if contains_icase(line, "ffrt_hcs_init") && contains_icase(line, "init succ") {
         return LogLevel::Info;
     }
 
     // Standard hilog format: `12-10 13:11:32.327  2420  3554 W C05320/...`
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    if cols.len() >= 5 {
-        return match cols[4] {
+    if let Some(col5) = extract_ohos_col5_level(line) {
+        return match col5 {
             "F" => LogLevel::Fatal,
             "E" => LogLevel::Error,
             "W" => LogLevel::Warn,
@@ -1134,38 +1283,859 @@ pub(crate) async fn collect_live_logs(
             continue;
         }
         if let Some(src) = cur_source {
-            let level = classify_ohos_log_level(src, trimmed);
-            results.push(CollectedLogLine {
-                source: src,
-                level,
-                line: trimmed.to_owned(),
-            });
+            if src == LogSource::Avc && !contains_word_prefix_icase(trimmed, "avc:") {
+                continue;
+            }
+            let (resolved_src, level) = classify_ohos_source_and_level(src, trimmed);
+            if requested_sources.is_empty() || requested_sources.contains(&resolved_src) {
+                results.push(CollectedLogLine {
+                    source: resolved_src,
+                    level,
+                    line: trimmed.to_owned(),
+                });
+            }
         }
     }
     Ok(results)
 }
 
-/// Pulls recent faultlogger filenames from `/data/log/faultlog/faultlogger` (readable by `log`
-/// group `1007` under `uid=2000`) for forensic bundle enrichment.
-pub(crate) async fn collect_faultlogger_filenames(
+/// Summary metadata for a single HarmonyOS FaultLogger file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultLogEntryDto {
+    pub id: String,
+    pub filename: String,
+    pub fault_type: String,
+    pub process_name: String,
+    pub pid: Option<u32>,
+    pub timestamp_text: String,
+    pub size_bytes: u64,
+    pub summary: String,
+}
+
+/// Response payload for `GET /api/v1/devices/{id}/faultlogs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultLogListResponseDto {
+    pub device_id: String,
+    pub live_read: bool,
+    pub simulated: bool,
+    pub entries: Vec<FaultLogEntryDto>,
+}
+
+/// Response payload for `GET /api/v1/devices/{id}/faultlogs/{filename}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultLogContentDto {
+    pub device_id: String,
+    pub live_read: bool,
+    pub simulated: bool,
+    pub filename: String,
+    pub fault_type: String,
+    pub process_name: String,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub content: String,
+}
+
+/// Single redacted Pstore (`ramoops`) file entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PstoreFileDto {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub content: String,
+}
+
+/// Response payload for `GET /api/v1/devices/{id}/pstore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PstoreResponseDto {
+    pub boot_epoch: u64,
+    pub pstore_read: bool,
+    pub kmsg_live: bool,
+    pub device_id: String,
+    pub live_read: bool,
+    pub simulated: bool,
+    pub available: bool,
+    pub files: Vec<PstoreFileDto>,
+}
+
+/// Strictly validates a single FaultLogger/Pstore filename against `^[A-Za-z0-9._-]+$`
+/// while explicitly rejecting `.`, `..`, embedded `..`, control bytes, and forbidden paths.
+pub fn validate_faultlog_filename(filename: &str) -> Result<(), DeviceManagerError> {
+    if filename.is_empty()
+        || filename.len() > 255
+        || filename == "."
+        || filename == ".."
+        || filename.contains("..")
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || is_forbidden_path(filename)
+    {
+        return Err(DeviceManagerError::InvalidArgument(format!(
+            "invalid faultlog filename '{filename}': must match ^[A-Za-z0-9._-]+$ without path traversal"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks whether a validated filename starts with a supported HarmonyOS FaultLogger prefix.
+#[must_use]
+pub fn is_supported_faultlog_filename(filename: &str) -> bool {
+    filename.split_once('-').is_some_and(|(prefix, rest)| {
+        !rest.is_empty() && FAULTLOG_ALLOWED_PREFIXES.contains(&prefix)
+    })
+}
+
+/// Checks whether a filename matches the read-only `/sys/fs/pstore/` ramoops allowlist.
+#[must_use]
+pub fn is_supported_pstore_filename(filename: &str) -> bool {
+    validate_faultlog_filename(filename).is_ok()
+        && (filename.starts_with("console-ramoops")
+            || filename.starts_with("dmesg-ramoops")
+            || filename.starts_with("pmsg-ramoops"))
+}
+
+fn format_faultlog_timestamp(raw_digits: &str) -> String {
+    if raw_digits.len() >= 14 && raw_digits.bytes().all(|b| b.is_ascii_digit()) {
+        let base = format!(
+            "{}-{}-{} {}:{}:{}",
+            &raw_digits[0..4],
+            &raw_digits[4..6],
+            &raw_digits[6..8],
+            &raw_digits[8..10],
+            &raw_digits[10..12],
+            &raw_digits[12..14]
+        );
+        if raw_digits.len() >= 17 {
+            return format!("{base}.{}", &raw_digits[14..17]);
+        }
+        return base;
+    }
+    raw_digits.to_owned()
+}
+
+/// Parses `(fault_type, process_name, fallback_numeric_id, timestamp_text)` from a FaultLogger filename.
+#[must_use]
+pub fn parse_faultlog_filename_meta(filename: &str) -> (String, String, Option<u32>, String) {
+    let (fault_type, rest) = match filename.split_once('-') {
+        Some((prefix, tail)) if FAULTLOG_ALLOWED_PREFIXES.contains(&prefix) => {
+            (prefix.to_owned(), tail)
+        }
+        _ => ("unknown".to_owned(), filename),
+    };
+
+    let stem = rest
+        .strip_suffix(".log")
+        .or_else(|| rest.strip_suffix(".txt"))
+        .unwrap_or(rest);
+
+    let segments: Vec<&str> = stem.split('-').collect();
+    let mut end_idx = segments.len();
+    let mut timestamp_text = String::new();
+    let mut fallback_pid: Option<u32> = None;
+
+    if end_idx >= 2
+        && segments[end_idx - 1].len() >= 8
+        && segments[end_idx - 1].bytes().all(|b| b.is_ascii_digit())
+    {
+        timestamp_text = format_faultlog_timestamp(segments[end_idx - 1]);
+        end_idx -= 1;
+    }
+    if end_idx >= 2
+        && !segments[end_idx - 1].is_empty()
+        && segments[end_idx - 1].bytes().all(|b| b.is_ascii_digit())
+    {
+        fallback_pid = segments[end_idx - 1].parse::<u32>().ok();
+        end_idx -= 1;
+    }
+
+    let process_name = if end_idx > 0 {
+        segments[..end_idx].join("-")
+    } else {
+        "unknown".to_owned()
+    };
+
+    (fault_type, process_name, fallback_pid, timestamp_text)
+}
+
+/// Extracts `(pid, process_name, timestamp_text, summary)` from the leading lines of a FaultLogger report.
+#[must_use]
+pub fn parse_faultlog_header_snippet(
+    snippet: &str,
+) -> (Option<u32>, Option<String>, Option<String>, Option<String>) {
+    let mut pid: Option<u32> = None;
+    let mut process_name: Option<String> = None;
+    let mut timestamp_text: Option<String> = None;
+    let mut summary: Option<String> = None;
+
+    for raw_line in snippet.lines().take(24) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if pid.is_none()
+            && let Some(val) = line
+                .strip_prefix("Pid:")
+                .or_else(|| line.strip_prefix("PID:"))
+        {
+            pid = val.split_whitespace().next().and_then(|s| s.parse().ok());
+            continue;
+        }
+        if process_name.is_none()
+            && let Some(val) = line
+                .strip_prefix("Process name:")
+                .or_else(|| line.strip_prefix("Module name:"))
+        {
+            let v = val.trim();
+            if !v.is_empty() {
+                process_name = Some(v.to_owned());
+            }
+            continue;
+        }
+        if timestamp_text.is_none()
+            && let Some(val) = line.strip_prefix("Timestamp:")
+        {
+            let v = val.trim();
+            if !v.is_empty() {
+                timestamp_text = Some(v.to_owned());
+            }
+            continue;
+        }
+        if summary.is_none()
+            && (line.starts_with("Reason:")
+                || line.starts_with("Signal:")
+                || line.starts_with("Error message:")
+                || line.starts_with("Summary:"))
+        {
+            summary = Some(truncate_utf8_clean(line, 200));
+        }
+    }
+
+    (pid, process_name, timestamp_text, summary)
+}
+
+fn truncate_utf8_clean(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn redact_diagnostic_text(raw: &str, device_serial: Option<&str>) -> String {
+    let redactor = Redactor::new();
+    let (mut clean, _) = redactor.redact_str(raw);
+    if let Some(serial) = device_serial.map(str::trim).filter(|s| s.len() >= 6)
+        && clean.contains(serial)
+    {
+        clean = clean.replace(serial, "[REDACTED:SN]");
+    }
+    clean
+}
+
+/// Parses compound read-only shell listing output from `/data/log/faultlog/faultlogger`.
+#[must_use]
+pub fn parse_faultlog_list_output(raw: &str, device_serial: Option<&str>) -> Vec<FaultLogEntryDto> {
+    parse_faultlog_list_output_with_marker(raw, "__UD_FL_ITEM__ ", device_serial)
+}
+
+/// Parses compound FaultLogger shell listing output delimited by an explicit item prefix marker.
+#[must_use]
+pub fn parse_faultlog_list_output_with_marker(
+    raw: &str,
+    item_prefix: &str,
+    device_serial: Option<&str>,
+) -> Vec<FaultLogEntryDto> {
+    let mut entries = Vec::new();
+    let mut cur_meta: Option<(String, u64)> = None;
+    let mut cur_snippet = String::new();
+
+    let flush_item = |entries: &mut Vec<FaultLogEntryDto>,
+                      meta: (String, u64),
+                      snippet: &str,
+                      serial: Option<&str>| {
+        let (filename, size_bytes) = meta;
+        if validate_faultlog_filename(&filename).is_err()
+            || !is_supported_faultlog_filename(&filename)
+        {
+            return;
+        }
+        let (fault_type, fname_proc, fname_pid, fname_ts) = parse_faultlog_filename_meta(&filename);
+        let (hdr_pid, hdr_proc, hdr_ts, hdr_summary) = parse_faultlog_header_snippet(snippet);
+        let process_name = hdr_proc.unwrap_or(fname_proc);
+        let pid = hdr_pid.or(fname_pid);
+        let timestamp_text = hdr_ts.unwrap_or(fname_ts);
+        let raw_summary = hdr_summary.unwrap_or_else(|| format!("{fault_type} in {process_name}"));
+        let summary = redact_diagnostic_text(&raw_summary, serial);
+        entries.push(FaultLogEntryDto {
+            id: filename.clone(),
+            filename,
+            fault_type,
+            process_name,
+            pid,
+            timestamp_text,
+            size_bytes,
+            summary,
+        });
+    };
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix(item_prefix) {
+            if let Some(prev) = cur_meta.take() {
+                flush_item(&mut entries, prev, &cur_snippet, device_serial);
+                cur_snippet.clear();
+            }
+            let mut parts = rest.split_whitespace();
+            if let Some(fname) = parts.next() {
+                let sz = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                cur_meta = Some((fname.to_owned(), sz));
+            }
+        } else if cur_meta.is_some() {
+            cur_snippet.push_str(line);
+            cur_snippet.push('\n');
+        }
+    }
+    if let Some(prev) = cur_meta.take() {
+        flush_item(&mut entries, prev, &cur_snippet, device_serial);
+    }
+    entries
+}
+
+/// Scans `/data/log/faultlog/faultlogger` read-only for supported FaultLogger files and headers.
+pub(crate) async fn collect_live_faultlogs(
     shell: &DeviceShellExecutor,
     limit: usize,
-) -> Result<Vec<String>, DeviceManagerError> {
-    let cap = limit.clamp(1, 50);
+    device_serial: Option<&str>,
+) -> Result<Vec<FaultLogEntryDto>, DeviceManagerError> {
+    let cap = limit.clamp(1, MAX_FAULTLOG_LIST_LIMIT);
+    let nonce = &Uuid::new_v4().simple().to_string()[..12];
+    let item_tag = format!("__UD_FL_{nonce}_ITEM__");
+    let item_prefix = format!("{item_tag} ");
     let cmd = format!(
-        "ls -1t /data/log/faultlog/faultlogger 2>/dev/null | grep -E '^(cppcrash|jscrash|appfreeze|sysfreeze)-' | head -n {cap}"
+        "dir=/data/log/faultlog/faultlogger; [ -r $dir ] && [ -x $dir ] || exit 1; \
+         ls -1t \"$dir\" 2>/dev/null \
+         | grep -E '^(cppcrash|jscrash|appfreeze|sysfreeze|sanitizer)-' \
+         | head -n {cap} \
+         | while IFS= read -r name; do \
+             f=\"$dir/$name\"; \
+             [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; \
+             sz=$(wc -c < \"$f\" 2>/dev/null | tr -dc '0-9'); \
+             printf '%s %s %s\\n' '{item_tag}' \"$name\" \"${{sz:-0}}\"; \
+             head -n 16 \"$f\" 2>/dev/null || exit 1; \
+             printf '\\n'; \
+           done"
     );
     let out = shell
-        .execute(&cmd, DEFAULT_TELEMETRY_TIMEOUT)
+        .execute(&cmd, DEFAULT_CAPTURE_TIMEOUT)
         .await
-        .map_err(|e| DeviceManagerError::Operation(format!("faultlogger list failed: {e}")))?;
-    Ok(out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
-        .collect())
+        .map_err(|e| DeviceManagerError::Operation(format!("faultlogger scan failed: {e}")))?;
+    if out.exit_code != 0 {
+        return Err(DeviceManagerError::Operation(
+            "diagnostics read failed or permission denied".into(),
+        ));
+    }
+    if out.timed_out {
+        return Err(DeviceManagerError::Operation(
+            "faultlogger scan timed out".to_owned(),
+        ));
+    }
+    Ok(parse_faultlog_list_output_with_marker(
+        &out.stdout,
+        &item_prefix,
+        device_serial,
+    ))
+}
+
+/// Parses the structured stdout of the read-only FaultLogger body command, enforcing the `256 KiB`
+/// UTF-8 truncation cap and PII + device-serial redaction.
+pub fn parse_live_faultlog_body_output(
+    stdout: &str,
+    device_id: &str,
+    filename: &str,
+    device_serial: Option<&str>,
+) -> Result<FaultLogContentDto, DeviceManagerError> {
+    parse_live_faultlog_body_output_with_markers(
+        stdout,
+        "__UD_FL_NOT_FOUND__",
+        "__UD_FL_SIZE__=",
+        "__UD_FL_BODY__",
+        device_id,
+        filename,
+        device_serial,
+    )
+}
+
+/// Parses FaultLogger body stdout using explicit sentinel markers, strictly restricting
+/// `not_found_marker` and `size_prefix` checks to the header BEFORE `body_marker` so file
+/// contents can never spoof a 404 or corrupt leading newlines.
+pub fn parse_live_faultlog_body_output_with_markers(
+    stdout: &str,
+    not_found_marker: &str,
+    size_prefix: &str,
+    body_marker: &str,
+    device_id: &str,
+    filename: &str,
+    device_serial: Option<&str>,
+) -> Result<FaultLogContentDto, DeviceManagerError> {
+    let mut size_bytes: Option<u64> = None;
+    let mut body_start: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for raw_seg in stdout.split_inclusive('\n') {
+        let next_offset = offset + raw_seg.len();
+        let line = raw_seg.trim_end_matches(['\r', '\n']);
+        if line == not_found_marker {
+            return Err(DeviceManagerError::NotFound(format!(
+                "faultlog '{filename}' not found"
+            )));
+        }
+        if let Some(sz) = line.strip_prefix(size_prefix) {
+            size_bytes = sz.trim().parse::<u64>().ok();
+        } else if line == body_marker {
+            body_start = Some(next_offset);
+            break;
+        }
+        offset = next_offset;
+    }
+
+    let Some(start_idx) = body_start else {
+        return Err(DeviceManagerError::NotFound(format!(
+            "faultlog '{filename}' not found"
+        )));
+    };
+    let body = &stdout[start_idx..];
+
+    let actual_size = size_bytes.unwrap_or(body.len() as u64);
+    let truncated =
+        actual_size > MAX_FAULTLOG_CONTENT_BYTES as u64 || body.len() > MAX_FAULTLOG_CONTENT_BYTES;
+    let bounded = truncate_utf8_clean(body, MAX_FAULTLOG_CONTENT_BYTES);
+    let redacted = redact_diagnostic_text(&bounded, device_serial);
+    let (fault_type, fname_proc, _, _) = parse_faultlog_filename_meta(filename);
+    let (_, hdr_proc, _, _) = parse_faultlog_header_snippet(&redacted);
+
+    Ok(FaultLogContentDto {
+        device_id: device_id.to_owned(),
+        live_read: true,
+        simulated: false,
+        filename: filename.to_owned(),
+        fault_type,
+        process_name: hdr_proc.unwrap_or(fname_proc),
+        size_bytes: actual_size,
+        truncated,
+        content: redacted,
+    })
+}
+
+/// Safely reads up to `256 KiB` of a single validated FaultLogger file and redacts PII.
+pub(crate) async fn read_live_faultlog_content(
+    shell: &DeviceShellExecutor,
+    device_id: &str,
+    filename: &str,
+    device_serial: Option<&str>,
+) -> Result<FaultLogContentDto, DeviceManagerError> {
+    validate_faultlog_filename(filename)?;
+    if !is_supported_faultlog_filename(filename) {
+        return Err(DeviceManagerError::NotFound(format!(
+            "faultlog '{filename}' not found"
+        )));
+    }
+
+    let nonce = &Uuid::new_v4().simple().to_string()[..12];
+    let nf_marker = format!("__UD_FL_{nonce}_NOT_FOUND__");
+    let sz_prefix = format!("__UD_FL_{nonce}_SIZE__=");
+    let body_marker = format!("__UD_FL_{nonce}_BODY__");
+
+    let cmd = format!(
+        "f='/data/log/faultlog/faultlogger/{filename}'; \
+         if [ ! -f \"$f\" ] || [ -L \"$f\" ]; then printf '%s\\n' '{nf_marker}'; exit 0; fi; \
+         sz=$(wc -c < \"$f\" 2>/dev/null | tr -dc '0-9'); \
+         printf '%s%s\\n' '{sz_prefix}' \"${{sz:-0}}\"; \
+         printf '%s\\n' '{body_marker}'; \
+         head -c {MAX_FAULTLOG_CONTENT_BYTES} \"$f\" 2>/dev/null"
+    );
+    let out = shell
+        .execute(&cmd, DEFAULT_CAPTURE_TIMEOUT)
+        .await
+        .map_err(|e| DeviceManagerError::Operation(format!("faultlog read failed: {e}")))?;
+    if out.exit_code != 0 {
+        return Err(DeviceManagerError::Operation("faultlog read failed".into()));
+    }
+    if out.timed_out {
+        return Err(DeviceManagerError::Operation(
+            "faultlog read timed out".to_owned(),
+        ));
+    }
+    parse_live_faultlog_body_output_with_markers(
+        &out.stdout,
+        &nf_marker,
+        &sz_prefix,
+        &body_marker,
+        device_id,
+        filename,
+        device_serial,
+    )
+}
+
+/// Parses structured read-only `/sys/fs/pstore/` dump output, truncating each file at `128 KiB`
+/// and redacting all PII.
+#[must_use]
+pub fn parse_pstore_dump_output(raw: &str, device_serial: Option<&str>) -> Vec<PstoreFileDto> {
+    parse_pstore_dump_output_with_markers(
+        raw,
+        "__UD_PSTORE_FILE__ ",
+        "__UD_PSTORE_END__",
+        device_serial,
+    )
+}
+
+/// Parses structured `/sys/fs/pstore/` dump output using explicit per-invocation sentinel markers.
+/// Strips at most the single framing newline inserted before `end_marker` so exact `128 KiB` files
+/// are never falsely flagged as truncated and original file newlines are preserved cleanly.
+#[must_use]
+pub fn parse_pstore_dump_output_with_markers(
+    raw: &str,
+    file_prefix: &str,
+    end_marker: &str,
+    device_serial: Option<&str>,
+) -> Vec<PstoreFileDto> {
+    let mut files = Vec::new();
+    let mut cur_meta: Option<(String, u64, usize)> = None;
+
+    let flush_file = |files: &mut Vec<PstoreFileDto>,
+                      filename: String,
+                      size_bytes: u64,
+                      raw_body: &str,
+                      has_framing_nl: bool,
+                      serial: Option<&str>| {
+        if !is_supported_pstore_filename(&filename) {
+            return;
+        }
+        let body = if has_framing_nl {
+            raw_body
+                .strip_suffix("\r\n")
+                .or_else(|| raw_body.strip_suffix('\n'))
+                .unwrap_or(raw_body)
+        } else {
+            raw_body
+        };
+        let truncated =
+            size_bytes > MAX_PSTORE_FILE_BYTES as u64 || body.len() > MAX_PSTORE_FILE_BYTES;
+        let bounded = truncate_utf8_clean(body, MAX_PSTORE_FILE_BYTES);
+        let content = redact_diagnostic_text(&bounded, serial);
+        files.push(PstoreFileDto {
+            filename,
+            size_bytes,
+            truncated,
+            content,
+        });
+    };
+
+    let mut offset = 0usize;
+    for raw_seg in raw.split_inclusive('\n') {
+        let next_offset = offset + raw_seg.len();
+        let line = raw_seg.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.strip_prefix(file_prefix) {
+            if let Some((prev_name, prev_sz, body_start)) = cur_meta.take() {
+                flush_file(
+                    &mut files,
+                    prev_name,
+                    prev_sz,
+                    &raw[body_start..offset],
+                    true,
+                    device_serial,
+                );
+            }
+            let mut parts = rest.split_whitespace();
+            if let Some(fname) = parts.next() {
+                let sz = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                cur_meta = Some((fname.to_owned(), sz, next_offset));
+            }
+        } else if line == end_marker
+            && let Some((prev_name, prev_sz, body_start)) = cur_meta.take()
+        {
+            flush_file(
+                &mut files,
+                prev_name,
+                prev_sz,
+                &raw[body_start..offset],
+                true,
+                device_serial,
+            );
+        }
+        offset = next_offset;
+    }
+    if let Some((prev_name, prev_sz, body_start)) = cur_meta.take() {
+        flush_file(
+            &mut files,
+            prev_name,
+            prev_sz,
+            &raw[body_start..],
+            false,
+            device_serial,
+        );
+    }
+    files
+}
+
+/// Strictly read-only scan of `/sys/fs/pstore/` for `console-ramoops*`, `dmesg-ramoops*`, and
+/// `pmsg-ramoops*`, each capped at `128 KiB` and redacted.
+pub(crate) async fn collect_live_pstore(
+    shell: &DeviceShellExecutor,
+    device_serial: Option<&str>,
+) -> Result<Vec<PstoreFileDto>, DeviceManagerError> {
+    let nonce = &Uuid::new_v4().simple().to_string()[..12];
+    let file_tag = format!("__UD_PSTORE_{nonce}_FILE__");
+    let file_prefix = format!("{file_tag} ");
+    let end_marker = format!("__UD_PSTORE_{nonce}_END__");
+    let cmd = format!(
+        "[ -r /sys/fs/pstore ] && [ -x /sys/fs/pstore ] || exit 1; for f in /sys/fs/pstore/console-ramoops* /sys/fs/pstore/dmesg-ramoops* /sys/fs/pstore/pmsg-ramoops*; do \
+           [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; \
+           name=$(basename \"$f\"); \
+           sz=$(wc -c < \"$f\" 2>/dev/null | tr -dc '0-9'); \
+           printf '%s %s %s\\n' '{file_tag}' \"$name\" \"${{sz:-0}}\"; \
+           head -c {MAX_PSTORE_FILE_BYTES} \"$f\" 2>/dev/null || exit 1; \
+           printf '\\n%s\\n' '{end_marker}'; \
+         done"
+    );
+    let out = shell
+        .execute(&cmd, DEFAULT_CAPTURE_TIMEOUT)
+        .await
+        .map_err(|e| DeviceManagerError::Operation(format!("pstore read failed: {e}")))?;
+    if out.exit_code != 0 {
+        return Err(DeviceManagerError::Operation(
+            "diagnostics read failed or permission denied".into(),
+        ));
+    }
+    if out.timed_out {
+        return Err(DeviceManagerError::Operation(
+            "pstore read timed out".to_owned(),
+        ));
+    }
+    Ok(parse_pstore_dump_output_with_markers(
+        &out.stdout,
+        &file_prefix,
+        &end_marker,
+        device_serial,
+    ))
+}
+
+/// Extracts non-empty high-signal last-boot snippets from Pstore files for `LogSource::Pstore`
+/// injection and 60-second forensic bundle summaries.
+#[must_use]
+pub fn extract_pstore_key_lines(files: &[PstoreFileDto], max_lines: usize) -> Vec<String> {
+    let cap = max_lines.max(1);
+    let mut out = Vec::new();
+    for file in files {
+        let non_empty: Vec<&str> = file
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            continue;
+        }
+        // First collect high-priority crash/reboot indicator lines.
+        for &line in &non_empty {
+            let important = contains_icase(line, "Kernel panic")
+                || contains_word_prefix_icase(line, "BUG:")
+                || contains_word_prefix_icase(line, "Oops:")
+                || contains_icase(line, "Unable to handle kernel")
+                || contains_icase(line, "watchdog")
+                || contains_icase(line, "hung_task")
+                || contains_icase(line, "reset reason")
+                || contains_icase(line, "call trace")
+                || contains_icase(line, "pc is at")
+                || contains_icase(line, "[DPU-E]")
+                || contains_word_prefix_icase(line, "ERR:");
+            if important {
+                let tagged = format!("[{}] {}", file.filename, truncate_utf8_clean(line, 320));
+                if !out.contains(&tagged) {
+                    out.push(tagged);
+                    if out.len() >= cap {
+                        return out;
+                    }
+                }
+            }
+        }
+        // Always include trailing tail lines from each non-empty ramoops file for boot context.
+        let tail_start = non_empty.len().saturating_sub(6);
+        for &line in &non_empty[tail_start..] {
+            let tagged = format!("[{}] {}", file.filename, truncate_utf8_clean(line, 320));
+            if !out.contains(&tagged) {
+                out.push(tagged);
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+struct SimulatedFaultFixture {
+    filename: &'static str,
+    fault_type: &'static str,
+    process_name: &'static str,
+    pid: u32,
+    timestamp_text: &'static str,
+    summary: &'static str,
+    raw_content: &'static str,
+}
+
+const SIMULATED_FAULT_FIXTURES: &[SimulatedFaultFixture] = &[
+    SimulatedFaultFixture {
+        filename: "cppcrash-com.ohos.camera-20010032-20261213180122",
+        fault_type: "cppcrash",
+        process_name: "com.ohos.camera",
+        pid: 4312,
+        timestamp_text: "2026-12-13 18:01:22",
+        summary: "Reason:Signal:SIGSEGV(SEGV_MAPERR)@0x0000000000000018",
+        raw_content: concat!(
+            "Build info:OpenHarmony 5.1.0 Simulated\n",
+            "Timestamp:2026-12-13 18:01:22.120\n",
+            "Pid:4312\n",
+            "Uid:20010032\n",
+            "Process name:com.ohos.camera\n",
+            "Reason:Signal:SIGSEGV(SEGV_MAPERR)@0x0000000000000018\n",
+            "Contact: diag-user@example.com\n",
+            "SourcePath: ",
+            "/",
+            "home",
+            "/demo/ohos/camera_pipeline.cpp:412\n",
+            "Fault thread Info:\n",
+            "#00 pc 000000000004a1b0 /system/lib64/libcamera_pipeline.z.so(StreamNode::SubmitBuffer+0x48)\n",
+            "#01 pc 0000000000051c20 /system/lib64/libcamera_pipeline.z.so(PipelineCore::Flush+0x90)\n",
+        ),
+    },
+    SimulatedFaultFixture {
+        filename: "appfreeze-com.ohos.launcher-20010011-20261213175500",
+        fault_type: "appfreeze",
+        process_name: "com.ohos.launcher",
+        pid: 2810,
+        timestamp_text: "2026-12-13 17:55:00",
+        summary: "Reason:THREAD_BLOCK_6S main thread blocked on IPC reply",
+        raw_content: concat!(
+            "Timestamp:2026-12-13 17:55:00.400\n",
+            "Pid:2810\n",
+            "Uid:20010011\n",
+            "Process name:com.ohos.launcher\n",
+            "Reason:THREAD_BLOCK_6S main thread blocked on IPC reply\n",
+            "EventId:APP_INPUT_BLOCK\n",
+            "Stacktrace:\n",
+            "#00 pc 0000000000012440 /system/lib64/libipc_core.z.so(BinderConnector::WriteBinder+0x34)\n",
+        ),
+    },
+    SimulatedFaultFixture {
+        filename: "sysfreeze-render_service-1003-20261213174210",
+        fault_type: "sysfreeze",
+        process_name: "render_service",
+        pid: 1124,
+        timestamp_text: "2026-12-13 17:42:10",
+        summary: "Reason:SERVICE_TIMEOUT RenderService VSync commit stalled > 3000ms",
+        raw_content: concat!(
+            "Timestamp:2026-12-13 17:42:10.055\n",
+            "Pid:1124\n",
+            "Uid:1003\n",
+            "Process name:render_service\n",
+            "Reason:SERVICE_TIMEOUT RenderService VSync commit stalled > 3000ms\n",
+            "Stacktrace:\n",
+            "#00 pc 0000000000088100 /system/lib64/librender_service.z.so(RSMainThread::Render+0x120)\n",
+        ),
+    },
+];
+
+/// Deterministic simulated FaultLogger listing for `offline-simulation-v2`.
+#[must_use]
+pub fn simulated_faultlogs(device_id: &str, limit: usize) -> FaultLogListResponseDto {
+    let cap = limit.clamp(1, MAX_FAULTLOG_LIST_LIMIT);
+    let entries = SIMULATED_FAULT_FIXTURES
+        .iter()
+        .take(cap)
+        .map(|f| FaultLogEntryDto {
+            id: f.filename.to_owned(),
+            filename: f.filename.to_owned(),
+            fault_type: f.fault_type.to_owned(),
+            process_name: f.process_name.to_owned(),
+            pid: Some(f.pid),
+            timestamp_text: f.timestamp_text.to_owned(),
+            size_bytes: f.raw_content.len() as u64,
+            summary: redact_diagnostic_text(f.summary, None),
+        })
+        .collect();
+    FaultLogListResponseDto {
+        device_id: device_id.to_owned(),
+        live_read: false,
+        simulated: true,
+        entries,
+    }
+}
+
+/// Deterministic simulated FaultLogger body reader for `offline-simulation-v2` (redacted).
+pub fn simulated_faultlog_content(
+    device_id: &str,
+    filename: &str,
+) -> Result<FaultLogContentDto, DeviceManagerError> {
+    validate_faultlog_filename(filename)?;
+    let Some(fixture) = SIMULATED_FAULT_FIXTURES
+        .iter()
+        .find(|f| f.filename == filename)
+    else {
+        return Err(DeviceManagerError::NotFound(format!(
+            "simulated faultlog '{filename}' not found"
+        )));
+    };
+    let size_bytes = fixture.raw_content.len() as u64;
+    let truncated = fixture.raw_content.len() > MAX_FAULTLOG_CONTENT_BYTES;
+    let bounded = truncate_utf8_clean(fixture.raw_content, MAX_FAULTLOG_CONTENT_BYTES);
+    let content = redact_diagnostic_text(&bounded, None);
+    Ok(FaultLogContentDto {
+        device_id: device_id.to_owned(),
+        live_read: false,
+        simulated: true,
+        filename: fixture.filename.to_owned(),
+        fault_type: fixture.fault_type.to_owned(),
+        process_name: fixture.process_name.to_owned(),
+        size_bytes,
+        truncated,
+        content,
+    })
+}
+
+/// Deterministic simulated Pstore boot last-words payload for `offline-simulation-v2` (redacted).
+#[must_use]
+pub fn simulated_pstore(device_id: &str) -> PstoreResponseDto {
+    let raw = concat!(
+        "[  412.104512] sched: watchdog timeout detected on cpu2 (simulated ramoops)\n",
+        "[  412.105001] [DPU-E] need_restart_dpu_display pending during warm reset\n",
+        "[  412.105880] Reset reason: watchdog_bark owner=diag-user@example.com\n",
+        "[  412.106120] Rebooting into HarmonyOS recovery check\n",
+    );
+    let content = redact_diagnostic_text(raw, None);
+    PstoreResponseDto {
+        boot_epoch: 1,
+        pstore_read: true,
+        kmsg_live: false,
+        device_id: device_id.to_owned(),
+        live_read: false,
+        simulated: true,
+        available: true,
+        files: vec![PstoreFileDto {
+            filename: "console-ramoops-0".to_owned(),
+            size_bytes: raw.len() as u64,
+            truncated: false,
+            content,
+        }],
+    }
 }
 
 #[cfg(test)]
@@ -1306,5 +2276,341 @@ mod tests {
             classify_ohos_log_level(LogSource::Hilog, real_err),
             LogLevel::Error
         );
+    }
+
+    #[test]
+    fn classifies_kmsg_levels_and_avc_split_matching_c11_agent() {
+        let cases: &[(&str, LogSource, LogLevel)] = &[
+            // Priority 1: syslog angle brackets
+            (
+                "<0>[ 1.00] emergency halt",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "<1>[ 1.01] alert condition",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "<2>[ 1.02] critical thermal",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "<3>[ 1.03] regulator failed",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "<4>[ 1.04] irq latency warn",
+                LogSource::Kmsg,
+                LogLevel::Warn,
+            ),
+            ("<5>[ 1.05] notice event", LogSource::Kmsg, LogLevel::Warn),
+            ("<7>[ 1.07] verbose trace", LogSource::Kmsg, LogLevel::Debug),
+            (
+                "08-05 14:22:01.100 0 0 I C02510/kmsg: <3>[ 12.1] prio1 beats col5",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            // Priority 2: OHOS hilog -t kmsg 5th-column single letter
+            (
+                "08-05 14:22:01.101 0 0 F C02510/kmsg: fatal kmsg",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "08-05 14:22:01.102 0 0 E C02510/kmsg: error kmsg",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "08-05 14:22:01.103 0 0 W C02510/kmsg: warn kmsg",
+                LogSource::Kmsg,
+                LogLevel::Warn,
+            ),
+            (
+                "08-05 14:22:01.104 0 0 D C02510/kmsg: debug kmsg",
+                LogSource::Kmsg,
+                LogLevel::Debug,
+            ),
+            (
+                "08-05 14:22:01.105 0 0 I C02510/kmsg: ordinary boot info",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            // Priority 3: high-risk FATAL kernel keywords
+            (
+                "[ 42.10] Kernel panic - not syncing: Attempted to kill init!",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "08-05 14:22:01.106 0 0 I C02510/kmsg: [ 42.11] BUG: KASAN slab-out-of-bounds",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "[ 42.12] Internal error: Oops: 96000004 [#1] PREEMPT SMP",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "[ 42.13] Unable to handle kernel NULL pointer dereference",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "[ 42.14] sched: watchdog timeout on cpu3",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "[ 42.15] INFO: task render_service blocked; hung_task_timeout_secs=120",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            // Priority 3: high-risk ERROR kernel keywords
+            (
+                "08-05 14:22:01.107 0 0 I C02510/kmsg: [ 50.0] [DPU-E] pipe0 irq fail",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "[ 50.1] dpu_drv: underflow detected on layer 2",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "[ 50.2] display: need_restart_dpu_display triggered",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "[ 50.3] dsi_tmg_te_det timeout wait",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "[ 50.4] drm_atomic: fence wait failed ret=-110",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "[ 50.5] [cam_isp] ERR: failed to power on sensor",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            // Negative boundary checks
+            (
+                "[ 51.0] debug: calibration ok",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            (
+                "[ 51.1] stderr: redirected cleanly",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            (
+                "[ 51.2] whoops: harmless metric",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            (
+                "[ 51.3] h264avc: decoder init ok",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            // Raw kmsg lines whose 5th token is a single uppercase letter MUST NOT match OHOS col5!
+            (
+                "[ 51.4] usb port D Kernel panic - not syncing",
+                LogSource::Kmsg,
+                LogLevel::Fatal,
+            ),
+            (
+                "[ 51.5] dpu pipe W underflow detected",
+                LogSource::Kmsg,
+                LogLevel::Error,
+            ),
+            (
+                "[ 51.6] drm crtc F nominal init ok",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            (
+                "[ 51.7] template vec<3> normal",
+                LogSource::Kmsg,
+                LogLevel::Info,
+            ),
+            ("[ 51.8] reg<0> value ok", LogSource::Kmsg, LogLevel::Info),
+            // AVC split
+            (
+                "08-05 14:22:01.108 0 0 I C02510/kmsg: audit: type=1400 avc: denied { read } for pid=4321",
+                LogSource::Avc,
+                LogLevel::Warn,
+            ),
+            (
+                "<5>[ 52.0] type=1400 avc: denied { open } comm=\"camera_host\"",
+                LogSource::Avc,
+                LogLevel::Warn,
+            ),
+        ];
+
+        for &(line, exp_src, exp_lvl) in cases {
+            let (got_src, got_lvl) = classify_ohos_source_and_level(LogSource::Kmsg, line);
+            assert_eq!(got_src, exp_src, "source mismatch for: {line}");
+            assert_eq!(got_lvl, exp_lvl, "level mismatch for: {line}");
+        }
+        // LogSource::Pstore also classifies kernel panic / DPU errors accurately.
+        assert_eq!(
+            classify_ohos_log_level(LogSource::Pstore, "[ 42.0] Kernel panic - not syncing"),
+            LogLevel::Fatal
+        );
+        assert_eq!(
+            classify_ohos_log_level(LogSource::Pstore, "[ 42.1] [DPU-E] underflow"),
+            LogLevel::Error
+        );
+    }
+
+    #[test]
+    fn validates_faultlog_filenames_and_parses_faultlog_and_pstore_dumps() {
+        assert!(
+            validate_faultlog_filename("cppcrash-com.ohos.camera-20010032-20261213180122").is_ok()
+        );
+        assert!(validate_faultlog_filename("sanitizer-media-srv_1.log").is_ok());
+        assert!(validate_faultlog_filename("../etc/passwd").is_err());
+        assert!(validate_faultlog_filename("..").is_err());
+        assert!(validate_faultlog_filename("a..b").is_err());
+        assert!(validate_faultlog_filename("foo/bar").is_err());
+        assert!(validate_faultlog_filename("foo;id").is_err());
+        assert!(validate_faultlog_filename("foo$bar").is_err());
+        assert!(validate_faultlog_filename("").is_err());
+        assert!(validate_faultlog_filename(".env").is_err());
+
+        let (ft, proc_name, fpid, ts) =
+            parse_faultlog_filename_meta("cppcrash-camera-daemon-20010032-20261213180122");
+        assert_eq!(ft, "cppcrash");
+        assert_eq!(proc_name, "camera-daemon");
+        assert_eq!(fpid, Some(20010032));
+        assert_eq!(ts, "2026-12-13 18:01:22");
+
+        let raw_list = concat!(
+            "__UD_FL_ITEM__ cppcrash-com.ohos.camera-20010032-20261213180122 2048\n",
+            "Pid:4312\n",
+            "Process name:com.ohos.camera\n",
+            "Reason:Signal:SIGSEGV contact=ops@example.com serial=SNMOCK123456\n",
+            "__UD_FL_ITEM__ sanitizer-audio_srv-1013-20261213180200 1024\n",
+            "Pid:1900\n",
+            "Reason:ASan heap-buffer-overflow\n",
+        );
+        let parsed = parse_faultlog_list_output(raw_list, Some("SNMOCK123456"));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].fault_type, "cppcrash");
+        assert_eq!(parsed[0].pid, Some(4312));
+        assert_eq!(parsed[0].size_bytes, 2048);
+        assert!(parsed[0].summary.contains("[REDACTED:EMAIL]"));
+        assert!(!parsed[0].summary.contains("SNMOCK123456"));
+        assert_eq!(parsed[1].fault_type, "sanitizer");
+        assert_eq!(parsed[1].pid, Some(1900));
+
+        let raw_pstore = concat!(
+            "__UD_PSTORE_FILE__ console-ramoops-0 200000\n",
+            "[ 99.1] Kernel panic - not syncing: watchdog timeout user=ops@example.com\n",
+            "[ 99.2] Rebooting now\n",
+            "__UD_PSTORE_END__\n",
+            "__UD_PSTORE_FILE__ unrelated-file 10\n",
+            "ignored\n",
+            "__UD_PSTORE_END__\n",
+        );
+        let pfiles = parse_pstore_dump_output(raw_pstore, None);
+        assert_eq!(pfiles.len(), 1);
+        assert_eq!(pfiles[0].filename, "console-ramoops-0");
+        assert!(pfiles[0].truncated);
+        assert!(pfiles[0].content.contains("[REDACTED:EMAIL]"));
+        let key_lines = extract_pstore_key_lines(&pfiles, 16);
+        assert!(key_lines.iter().any(|l| l.contains("Kernel panic")));
+
+        // Verify 256 KiB UTF-8 safe truncation + redaction + missing marker on live body parser.
+        let big_zh = "鸿蒙崩溃堆栈诊断".repeat(12_000); // > 288 KiB multi-byte UTF-8
+        let big_stdout = format!(
+            "__UD_FL_SIZE__={}\n__UD_FL_BODY__\nProcess name:com.ohos.cam\nEmail:dev@example.com Serial:SNMOCK998877\n{}",
+            big_zh.len() + 64,
+            big_zh
+        );
+        let parsed_body = parse_live_faultlog_body_output(
+            &big_stdout,
+            "phys-01",
+            "cppcrash-com.ohos.cam-20010032-20261213180122",
+            Some("SNMOCK998877"),
+        )
+        .expect("parse big body");
+        assert!(parsed_body.truncated);
+        assert!(parsed_body.live_read);
+        assert!(!parsed_body.simulated);
+        assert!(parsed_body.content.len() <= MAX_FAULTLOG_CONTENT_BYTES + 64);
+        assert!(parsed_body.content.contains("[REDACTED:EMAIL]"));
+        assert!(!parsed_body.content.contains("dev@example.com"));
+        assert!(!parsed_body.content.contains("SNMOCK998877"));
+
+        let missing = parse_live_faultlog_body_output(
+            "__UD_FL_NOT_FOUND__\n",
+            "phys-01",
+            "cppcrash-missing-1-20261213180000",
+            None,
+        );
+        assert!(matches!(missing, Err(DeviceManagerError::NotFound(_))));
+
+        // Body containing literal `__UD_FL_NOT_FOUND__` + leading blank line + CRLF MUST return Ok!
+        let spoof_body = concat!(
+            "__UD_FL_SIZE__=110\r\n",
+            "__UD_FL_BODY__\r\n",
+            "\r\n",
+            "Process name:uniodeck-daemon\r\n",
+            "__UD_FL_NOT_FOUND__\r\n",
+            "#00 pc 00001234\r\n",
+        );
+        let parsed_spoof = parse_live_faultlog_body_output(
+            spoof_body,
+            "phys-01",
+            "cppcrash-uniodeck-daemon-1000-20261213180122",
+            None,
+        )
+        .expect("literal marker inside body must NOT trigger 404");
+        assert!(parsed_spoof.content.starts_with("\r\n"));
+        assert!(parsed_spoof.content.contains("__UD_FL_NOT_FOUND__"));
+        assert_eq!(parsed_spoof.process_name, "uniodeck-daemon");
+
+        // Exact 128 KiB Pstore file with framing `\n__UD_PSTORE_END__\n` MUST NOT be falsely truncated!
+        let exact_128k = format!("{}\n", "A".repeat(MAX_PSTORE_FILE_BYTES - 1));
+        assert_eq!(exact_128k.len(), MAX_PSTORE_FILE_BYTES);
+        let raw_exact_pstore = format!(
+            "__UD_PSTORE_FILE__ console-ramoops-0 {MAX_PSTORE_FILE_BYTES}\n{exact_128k}\n__UD_PSTORE_END__\n"
+        );
+        let exact_files = parse_pstore_dump_output(&raw_exact_pstore, None);
+        assert_eq!(exact_files.len(), 1);
+        assert_eq!(exact_files[0].size_bytes, MAX_PSTORE_FILE_BYTES as u64);
+        assert!(
+            !exact_files[0].truncated,
+            "exact 128 KiB pstore file must not be marked truncated"
+        );
+        assert_eq!(exact_files[0].content.len(), MAX_PSTORE_FILE_BYTES);
+
+        // Nonced pstore framing ignores literal `__UD_PSTORE_END__` inside file body.
+        let nonced_raw = concat!(
+            "__UD_PSTORE_abc123_FILE__ dmesg-ramoops-0 42\n",
+            "line1\n__UD_PSTORE_END__\nline2\n",
+            "\n__UD_PSTORE_abc123_END__\n",
+        );
+        let nonced_files = parse_pstore_dump_output_with_markers(
+            nonced_raw,
+            "__UD_PSTORE_abc123_FILE__ ",
+            "__UD_PSTORE_abc123_END__",
+            None,
+        );
+        assert_eq!(nonced_files.len(), 1);
+        assert!(nonced_files[0].content.contains("__UD_PSTORE_END__"));
+        assert!(nonced_files[0].content.contains("line2"));
     }
 }

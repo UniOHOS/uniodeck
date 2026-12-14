@@ -22,15 +22,15 @@ use uniodeck_adapters::{
     FastbootCommandSpec, FlashPlan, FlashValidationOutcome, PowerGuardPolicy, ShellExecutionResult,
     StaticUnlockedLeaseProvider,
 };
+use uniodeck_core::forensic_bundler::CaptureWindow;
 use uniodeck_core::{
-    AggregatedLogEntry, AnomalyLogError, AvcDeltaReport, BaselineDiffError, BaselineDiffReport,
-    CrashDeltaReport, DEFAULT_INLINE_LIMIT_BYTES, DeviceRecord, ForensicBundleOutput,
-    ForensicBundleRecord, ForensicBundleRequest, ForensicBundler, ForensicError,
-    HumanInterventionSummary, LeaseGateConfig, LeaseGateManager, LeaseGateState, LogAggregator,
-    LogAggregatorError, LogQuery, LogQueryResult, PhysicalDisplayHealthMonitor,
-    PhysicalDisplayHealthSnapshot, PhysicalDisplayHealthStatus, PhysicalOpticalForensicSummary,
-    SqliteStore, SqliteStoreError, SubstateTimelineEvent, TelemetryRecord, TokenConfig,
-    diff_builds,
+    AnomalyLogError, AvcDeltaReport, BaselineDiffError, BaselineDiffReport, CrashDeltaReport,
+    DEFAULT_INLINE_LIMIT_BYTES, DeviceRecord, ForensicBundleOutput, ForensicBundleRecord,
+    ForensicBundleRequest, ForensicBundler, ForensicError, HumanInterventionSummary,
+    LeaseGateConfig, LeaseGateManager, LeaseGateState, LogAggregator, LogAggregatorError, LogQuery,
+    LogQueryResult, PhysicalDisplayHealthMonitor, PhysicalDisplayHealthSnapshot,
+    PhysicalDisplayHealthStatus, PhysicalOpticalForensicSummary, SqliteStore, SqliteStoreError,
+    SubstateTimelineEvent, TelemetryRecord, TokenConfig, diff_builds,
 };
 use uniodeck_hil::{
     FaultInjection, HilError, HilProvider, HilStatus, PdProfile, PowerSample, SimulatedHilProvider,
@@ -46,7 +46,7 @@ use uniodeck_proto::{
 };
 use uniodeck_transport::{
     DeviceLifecycleHandle, HdcShellTransport, SentinelError, SentinelShellExecutor,
-    SimulatedShellTransport, shell_single_quote,
+    SimulatedShellTransport, is_valid_transition, shell_single_quote,
 };
 use uuid::Uuid;
 
@@ -56,11 +56,16 @@ use crate::auth::{AuthIoError, ensure_state_dir_0700};
 use crate::h264_mjpeg_bridge::{BridgeOutputFormat, H264ToMjpegBridge};
 use crate::lifecycle_exec::{
     execute_physical_flash_plan, execute_physical_power_guard, execute_physical_reboot,
+    parse_reboot_target,
 };
 use crate::live_collector::{
-    capture_live_screenshot, collect_faultlogger_filenames, collect_live_logs,
-    collect_live_telemetry_and_privacy, dump_live_ui_tree, flatten_arkui_layout_json,
-    parse_image_dimensions, probe_device_identity_via_hdc,
+    DEFAULT_FAULTLOG_LIST_LIMIT, FaultLogContentDto, FaultLogListResponseDto,
+    MAX_FAULTLOG_LIST_LIMIT, PstoreFileDto, PstoreResponseDto, capture_live_screenshot,
+    classify_ohos_log_level, collect_live_faultlogs, collect_live_logs, collect_live_pstore,
+    collect_live_telemetry_and_privacy, dump_live_ui_tree, extract_pstore_key_lines,
+    flatten_arkui_layout_json, parse_image_dimensions, probe_device_identity_via_hdc,
+    read_live_faultlog_content, simulated_faultlog_content, simulated_faultlogs, simulated_pstore,
+    validate_faultlog_filename,
 };
 use crate::live_streamer::{DeviceStreamHub, spawn_device_live_worker};
 use crate::physical_optical::{
@@ -400,10 +405,79 @@ pub struct PrivacyStateDto {
 
 /// Measured inbound stream rate and frame pacing counters exposed in `DeviceStatusDto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoStreamStatsDto {
+    pub sample_seq: u64,
+    pub sampled_at_ms: u64,
+    pub stream_epoch: u64,
+    pub sample_window_ms: u32,
+    pub video_valid: bool,
+    pub audio_valid: bool,
+    pub stale: bool,
     pub inbound_bitrate_kbps: u32,
     pub frame_interval_ms_x10: u32,
     pub inbound_frames_total: u64,
+    #[serde(default)]
+    pub audio_inbound_kbps: u32,
+    #[serde(default)]
+    pub audio_inbound_frames_per_sec: u32,
+    #[serde(default)]
+    pub audio_inbound_frames_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct InboundAudioRateTracker {
+    samples: VecDeque<(Instant, usize)>,
+    last_arrival: Option<Instant>,
+}
+
+impl InboundAudioRateTracker {
+    fn record_frame(&mut self, bytes: usize) {
+        let now = Instant::now();
+        self.last_arrival = Some(now);
+        self.samples.push_back((now, bytes));
+        let cutoff = now.checked_sub(Duration::from_millis(1_000));
+        while let Some((ts, _)) = self.samples.front() {
+            if cutoff.is_some_and(|c| *ts < c) {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.samples.len() > 256 {
+            self.samples.pop_front();
+        }
+    }
+
+    fn snapshot(&mut self, now: Instant) -> (u32, u32) {
+        let cutoff = now.checked_sub(Duration::from_millis(1_000));
+        while let Some((ts, _)) = self.samples.front() {
+            if cutoff.is_some_and(|c| *ts < c) {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let stale = self
+            .last_arrival
+            .is_none_or(|prev| now.saturating_duration_since(prev) > Duration::from_millis(2_500));
+        if stale || self.samples.is_empty() {
+            return (0, 0);
+        }
+        let total_bytes: usize = self.samples.iter().map(|(_, b)| *b).sum();
+        let fps = u32::try_from(self.samples.len()).unwrap_or(u32::MAX);
+        let span_ms = match self.samples.front() {
+            Some((oldest, _)) => now.saturating_duration_since(*oldest).as_secs_f64() * 1_000.0,
+            None => 0.0,
+        }
+        .max(200.0);
+        let kbps = if total_bytes > 0 {
+            ((total_bytes as f64) * 8.0 / span_ms).round() as u32
+        } else {
+            0
+        };
+        (kbps, fps)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -429,7 +503,7 @@ impl InboundVideoRateTracker {
         if bytes > 0 {
             self.samples.push_back((now, bytes));
         }
-        let cutoff = now.checked_sub(Duration::from_millis(1_500));
+        let cutoff = now.checked_sub(Duration::from_millis(1_000));
         while let Some((ts, _)) = self.samples.front() {
             if cutoff.is_some_and(|c| *ts < c) {
                 self.samples.pop_front();
@@ -442,9 +516,8 @@ impl InboundVideoRateTracker {
         }
     }
 
-    fn snapshot(&mut self, total_frames: u64) -> VideoStreamStatsDto {
-        let now = Instant::now();
-        let cutoff = now.checked_sub(Duration::from_millis(1_500));
+    fn snapshot(&mut self, total_frames: u64, now: Instant) -> VideoStreamStatsDto {
+        let cutoff = now.checked_sub(Duration::from_millis(1_000));
         while let Some((ts, _)) = self.samples.front() {
             if cutoff.is_some_and(|c| *ts < c) {
                 self.samples.pop_front();
@@ -461,6 +534,7 @@ impl InboundVideoRateTracker {
                 inbound_bitrate_kbps: 0,
                 frame_interval_ms_x10: 0,
                 inbound_frames_total: total_frames,
+                ..VideoStreamStatsDto::default()
             };
         }
         let total_bytes: usize = self.samples.iter().map(|(_, b)| *b).sum();
@@ -481,6 +555,7 @@ impl InboundVideoRateTracker {
             inbound_bitrate_kbps: kbps,
             frame_interval_ms_x10: interval_x10,
             inbound_frames_total: total_frames,
+            ..VideoStreamStatsDto::default()
         }
     }
 }
@@ -529,6 +604,7 @@ pub struct DeviceStatusDto {
 /// Full HTTP REST response returned by `POST /api/v1/devices/{id}/forensic-bundle`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForensicBundleResponseDto {
+    pub partial: bool,
     pub bundle_id: String,
     pub bundle_dir: String,
     pub summary_path: String,
@@ -694,6 +770,9 @@ pub enum BroadcastVideoFormat {
 pub enum WsBroadcastEvent {
     JsonText(String),
     BinaryMuxFrame(Bytes),
+    /// Raw 48 kHz S16LE stereo PCM `ChannelId::Audio` mux frame delivered ONLY to
+    /// WebSocket viewers that explicitly subscribed with `audio == true`.
+    AudioMuxFrame(Bytes),
     /// Ephemeral live lockscreen/protected preview frame strictly restricted to authenticated
     /// local-loopback Human WebSocket sessions (`lockscreen_preview == true`).
     HumanPreviewMuxFrame {
@@ -781,6 +860,9 @@ pub enum DeviceManagerError {
     #[error("optical capture unavailable: {0}")]
     OpticalUnavailable(String),
 
+    #[error("resource not found: {0}")]
+    NotFound(String),
+
     #[error("operation failed: {0}")]
     Operation(String),
 }
@@ -854,13 +936,15 @@ pub struct ManagedDevice {
     pub visual_detector: Mutex<VisualAnomalyDetector>,
     pub physical_display_health: Mutex<PhysicalDisplayHealthMonitor>,
     last_broadcast_display_health: Mutex<PhysicalDisplayHealthStatus>,
+    sample_seq: AtomicU64,
     video_rate_tracker: Mutex<InboundVideoRateTracker>,
+    audio_rate_tracker: Mutex<InboundAudioRateTracker>,
     pub logs: Arc<LogAggregator>,
     pub telemetry: RwLock<(TelemetrySnapshot, u64)>,
     pub(crate) regression_lock: tokio::sync::Mutex<()>,
     model: Mutex<Option<Instant>>,
     pub(crate) simulation_input: Mutex<Option<SimulationInput>>,
-    pub telemetry_history: Mutex<VecDeque<TelemetryRecord>>,
+    pub telemetry_history: Mutex<VecDeque<(u64, TelemetryRecord)>>,
     pub privacy_state: RwLock<PrivacyStateDto>,
     pub clipboard: Mutex<String>,
     pub ui_tree: RwLock<serde_json::Value>,
@@ -869,6 +953,7 @@ pub struct ManagedDevice {
     pub input_events_dispatched: AtomicU64,
     pub idr_requests: AtomicU64,
     inbound_primary_video_frames: AtomicU64,
+    inbound_audio_frames: AtomicU64,
     pub crash_count: AtomicU64,
     pub avc_count: AtomicU64,
     baseline_crash_count: AtomicU64,
@@ -878,15 +963,25 @@ pub struct ManagedDevice {
     pub selinux_mode: RwLock<String>,
     pub last_telemetry_refresh_ms: AtomicU64,
     pub recent_log_hashes: Mutex<VecDeque<u64>>,
+    pub(crate) pstore: Mutex<BootEvidence>,
+    pstore_read: tokio::sync::Mutex<()>,
+    pub(crate) log_tx: broadcast::Sender<(Bytes, String)>,
+    pub(crate) boot_epoch: AtomicU64,
+    pub(crate) stream_epoch: AtomicU64,
+    log_pts_seq: AtomicU64,
     pub stream_hub: Arc<DeviceStreamHub>,
     pub live_capabilities: RwLock<CapabilityManifestDto>,
     fallback_gestures: Mutex<BTreeMap<u16, FallbackTouchGesture>>,
     agent_session: RwLock<Option<Arc<AgentSessionHandle>>>,
+    live_worker_started: AtomicBool,
+    agent_session_claimed: AtomicBool,
     pub(crate) deferred_video: AtomicBool,
     h264_stream_active: AtomicBool,
     virtual_rgb_optical: Mutex<Option<OwnedRgbFrame>>,
     latest_optical_forensic: Mutex<Option<PhysicalOpticalForensicSummary>>,
     pub ws_tx: broadcast::Sender<WsBroadcastEvent>,
+    pub(crate) audio_tx: broadcast::Sender<Bytes>,
+    pub(crate) status_tx: broadcast::Sender<String>,
 }
 
 impl ManagedDevice {
@@ -926,7 +1021,31 @@ impl ManagedDevice {
             ));
         }
         *self.agent_session.write() = Some(handle);
+        self.agent_session_claimed.store(true, Ordering::Release);
+        self.advance_stream_epoch();
         Ok(())
+    }
+
+    pub(crate) fn claim_live_worker_start(&self) -> bool {
+        self.live_worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_live_worker_started(&self) -> bool {
+        self.live_worker_started.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn claim_agent_session_start(&self) -> bool {
+        self.agent_session_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn release_agent_session_claim(&self) {
+        self.agent_session_claimed.store(false, Ordering::Release);
     }
 
     /// Diagnostic snapshot only. Pre-run frames cannot certify a run.
@@ -987,6 +1106,19 @@ impl ManagedDevice {
             .is_some_and(|h| h.is_connected())
     }
 
+    /// Returns a monotonic `(stream_epoch, agent_connection_epoch)` token that advances whenever
+    /// an agent session is attached, connected, reconnected, or disconnected.
+    #[must_use]
+    pub fn agent_connection_epoch(&self) -> (u64, u64) {
+        let stream_ep = self.stream_epoch.load(Ordering::Acquire);
+        let agent_ep = self
+            .agent_session
+            .read()
+            .as_ref()
+            .map_or(0, |h| h.connection_epoch());
+        (stream_ep, agent_ep)
+    }
+
     /// Simulate delayed video negotiation, with no physical source.
     pub fn defer_simulated_video(&self) {
         if self.is_simulated() {
@@ -1001,22 +1133,89 @@ impl ManagedDevice {
 
     /// Records a non-blank inbound primary video frame and its payload byte count for real bitrate telemetry.
     pub fn record_inbound_primary_video_frame_bytes(&self, payload_bytes: usize) {
+        let mut tracker = self.video_rate_tracker.lock();
         self.inbound_primary_video_frames
             .fetch_add(1, Ordering::Relaxed);
-        self.video_rate_tracker.lock().record_frame(payload_bytes);
+        tracker.record_frame(payload_bytes);
     }
 
-    /// Returns measured inbound primary video bitrate & pacing stats.
+    /// Records an inbound `ChannelId::Audio` PCM frame and its payload byte count.
+    pub fn record_inbound_audio_frame_bytes(&self, payload_bytes: usize) {
+        let mut tracker = self.audio_rate_tracker.lock();
+        self.inbound_audio_frames.fetch_add(1, Ordering::Relaxed);
+        tracker.record_frame(payload_bytes);
+    }
+
+    /// Ingests an inbound `ChannelId::Audio` mux frame: updates audio stats and forwards
+    /// strictly to WebSocket viewers that opted into `audio == true`.
+    pub fn ingest_inbound_audio_frame(&self, frame: uniodeck_proto::MuxFrame) {
+        self.record_inbound_audio_frame_bytes(frame.payload.len());
+        if self.stream_hub.audio_viewers() > 0
+            && let Ok(encoded) = frame.encode()
+        {
+            self.broadcast_audio_mux_frame(Bytes::from(encoded));
+        }
+    }
+
+    pub(crate) fn advance_stream_epoch(&self) {
+        let mut video = self.video_rate_tracker.lock();
+        let mut audio = self.audio_rate_tracker.lock();
+        self.stream_epoch.fetch_add(1, Ordering::Release);
+        *video = Default::default();
+        *audio = Default::default();
+    }
+
+    /// Returns measured inbound primary video and audio stream stats.
     #[must_use]
     pub fn stream_stats_snapshot(&self) -> VideoStreamStatsDto {
-        let total = self.inbound_primary_video_frames.load(Ordering::Relaxed);
-        self.video_rate_tracker.lock().snapshot(total)
+        let mut video = self.video_rate_tracker.lock();
+        let mut audio = self.audio_rate_tracker.lock();
+        let now = Instant::now();
+        let mut stats = video.snapshot(self.inbound_primary_video_frames(), now);
+        let (audio_kbps, audio_fps) = audio.snapshot(now);
+        stats.sample_seq = self.sample_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        stats.sampled_at_ms = now_epoch_ms();
+        stats.stream_epoch = self.stream_epoch.load(Ordering::Acquire);
+        stats.sample_window_ms = 1000;
+        stats.video_valid = !video.samples.is_empty();
+        stats.audio_valid = !audio.samples.is_empty();
+        stats.stale = !stats.video_valid && !stats.audio_valid;
+        stats.audio_inbound_kbps = audio_kbps;
+        stats.audio_inbound_frames_per_sec = audio_fps;
+        stats.audio_inbound_frames_total = self.inbound_audio_frames.load(Ordering::Relaxed);
+        stats
+    }
+
+    /// Returns the total inbound `ChannelId::Audio` frames observed on this device.
+    #[must_use]
+    pub fn inbound_audio_frames(&self) -> u64 {
+        self.inbound_audio_frames.load(Ordering::Relaxed)
     }
 
     /// Returns the total non-blank inbound primary video frames observed on this device.
     #[must_use]
     pub fn inbound_primary_video_frames(&self) -> u64 {
         self.inbound_primary_video_frames.load(Ordering::Relaxed)
+    }
+
+    /// Allocates a strictly unique, monotonically increasing microsecond log timestamp (`pts_us`)
+    /// safe across concurrent `hilog`/`kmsg` streaming tasks (zero duplicate-`pts_us` dedup drops).
+    #[must_use]
+    pub fn next_monotonic_log_pts_us(&self, _wall_ms: u64) -> u64 {
+        let floor = uniodeck_core::log_aggregator::ingest_now_us();
+        let mut cur = self.log_pts_seq.load(Ordering::Acquire);
+        loop {
+            let next = cur.max(floor).saturating_add(1);
+            match self.log_pts_seq.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Appends a device log entry to [`LogAggregator`] and feeds the L1 physical display health probe.
@@ -1028,15 +1227,51 @@ impl ManagedDevice {
         level: LogLevel,
         line: String,
     ) -> Option<u64> {
+        self.ingest_log(
+            pts_us,
+            uniodeck_proto::LogEntry::new(source, level, wall_ts_ms, line),
+            "host_mono",
+            None,
+        )
+    }
+
+    pub(crate) fn ingest_log(
+        &self,
+        pts_us: u64,
+        entry: uniodeck_proto::LogEntry,
+        clock: &str,
+        wire: Option<Bytes>,
+    ) -> Option<u64> {
+        let source = entry.source;
+        let level = entry.level;
+        let line = &entry.line;
         let obs_ms = now_epoch_ms();
         let matched = {
             let mut mon = self.physical_display_health.lock();
             mon.set_virtual_stream_active(
                 self.stream_hub.active_viewers() > 0 || self.inbound_primary_video_frames() > 0,
             );
-            mon.observe_log(obs_ms, source, level, &line)
+            mon.observe_log(obs_ms, source, level, line)
         };
-        let seq = self.logs.push_line(pts_us, wall_ts_ms, source, level, line);
+        let clock = if source == LogSource::Pstore {
+            "historical"
+        } else {
+            clock
+        };
+        let stored = self.logs.ingest(
+            pts_us,
+            entry,
+            clock,
+            self.boot_epoch.load(Ordering::Acquire),
+            self.stream_epoch.load(Ordering::Acquire),
+        );
+        let seq = Some(stored.seq);
+        if let Some(bytes) = wire
+            && self.log_tx.receiver_count() > 0
+        {
+            let text=serde_json::json!({"type":"log","entry":crate::http_api::WireLogEntryDto::from(stored)}).to_string();
+            let _ = self.log_tx.send((bytes, text));
+        }
         if matched {
             self.maybe_broadcast_physical_display_health(obs_ms);
         }
@@ -1123,7 +1358,8 @@ impl ManagedDevice {
 
     /// Pushes current viewer subscription state (`0` viewers => stop streaming) to `uniodeck-agent`.
     pub fn sync_agent_stream_control(&self) {
-        let (pri, sec, aud) = self.stream_hub.requirements();
+        let (pri, sec, want_aud) = self.stream_hub.requirements();
+        let aud = want_aud && self.live_capabilities.read().audio_loopback;
         let allow_preview = self.stream_hub.allow_human_lockscreen_preview();
         let target_fps = self.target_stream_fps();
         if let Some(agent) = self.agent_session() {
@@ -1192,6 +1428,38 @@ impl ManagedDevice {
         select_yuv_burst_frames(frames, watch_latest, last_seq)
     }
 
+    /// Returns the highest sequence number currently present in the normal YUV burst ring or watch slot.
+    #[must_use]
+    pub fn latest_normal_yuv_seq(&self) -> u64 {
+        let ring_max = self
+            .normal_yuv_ring
+            .lock()
+            .iter()
+            .map(|f| f.seq)
+            .max()
+            .unwrap_or(0);
+        let watch_seq = self.normal_yuv_tx.borrow().as_ref().map_or(0, |f| f.seq);
+        ring_max.max(watch_seq)
+    }
+
+    /// Returns the highest sequence number currently present in the Human preview YUV burst ring or watch slot.
+    #[must_use]
+    pub fn latest_human_preview_yuv_seq(&self) -> u64 {
+        let ring_max = self
+            .human_preview_yuv_ring
+            .lock()
+            .iter()
+            .map(|f| f.seq)
+            .max()
+            .unwrap_or(0);
+        let watch_seq = self
+            .human_preview_yuv_tx
+            .borrow()
+            .as_ref()
+            .map_or(0, |f| f.seq);
+        ring_max.max(watch_seq)
+    }
+
     /// Immediately resets the normal `YU12` bridge and clears the burst ring + watch slot to `None`.
     pub fn clear_normal_yuv_stream(&self) {
         self.normal_yuv_bridge.reset();
@@ -1240,6 +1508,7 @@ impl ManagedDevice {
             "active_link": active_link,
         });
         self.broadcast_json(&ack);
+        self.stream_hub.notify_state_changed();
     }
 
     /// Marks Wi-Fi `Noise_IK` standby readiness once TOFU pairing records a reachable `wlan_ip:port`.
@@ -1434,11 +1703,14 @@ impl ManagedDevice {
         if hist.len() >= MAX_TELEMETRY_HISTORY {
             hist.pop_front();
         }
-        hist.push_back(TelemetryRecord {
-            pts_us,
-            wall_ms: obs_ms,
-            snapshot,
-        });
+        hist.push_back((
+            uniodeck_proto::ingest_now_us(),
+            TelemetryRecord {
+                pts_us,
+                wall_ms: obs_ms,
+                snapshot,
+            },
+        ));
         drop(hist);
         {
             let mut mon = self.physical_display_health.lock();
@@ -1499,7 +1771,7 @@ impl ManagedDevice {
                 let _ = agent.request_idr(0);
             }
         }
-        let _ = self.ws_tx.send(WsBroadcastEvent::JsonText(msg.to_string()));
+        let _ = self.status_tx.send(msg.to_string());
     }
 
     /// Updates the reported SELinux enforcement mode string (`Permissive` / `Enforcing`).
@@ -1517,14 +1789,18 @@ impl ManagedDevice {
         self.avc_count.fetch_add(delta, Ordering::Relaxed);
     }
 
-    /// Computes total observed crash count combining explicit counter and aggregated fatal/crash logs.
+    /// Computes total observed current-boot crash count combining explicit counter and aggregated
+    /// fatal/crash logs (excluding historical previous-boot `LogSource::Pstore` ramoops entries).
     #[must_use]
     pub fn observed_crash_count(&self) -> u64 {
         let log_crashes = self
             .logs
             .snapshot_pts_range(None, None)
             .iter()
-            .filter(|e| e.level == LogLevel::Fatal || line_indicates_crash(&e.line))
+            .filter(|e| {
+                e.source != LogSource::Pstore
+                    && (e.level == LogLevel::Fatal || line_indicates_crash(&e.line))
+            })
             .count() as u64;
         self.crash_count.load(Ordering::Relaxed).max(log_crashes)
     }
@@ -1592,8 +1868,8 @@ impl ManagedDevice {
         self.input_events_dispatched.fetch_add(1, Ordering::Relaxed);
         if !self.privacy_state.read().blanked {
             let now_ms = now_epoch_ms();
-            let _ = self.logs.push_line(
-                now_ms.saturating_mul(1000),
+            let _ = self.push_device_log(
+                self.next_monotonic_log_pts_us(now_ms),
                 now_ms,
                 LogSource::Agent,
                 LogLevel::Debug,
@@ -1615,8 +1891,8 @@ impl ManagedDevice {
             let _ = strategy.request_keyframe(display_id).await;
         }
         let now_ms = now_epoch_ms();
-        let _ = self.logs.push_line(
-            now_ms.saturating_mul(1000),
+        let _ = self.push_device_log(
+            self.next_monotonic_log_pts_us(now_ms),
             now_ms,
             LogSource::Agent,
             LogLevel::Info,
@@ -1713,6 +1989,11 @@ impl ManagedDevice {
             .send(WsBroadcastEvent::BinaryMuxFrame(frame_bytes));
     }
 
+    /// Broadcasts a `ChannelId::Audio` mux frame strictly to audio-subscribed WebSocket clients.
+    pub fn broadcast_audio_mux_frame(&self, frame_bytes: Bytes) {
+        let _ = self.audio_tx.send(frame_bytes);
+    }
+
     /// Broadcasts an ephemeral live lockscreen preview frame strictly to local-loopback Human WS
     /// clients that opted into lockscreen preview (never to AI/Agent sockets or forensic disk).
     pub fn broadcast_human_preview_mux_frame(
@@ -1754,9 +2035,7 @@ impl ManagedDevice {
 
     /// Broadcasts a JSON text notification to all connected WebSocket clients.
     pub fn broadcast_json(&self, value: &serde_json::Value) {
-        let _ = self
-            .ws_tx
-            .send(WsBroadcastEvent::JsonText(value.to_string()));
+        let _ = self.status_tx.send(value.to_string());
     }
 
     /// Injects or clears an explicit `Rgb888` virtual frame for offline L3 optical comparison.
@@ -2013,16 +2292,34 @@ impl DeviceManager {
         }
     }
 
-    /// Gracefully shuts down all managed device-agent sessions and awaits clean fport & remote
-    /// cleanup before daemon exit.
+    /// Gracefully shuts down all managed device-agent sessions in parallel under a single shared
+    /// deadline so multi-device cleanup completes cleanly inside desktop SIGTERM grace windows.
     pub async fn shutdown_all_agents_and_wait(&self) {
+        const SHUTDOWN_ALL_AGENTS_DEADLINE: Duration = Duration::from_secs(3);
+        self.shutdown_all_agents_and_wait_with_timeout(SHUTDOWN_ALL_AGENTS_DEADLINE)
+            .await;
+    }
+
+    pub(crate) async fn shutdown_all_agents_and_wait_with_timeout(&self, total_timeout: Duration) {
         let devs: Vec<Arc<ManagedDevice>> = self.devices.read().values().cloned().collect();
+        let mut agents = Vec::new();
         for dev in devs {
             dev.reset_all_video_bridges();
             if let Some(agent) = dev.agent_session() {
-                agent.shutdown_and_wait(Duration::from_secs(4)).await;
+                agent.shutdown();
+                agents.push(agent);
             }
         }
+        if agents.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + total_timeout;
+        let wait_futs = agents.into_iter().map(|agent| async move {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            agent.shutdown_and_wait(rem).await;
+        });
+        let _ =
+            tokio::time::timeout(total_timeout, futures_util::future::join_all(wait_futs)).await;
     }
 
     /// Returns the configured host `hdc` binary path.
@@ -2168,6 +2465,44 @@ impl DeviceManager {
         self.register_device_with_mode(identity, true).await
     }
 
+    /// Idempotently initializes the live streaming worker and managed device-agent supervisor
+    /// for a physical device in `LiveDev` mode. Shared by initial discovery registration and
+    /// Fastboot-to-HDC re-enumeration paths so workers and agents are never duplicated or omitted.
+    pub(crate) fn ensure_physical_live_runtime(&self, dev: &Arc<ManagedDevice>) -> bool {
+        if dev.is_simulated()
+            || self.runtime_mode != DaemonProfile::LiveDev
+            || !self.live_runtime_enabled.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let runtime_pair = self.live_runtime.read().clone();
+        let Some((weak_mgr, shutdown_rx)) = runtime_pair else {
+            return false;
+        };
+        let Some(mgr_arc) = weak_mgr.upgrade() else {
+            return false;
+        };
+        let mut initialized_any = false;
+        if dev.claim_live_worker_start() {
+            spawn_device_live_worker(Arc::clone(&mgr_arc), Arc::clone(dev), shutdown_rx.clone());
+            initialized_any = true;
+        }
+        if let Some(ref tofu) = self.tofu_store
+            && dev.agent_session().is_none()
+            && dev.claim_agent_session_start()
+        {
+            let agent_handle =
+                spawn_agent_session(mgr_arc, Arc::clone(dev), Arc::clone(tofu), shutdown_rx);
+            if dev.try_set_agent_session(Arc::clone(&agent_handle)).is_ok() {
+                initialized_any = true;
+            } else {
+                agent_handle.shutdown();
+                dev.release_agent_session_claim();
+            }
+        }
+        initialized_any
+    }
+
     /// Registers a newly auto-discovered physical HDC device in `LiveDev` mode; strictly rejected in `OfflineSimulation`.
     pub async fn register_physical_discovered_device(
         &self,
@@ -2196,22 +2531,8 @@ impl DeviceManager {
         let _ = self
             .refresh_live_telemetry(&dev.identity.device_id, true)
             .await;
-        if self.live_runtime_enabled.load(Ordering::Acquire) {
-            let runtime_pair = self.live_runtime.read().clone();
-            if let Some((weak_mgr, shutdown_rx)) = runtime_pair
-                && let Some(mgr_arc) = weak_mgr.upgrade()
-                && let Some(ref tofu) = self.tofu_store
-            {
-                spawn_device_live_worker(
-                    Arc::clone(&mgr_arc),
-                    Arc::clone(&dev),
-                    shutdown_rx.clone(),
-                );
-                let agent_handle =
-                    spawn_agent_session(mgr_arc, Arc::clone(&dev), Arc::clone(tofu), shutdown_rx);
-                let _ = dev.try_set_agent_session(agent_handle);
-            }
-        }
+        self.schedule_live_pstore(&dev.identity.device_id);
+        self.ensure_physical_live_runtime(&dev);
         Ok(dev)
     }
 
@@ -2294,7 +2615,7 @@ impl DeviceManager {
         ));
         let now_ms = now_epoch_ms();
         let _ = logs.push_line(
-            now_ms.saturating_mul(1000),
+            uniodeck_core::log_aggregator::ingest_now_us(),
             now_ms,
             LogSource::Agent,
             LogLevel::Info,
@@ -2523,17 +2844,22 @@ impl DeviceManager {
                 mon.set_kmsg_pstore_available(live_caps_initial.kmsg_pstore);
                 mon.evaluate_at(now_epoch_ms()).status
             }),
+            sample_seq: AtomicU64::new(0),
             video_rate_tracker: Mutex::new(InboundVideoRateTracker::default()),
+            audio_rate_tracker: Mutex::new(InboundAudioRateTracker::default()),
             logs,
             regression_lock: tokio::sync::Mutex::new(()),
             model: Mutex::new(None),
             simulation_input: Mutex::new(None),
             telemetry: RwLock::new((initial_telemetry, now_ms.saturating_mul(1000))),
-            telemetry_history: Mutex::new(VecDeque::from([TelemetryRecord {
-                pts_us: now_ms.saturating_mul(1000),
-                wall_ms: now_ms,
-                snapshot: initial_telemetry,
-            }])),
+            telemetry_history: Mutex::new(VecDeque::from([(
+                uniodeck_proto::ingest_now_us(),
+                TelemetryRecord {
+                    pts_us: now_ms.saturating_mul(1000),
+                    wall_ms: now_ms,
+                    snapshot: initial_telemetry,
+                },
+            )])),
             privacy_state: RwLock::new(PrivacyStateDto {
                 blanked: false,
                 flag_secure: false,
@@ -2549,6 +2875,7 @@ impl DeviceManager {
             input_events_dispatched: AtomicU64::new(0),
             idr_requests: AtomicU64::new(0),
             inbound_primary_video_frames: AtomicU64::new(0),
+            inbound_audio_frames: AtomicU64::new(0),
             crash_count: AtomicU64::new(0),
             avc_count: AtomicU64::new(0),
             baseline_crash_count: AtomicU64::new(0),
@@ -2558,15 +2885,25 @@ impl DeviceManager {
             selinux_mode: RwLock::new(initial_selinux_mode),
             last_telemetry_refresh_ms: AtomicU64::new(0),
             recent_log_hashes: Mutex::new(VecDeque::with_capacity(MAX_LOG_DEDUP_HASHES)),
+            pstore: Mutex::default(),
+            pstore_read: tokio::sync::Mutex::new(()),
+            log_tx: broadcast::channel(MAX_WS_BROADCAST_CAPACITY).0,
+            boot_epoch: AtomicU64::new(1),
+            stream_epoch: AtomicU64::new(1),
+            log_pts_seq: AtomicU64::new(0),
             stream_hub: DeviceStreamHub::new(weak_dev.clone()),
             live_capabilities: RwLock::new(live_caps_initial),
             fallback_gestures: Mutex::new(BTreeMap::new()),
             agent_session: RwLock::new(None),
+            live_worker_started: AtomicBool::new(false),
+            agent_session_claimed: AtomicBool::new(false),
             deferred_video: AtomicBool::new(false),
             h264_stream_active: AtomicBool::new(false),
             virtual_rgb_optical: Mutex::new(None),
             latest_optical_forensic: Mutex::new(None),
             ws_tx,
+            audio_tx: broadcast::channel(64).0,
+            status_tx: broadcast::channel(64).0,
         });
 
         let alias = identity
@@ -2586,6 +2923,10 @@ impl DeviceManager {
         self.devices
             .write()
             .insert(identity.device_id.clone(), Arc::clone(&managed));
+        if simulated {
+            let sim_pstore = simulated_pstore(&identity.device_id);
+            ingest_pstore_into_device(&managed, &sim_pstore.files);
+        }
         // Ensure a LeaseGate instance exists for this device.
         let _ = self.lease_gates.gate_for(&identity.device_id);
         Ok(managed)
@@ -2716,6 +3057,36 @@ impl DeviceManager {
             physical_display_health,
             physical_stall_detected,
         }
+    }
+
+    /// Applies a live `CapabilityManifest` update from `uniodeck-agent`, auto-syncing
+    /// `StreamControl` if FPS ceiling or `audio_loopback` changed while viewers are watching,
+    /// and broadcasts the refreshed `device_status` snapshot.
+    pub fn apply_agent_capabilities_manifest(
+        &self,
+        dev: &Arc<ManagedDevice>,
+        caps: uniodeck_proto::CapabilityManifest,
+    ) {
+        let (prev_max_fps, prev_audio_loopback) = {
+            let cur = dev.live_capabilities.read();
+            (cur.max_fps, cur.audio_loopback)
+        };
+        let dto = CapabilityManifestDto::from(&caps);
+        let new_max_fps = dto.max_fps;
+        let new_audio_loopback = dto.audio_loopback;
+        dev.update_live_capabilities(dto);
+        if (new_max_fps != prev_max_fps || new_audio_loopback != prev_audio_loopback)
+            && dev.stream_hub.active_viewers() > 0
+        {
+            dev.sync_agent_stream_control();
+        }
+        let summary = self.summarize_device(dev);
+        let stream_stats = dev.stream_stats_snapshot();
+        dev.broadcast_json(&serde_json::json!({
+            "type": "device_status",
+            "device": summary,
+            "stream_stats": stream_stats,
+        }));
     }
 
     /// Produces a detailed [`DeviceStatusDto`] for `device_id`.
@@ -3459,8 +3830,8 @@ impl DeviceManager {
         }
 
         let now_ms = now_epoch_ms();
-        let _ = dev.logs.push_line(
-            now_ms.saturating_mul(1000),
+        let _ = dev.push_device_log(
+            dev.next_monotonic_log_pts_us(now_ms),
             now_ms,
             LogSource::Agent,
             LogLevel::Info,
@@ -3518,8 +3889,8 @@ impl DeviceManager {
         let stderr_summary = truncate_utf8(&res.stderr, 1024);
 
         let now_ms = now_epoch_ms();
-        let _ = dev.logs.push_line(
-            now_ms.saturating_mul(1000),
+        let _ = dev.push_device_log(
+            dev.next_monotonic_log_pts_us(now_ms),
             now_ms,
             LogSource::Agent,
             if res.exit_code == 0 {
@@ -3548,8 +3919,12 @@ impl DeviceManager {
         device_id: &str,
         query: &LogQuery,
     ) -> Result<LogQueryResult, DeviceManagerError> {
+        query.validate()?;
         let dev = self.get_device(device_id)?;
-        if !dev.is_simulated() && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline {
+        if query.before_seq.is_none()
+            && !dev.is_simulated()
+            && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline
+        {
             let sources = query.sources.as_deref().unwrap_or(&[]);
             let fetch_cap = query.limit.unwrap_or(200).clamp(50, 400);
             if let Ok(lines) = collect_live_logs(&dev.shell_executor, sources, fetch_cap).await {
@@ -3572,6 +3947,125 @@ impl DeviceManager {
         Ok(dev.logs.query(query)?)
     }
 
+    /// Lists HarmonyOS FaultLogger reports (`cppcrash`, `jscrash`, `appfreeze`, `sysfreeze`,
+    /// `sanitizer`) read-only; returns deterministic simulated fixtures in `offline-simulation-v2`.
+    pub async fn list_faultlogs(
+        &self,
+        device_id: &str,
+        limit: Option<usize>,
+    ) -> Result<FaultLogListResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        let cap = limit
+            .unwrap_or(DEFAULT_FAULTLOG_LIST_LIMIT)
+            .clamp(1, MAX_FAULTLOG_LIST_LIMIT);
+        let live_read = self.runtime_mode == DaemonProfile::LiveDev && !dev.is_simulated();
+        if !live_read {
+            return Ok(simulated_faultlogs(device_id, cap));
+        }
+        let entries = if dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline {
+            collect_live_faultlogs(&dev.shell_executor, cap, Some(&dev.identity.serial)).await?
+        } else {
+            return Err(DeviceManagerError::Operation("device offline".into()));
+        };
+        Ok(FaultLogListResponseDto {
+            device_id: device_id.to_owned(),
+            live_read: true,
+            simulated: false,
+            entries,
+        })
+    }
+
+    /// Reads up to `256 KiB` of a single strictly validated FaultLogger file and redacts PII.
+    pub async fn read_faultlog_content(
+        &self,
+        device_id: &str,
+        filename: &str,
+    ) -> Result<FaultLogContentDto, DeviceManagerError> {
+        validate_faultlog_filename(filename)?;
+        let dev = self.get_device(device_id)?;
+        let live_read = self.runtime_mode == DaemonProfile::LiveDev && !dev.is_simulated();
+        if !live_read {
+            return simulated_faultlog_content(device_id, filename);
+        }
+        if dev.lifecycle.state() != DeviceSubstate::SubstateHmosOnline {
+            return Err(DeviceManagerError::NotFound(format!(
+                "device '{device_id}' is offline; cannot read faultlog '{filename}'"
+            )));
+        }
+        read_live_faultlog_content(
+            &dev.shell_executor,
+            device_id,
+            filename,
+            Some(&dev.identity.serial),
+        )
+        .await
+    }
+
+    pub(crate) fn schedule_live_pstore(&self, device_id: &str) {
+        let Ok(dev) = self.get_device(device_id) else {
+            return;
+        };
+        if dev.is_simulated() || self.runtime_mode != DaemonProfile::LiveDev {
+            return;
+        }
+        let epoch = dev.boot_epoch.load(Ordering::Acquire);
+        {
+            let mut cache = dev.pstore.lock();
+            if dev.boot_epoch.load(Ordering::Acquire) != epoch
+                || (cache.epoch == epoch
+                    && matches!(
+                        cache.status,
+                        Some("queued" | "loading" | "complete" | "empty")
+                    ))
+            {
+                return;
+            }
+            *cache = BootEvidence {
+                epoch,
+                status: Some("queued"),
+                ..Default::default()
+            };
+        }
+        tokio::spawn(async move {
+            if dev.boot_epoch.load(Ordering::Acquire) == epoch {
+                let _ = refresh_boot(&dev, false).await;
+            }
+        });
+    }
+
+    /// Refreshes `/sys/fs/pstore/` last-boot snippets for an online physical device in `LiveDev`
+    /// mode (used on initial discovery and post-reboot online transitions).
+    pub async fn refresh_live_pstore(&self, device_id: &str) {
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            return;
+        }
+        let Ok(dev) = self.get_device(device_id) else {
+            return;
+        };
+        if dev.is_simulated() || dev.lifecycle.state() != DeviceSubstate::SubstateHmosOnline {
+            return;
+        }
+        let _ = refresh_boot(&dev, false).await;
+    }
+
+    pub async fn read_pstore(
+        &self,
+        device_id: &str,
+    ) -> Result<PstoreResponseDto, DeviceManagerError> {
+        let dev = self.get_device(device_id)?;
+        if dev.is_simulated() {
+            let resp = simulated_pstore(device_id);
+            ingest_pstore_into_device(&dev, &resp.files);
+            return Ok(resp);
+        }
+        if self.runtime_mode != DaemonProfile::LiveDev {
+            return Err(DeviceManagerError::Operation(
+                "live diagnostics unavailable".into(),
+            ));
+        }
+        refresh_boot(&dev, true).await
+    }
+
     /// Creates a dual-directory forensic bundle (`raw_private/ 0700` + `redacted_shareable/` +
     /// Chinese `SUMMARY.md` + dual `SHA256SUMS`) and records it in SQLite WAL.
     pub fn create_forensic_bundle(
@@ -3581,7 +4075,21 @@ impl DeviceManager {
         reason: &str,
     ) -> Result<ForensicBundleOutput, DeviceManagerError> {
         let dev = self.get_device(device_id)?;
-        let window_sec = window_sec.clamp(5, 600);
+        self.bundle_at(&dev, reason, EvidenceCut::freeze(&dev, window_sec))
+    }
+
+    fn bundle_at(
+        &self,
+        dev: &ManagedDevice,
+        reason: &str,
+        cut: EvidenceCut,
+    ) -> Result<ForensicBundleOutput, DeviceManagerError> {
+        let device_id = dev.identity.device_id.as_str();
+        let EvidenceCut {
+            window,
+            window_sec,
+            boot_epoch,
+        } = cut;
         let mut req = ForensicBundleRequest::minimal(
             device_id,
             if reason.trim().is_empty() {
@@ -3592,6 +4100,7 @@ impl DeviceManager {
         );
         req.device_serial = (!dev.is_simulated()).then(|| dev.identity.serial.clone());
         req.window_sec = window_sec;
+        req.capture_window = window;
         let live_atomic = dev.live_capabilities.read().atomic_privacy_blank;
         req.atomic_privacy_blank = live_atomic;
 
@@ -3599,6 +4108,7 @@ impl DeviceManager {
             .lifecycle
             .timeline()
             .into_iter()
+            .filter(|r| window.contains(r.ingest_mono_us))
             .map(|r| SubstateTimelineEvent {
                 wall_ms: r.timestamp_ms,
                 from_state: substate_to_str(r.from).to_owned(),
@@ -3608,15 +4118,16 @@ impl DeviceManager {
             .collect();
         req.substate_timeline = timeline;
 
-        let highest_pts = dev.logs.highest_pts_us();
-        let window_us = u64::from(window_sec).saturating_mul(1_000_000);
-        let since_pts = highest_pts.checked_sub(window_us);
-        let logs: Vec<AggregatedLogEntry> = dev.logs.snapshot_pts_range(since_pts, None);
-        req.logs = logs;
-
-        let telemetry: Vec<TelemetryRecord> =
-            dev.telemetry_history.lock().iter().copied().collect();
-        req.telemetry = telemetry;
+        req.logs = dev
+            .logs
+            .snapshot_window(window.start_mono_us, window.end_mono_us);
+        req.telemetry = dev
+            .telemetry_history
+            .lock()
+            .iter()
+            .filter(|(ts, _)| window.contains(*ts))
+            .map(|(_, rec)| *rec)
+            .collect();
         req.ui_tree_json = Some(dev.ui_tree.read().clone());
         req.ui_tree_privacy_blanked = dev.privacy_state.read().blanked;
         let observed_crashes = usize::try_from(dev.observed_crash_count()).unwrap_or(usize::MAX);
@@ -3643,50 +4154,62 @@ impl DeviceManager {
         };
         req.physical_display_health = Some(dev.physical_display_health_snapshot());
         req.physical_optical_summary = dev.latest_optical_forensic_summary();
+        {
+            let boot = dev.pstore.lock();
+            req.pstore_status = if boot.epoch == boot_epoch
+                && boot_epoch == dev.boot_epoch.load(Ordering::Acquire)
+            {
+                boot.status.unwrap_or("unknown")
+            } else {
+                "stale"
+            }
+            .into();
+            if req.pstore_status == "complete" {
+                req.pstore_snippets = boot.snippets.clone();
+            }
+        }
 
         // Export any privacy-split media clips from the unified fMP4 ring under `<state_dir>/tmp/`
         // using a `0700` staging directory protected by an RAII Drop cleanup guard.
         let tmp_root = self.state_dir.join("tmp");
-        ensure_dir_0700(&tmp_root)?;
-        let tmp_stage = tmp_root.join(format!(
-            "clip_stage_{}",
-            &Uuid::new_v4().simple().to_string()[..8]
-        ));
-        ensure_dir_0700(&tmp_stage)?;
-        let _stage_cleanup = TempDirCleanupGuard(tmp_stage.clone());
-
-        let (split_res, recorder_enabled) = {
-            let recorder = dev.media_recorder.lock();
-            let enabled = recorder.is_recording_enabled();
-            let res = if !recorder.ring().gops().is_empty()
-                || !recorder.all_blank_intervals().is_empty()
-            {
-                recorder.export_split_clips(&tmp_stage, None, None).ok()
-            } else {
-                None
+        let tmp_stage = tmp_root.join(format!("clip_stage_{}", Uuid::new_v4().simple()));
+        let mut enabled = false;
+        let attached = (|| {
+            ensure_dir_0700(&tmp_root).map_err(|_| "media_staging_failed")?;
+            ensure_dir_0700(&tmp_stage).map_err(|_| "media_staging_failed")?;
+            let _stage_cleanup = TempDirCleanupGuard(tmp_stage.clone());
+            let export = {
+                let recorder = dev.media_recorder.lock();
+                enabled = recorder.is_recording_enabled();
+                recorder
+                    .export_split_clips(
+                        &tmp_stage,
+                        Some(window.start_mono_us),
+                        Some(window.end_mono_us),
+                    )
+                    .map_err(|_| "media_export_failed")?
             };
-            (res, enabled)
-        };
-        if let Some(export) = split_res {
-            for clip_path in &export.clip_paths {
-                let _ = tighten_existing_file_0600(clip_path);
+            for path in &export.clip_paths {
+                tighten_existing_file_0600(path).map_err(|_| "media_permissions_failed")?;
             }
-            let _ = req.attach_media_split_export(&export);
-        }
-        // Authoritative live `atomic_privacy_blank` overrides any stale cached recorder flag.
+            req.attach_media_split_export(&export)
+                .map_err(|_| "media_read_failed")
+        })();
         req.atomic_privacy_blank = live_atomic;
-        if req.media_clips.is_empty() {
-            let (tel, _) = *dev.telemetry.read();
-            let dpms_off = !tel.primary_dpms_on() && !tel.secondary_dpms_on();
-            req.ring_empty_reason = Some(if dpms_off {
-                "当前窗口无视频帧（0.00 s）：设备处于息屏状态（DPMS=OFF）且无实时推流输入，并非编码器或文件损坏".to_owned()
-            } else if !live_atomic && !recorder_enabled {
-                "当前窗口无视频帧（0.00 s）：atomic_privacy_blank=false 非原子隐私模式下默认关闭后台环录，并非编码器或文件损坏".to_owned()
-            } else if !req.privacy_intervals.is_empty() {
-                "当前窗口无视频帧（0.00 s）：观察窗口内画面全部处于隐私黑幕保护区间并已按规范拦截丢弃，并非编码器损坏".to_owned()
+        req.finish_media(attached, enabled);
+        if req.media_clips.is_empty() && req.media_error.is_none() {
+            let tel = dev.telemetry.read().0;
+            let note = if !tel.primary_dpms_on() && !tel.secondary_dpms_on() {
+                "息屏 DPMS=OFF"
+            } else if !enabled {
+                "atomic_privacy_blank=false"
             } else {
-                "当前窗口无视频帧（0.00 s）：当前窗口无推流编码帧写入环录缓冲（未开启推流服务或无屏幕刷新），并非编码器损坏".to_owned()
-            });
+                "no recorded frames"
+            };
+            req.ring_empty_reason = Some(format!(
+                "当前窗口无视频帧（0.00 s） {} / {note}",
+                req.media_status
+            ));
         }
 
         let output = self.bundler.create_bundle(&req)?;
@@ -3704,8 +4227,7 @@ impl DeviceManager {
         Ok(output)
     }
 
-    /// Enriches physical device telemetry, logs, and faultlogger summaries before creating a
-    /// dual-directory forensic bundle (`raw_private/ 0700` + `redacted_shareable/` + dual SHA256SUMS).
+    /// Capture the currently available evidence without moving the window for late probes.
     pub async fn create_forensic_bundle_dto_live(
         &self,
         device_id: &str,
@@ -3713,33 +4235,29 @@ impl DeviceManager {
         reason: &str,
     ) -> Result<ForensicBundleResponseDto, DeviceManagerError> {
         let dev = self.get_device(device_id)?;
-        if !dev.is_simulated() && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline {
-            let _ = self.refresh_live_telemetry(device_id, true).await;
-            if let Ok(lines) = collect_live_logs(
-                &dev.shell_executor,
-                &[LogSource::Hilog, LogSource::Kmsg, LogSource::Avc],
-                250,
-            )
-            .await
-            {
-                ingest_deduped_live_logs(&dev, lines);
-            }
-            if let Ok(faults) = collect_faultlogger_filenames(&dev.shell_executor, 25).await {
-                let now_ms = now_epoch_ms();
-                let mut base_pts = dev.logs.highest_pts_us().max(now_ms.saturating_mul(1000));
-                for fname in faults {
-                    base_pts = base_pts.saturating_add(1);
-                    let _ = dev.logs.push_line(
-                        base_pts,
-                        now_ms,
-                        LogSource::AdapterDiag,
-                        LogLevel::Warn,
-                        format!("faultlogger_entry: {fname}"),
-                    );
+        let cut = EvidenceCut::freeze(&dev, window_sec);
+        // Join the discovery read without starting a competing collection or extending the capture.
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                let state = {
+                    let cache = dev.pstore.lock();
+                    if cache.epoch != cut.boot_epoch {
+                        return;
+                    }
+                    cache.status
+                };
+                match state {
+                    Some("queued") => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Some("loading") => {
+                        drop(dev.pstore_read.lock().await);
+                        return;
+                    }
+                    _ => return,
                 }
             }
-        }
-        self.create_forensic_bundle_dto(device_id, window_sec, reason)
+        })
+        .await;
+        self.bundle_dto_at(&dev, reason, cut)
     }
 
     /// Creates a forensic bundle and builds the enriched [`ForensicBundleResponseDto`] including
@@ -3751,25 +4269,33 @@ impl DeviceManager {
         reason: &str,
     ) -> Result<ForensicBundleResponseDto, DeviceManagerError> {
         let dev = self.get_device(device_id)?;
+        self.bundle_dto_at(&dev, reason, EvidenceCut::freeze(&dev, window_sec))
+    }
+
+    fn bundle_dto_at(
+        &self,
+        dev: &ManagedDevice,
+        reason: &str,
+        cut: EvidenceCut,
+    ) -> Result<ForensicBundleResponseDto, DeviceManagerError> {
         let physical_display_health = dev.physical_display_health_snapshot();
         let physical_stall_detected = physical_display_health.stall_detected;
         let physical_optical_summary = dev.latest_optical_forensic_summary();
-        let out = self.create_forensic_bundle(device_id, window_sec, reason)?;
-        let summary_markdown = fs::read_to_string(&out.summary_path).unwrap_or_default();
+        let out = self.bundle_at(dev, reason, cut)?;
+        let summary_markdown = fs::read_to_string(&out.summary_path)
+            .map_err(|_| DeviceManagerError::Operation("summary_read_failed".into()))?;
         let redaction_timeline_path = out.shareable_dir.join("redaction_timeline.json");
-        let redaction_timeline = fs::read_to_string(&redaction_timeline_path)
+        let redaction_timeline: serde_json::Value = fs::read(&redaction_timeline_path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .unwrap_or_else(|| {
-                serde_json::json!({
-                    "bundle_id": out.bundle_id,
-                    "device_id": device_id,
-                    "privacy_intervals": [],
-                    "clips": [],
-                })
-            });
-
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .ok_or_else(|| DeviceManagerError::Operation("timeline_read_failed".into()))?;
+        let partial = redaction_timeline["media_status"] == "failed"
+            || !matches!(
+                redaction_timeline["pstore_status"].as_str(),
+                Some("complete" | "empty")
+            );
         Ok(ForensicBundleResponseDto {
+            partial,
             bundle_id: out.bundle_id,
             bundle_dir: out.bundle_dir.display().to_string(),
             summary_path: out.summary_path.display().to_string(),
@@ -3852,7 +4378,7 @@ impl DeviceManager {
                     let mut resp = execute_physical_flash_plan(
                         &self.fastboot_bin,
                         &dev,
-                        &fallback_plan,
+                        &outcome.ordered_steps,
                         dev.identity.product.as_deref(),
                     )
                     .await?;
@@ -3867,29 +4393,102 @@ impl DeviceManager {
                     .or_else(|| params.get("mode"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("rebooting_wait");
-                let exec_note = if !dev.is_simulated() {
-                    execute_physical_reboot(&self.hdc_bin, &self.fastboot_bin, &dev, target_raw)
-                        .await?
+                let requested = parse_reboot_target(target_raw)?;
+                let cur_state = dev.lifecycle.state();
+                if !dev.is_simulated() {
+                    if !is_valid_transition(cur_state, DeviceSubstate::SubstateRebootingWait) {
+                        return Err(DeviceManagerError::Operation(format!(
+                            "cannot reboot from substate {} (illegal transition to REBOOTING_WAIT)",
+                            substate_to_str(cur_state)
+                        )));
+                    }
+                    let exec_note = execute_physical_reboot(
+                        &self.hdc_bin,
+                        &self.fastboot_bin,
+                        &dev,
+                        target_raw,
+                    )
+                    .await?;
+                    dev.lifecycle
+                        .transition(
+                            DeviceSubstate::SubstateRebootingWait,
+                            format!("lifecycle reboot dispatched -> {}", requested.label()),
+                        )
+                        .map_err(|e| DeviceManagerError::Operation(e.to_string()))?;
+                    let summary = self.summarize_device(&dev);
+                    let stream_stats = dev.stream_stats_snapshot();
+                    dev.broadcast_json(&serde_json::json!({
+                        "type": "device_status",
+                        "device": summary,
+                        "stream_stats": stream_stats,
+                    }));
+                    Ok(LifecycleResponseDto {
+                        ok: true,
+                        substate: dev.substate_str().to_owned(),
+                        guard_verdict: None,
+                        detail: format!(
+                            "command dispatched ({exec_note}); state=REBOOTING_WAIT (rebooting); requested_target={} (unconfirmed until discovery/wait_substate)",
+                            requested.label()
+                        ),
+                        artifact_path: None,
+                    })
                 } else {
-                    format!("simulated reboot -> {target_raw}")
-                };
-                let target_state =
-                    parse_substate(target_raw).unwrap_or(DeviceSubstate::SubstateRebootingWait);
-                let _ = dev
-                    .lifecycle
-                    .transition(target_state, format!("lifecycle reboot -> {target_raw}"));
-                let summary = self.summarize_device(&dev);
-                dev.broadcast_json(&serde_json::json!({
-                    "type": "device_status",
-                    "device": summary,
-                }));
-                Ok(LifecycleResponseDto {
-                    ok: true,
-                    substate: dev.substate_str().to_owned(),
-                    guard_verdict: None,
-                    detail: format!("{exec_note}; transitioned to {}", dev.substate_str()),
-                    artifact_path: None,
-                })
+                    let target_state =
+                        parse_substate(target_raw).unwrap_or(DeviceSubstate::SubstateRebootingWait);
+                    if cur_state != target_state {
+                        if is_valid_transition(cur_state, target_state) {
+                            dev.lifecycle
+                                .transition(
+                                    target_state,
+                                    format!("simulated reboot -> {target_raw}"),
+                                )
+                                .map_err(|e| DeviceManagerError::Operation(e.to_string()))?;
+                        } else if is_valid_transition(
+                            cur_state,
+                            DeviceSubstate::SubstateRebootingWait,
+                        ) && is_valid_transition(
+                            DeviceSubstate::SubstateRebootingWait,
+                            target_state,
+                        ) {
+                            dev.lifecycle
+                                .transition(
+                                    DeviceSubstate::SubstateRebootingWait,
+                                    format!("simulated reboot intermediate -> {target_raw}"),
+                                )
+                                .map_err(|e| DeviceManagerError::Operation(e.to_string()))?;
+                            dev.lifecycle
+                                .transition(
+                                    target_state,
+                                    format!("simulated reboot -> {target_raw}"),
+                                )
+                                .map_err(|e| DeviceManagerError::Operation(e.to_string()))?;
+                        } else {
+                            return Err(DeviceManagerError::Operation(format!(
+                                "illegal lifecycle reboot transition from {} to {}",
+                                substate_to_str(cur_state),
+                                substate_to_str(target_state)
+                            )));
+                        }
+                    }
+                    let summary = self.summarize_device(&dev);
+                    let stream_stats = dev.stream_stats_snapshot();
+                    dev.broadcast_json(&serde_json::json!({
+                        "type": "device_status",
+                        "device": summary,
+                        "stream_stats": stream_stats,
+                    }));
+                    Ok(LifecycleResponseDto {
+                        ok: true,
+                        substate: dev.substate_str().to_owned(),
+                        guard_verdict: None,
+                        detail: format!(
+                            "simulated reboot -> {}; target confirmed at {}",
+                            requested.label(),
+                            dev.substate_str()
+                        ),
+                        artifact_path: None,
+                    })
+                }
             }
             "wait_substate" => {
                 let target_raw = params
@@ -4590,28 +5189,167 @@ fn select_yuv_burst_frames(
     }
 }
 
+struct EvidenceCut {
+    window: CaptureWindow,
+    window_sec: u32,
+    boot_epoch: u64,
+}
+impl EvidenceCut {
+    fn freeze(dev: &ManagedDevice, requested: u32) -> Self {
+        let window_sec = requested.clamp(5, 600);
+        let boot_epoch = dev.boot_epoch.load(Ordering::Acquire);
+        let window =
+            CaptureWindow::new(window_sec, uniodeck_proto::ingest_now_us(), now_epoch_ms());
+        Self {
+            window,
+            window_sec,
+            boot_epoch,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct BootEvidence {
+    epoch: u64,
+    observed_at: u64,
+    status: Option<&'static str>,
+    files: Vec<PstoreFileDto>,
+    pub(crate) snippets: Vec<String>,
+}
+impl ManagedDevice {
+    pub(crate) fn invalidate_boot(&self) {
+        let mut boot = self.pstore.lock();
+        self.boot_epoch.fetch_add(1, Ordering::AcqRel);
+        *boot = BootEvidence::default();
+        self.recent_log_hashes.lock().clear();
+        self.kmsg_probe_state.store(0, Ordering::Release);
+        self.reset_live_capabilities_on_disconnect();
+    }
+}
+async fn refresh_boot(
+    dev: &ManagedDevice,
+    force: bool,
+) -> Result<PstoreResponseDto, DeviceManagerError> {
+    let epoch = dev.boot_epoch.load(Ordering::Acquire);
+    let started = uniodeck_proto::ingest_now_us();
+    let _guard = dev.pstore_read.lock().await;
+    let current = || {
+        dev.boot_epoch.load(Ordering::Acquire) == epoch
+            && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline
+    };
+    if !current() {
+        return Err(DeviceManagerError::Operation("device offline".into()));
+    }
+    let needs = {
+        let mut b = dev.pstore.lock();
+        if !current() {
+            return Err(DeviceManagerError::Operation("stale boot".into()));
+        }
+        let needs = b.epoch != epoch
+            || (force && b.observed_at < started)
+            || !matches!(b.status, Some("complete" | "empty"));
+        if needs {
+            *b = BootEvidence {
+                epoch,
+                status: Some("loading"),
+                ..Default::default()
+            };
+        }
+        needs
+    };
+    if needs {
+        let result = collect_live_pstore(&dev.shell_executor, Some(&dev.identity.serial)).await;
+        if !current() {
+            return Err(DeviceManagerError::Operation("stale boot".into()));
+        }
+        match result {
+            Ok(files) => store_boot(dev, &files, epoch),
+            Err(err) => {
+                let mut b = dev.pstore.lock();
+                if b.epoch == epoch {
+                    b.status = Some("failed");
+                }
+                return Err(err);
+            }
+        }
+    }
+    let b = dev.pstore.lock();
+    if b.epoch != epoch || !current() {
+        return Err(DeviceManagerError::Operation("stale boot".into()));
+    }
+    Ok(PstoreResponseDto {
+        device_id: dev.identity.device_id.clone(),
+        live_read: true,
+        simulated: false,
+        available: !b.files.is_empty(),
+        files: b.files.clone(),
+        boot_epoch: epoch,
+        pstore_read: true,
+        kmsg_live: dev.kmsg_probe_state.load(Ordering::Acquire) == 2,
+    })
+}
+fn ingest_pstore_into_device(dev: &ManagedDevice, files: &[PstoreFileDto]) {
+    store_boot(dev, files, dev.boot_epoch.load(Ordering::Acquire));
+}
+fn store_boot(dev: &ManagedDevice, files: &[PstoreFileDto], epoch: u64) {
+    let key_lines = extract_pstore_key_lines(files, 48);
+    // A boot change must not relabel historical lines between cache and log publication.
+    let mut boot = dev.pstore.lock();
+    if dev.boot_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    *boot = BootEvidence {
+        epoch,
+        observed_at: uniodeck_proto::ingest_now_us(),
+        status: Some(if files.is_empty() {
+            "empty"
+        } else if key_lines.is_empty() {
+            "partial"
+        } else {
+            "complete"
+        }),
+        files: files.to_vec(),
+        snippets: key_lines.clone(),
+    };
+    let collected = key_lines
+        .into_iter()
+        .map(|line| {
+            let level = classify_ohos_log_level(LogSource::Pstore, &line);
+            crate::live_collector::CollectedLogLine {
+                source: LogSource::Pstore,
+                level,
+                line,
+            }
+        })
+        .collect();
+    ingest_deduped_live_logs(dev, collected);
+    drop(boot);
+}
+
 pub(crate) fn ingest_deduped_live_logs(
     dev: &ManagedDevice,
     lines: Vec<crate::live_collector::CollectedLogLine>,
 ) {
     let now_ms = now_epoch_ms();
-    let mut pts_us = dev.logs.highest_pts_us().max(now_ms.saturating_mul(1000));
     let mut seen = dev.recent_log_hashes.lock();
+    let mut previous = std::mem::take(&mut *seen);
     let mut pending = Vec::with_capacity(lines.len());
     for item in lines {
         let h = fnv1a_64(item.source, &item.line);
-        if seen.contains(&h) {
-            continue;
-        }
+
         if seen.len() >= MAX_LOG_DEDUP_HASHES {
             seen.pop_front();
         }
         seen.push_back(h);
-        pts_us = pts_us.saturating_add(1);
-        pending.push((pts_us, item));
+        if let Some(idx) = previous.iter().position(|old| *old == h) {
+            previous.remove(idx);
+            continue;
+        }
+        pending.push(item);
     }
     drop(seen);
-    for (line_pts, item) in pending {
+    for item in pending {
+        let line_pts = dev.next_monotonic_log_pts_us(now_ms);
         let _ = dev.push_device_log(line_pts, now_ms, item.source, item.level, item.line);
     }
 }
@@ -5490,6 +6228,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_pstore_is_rejected_and_unusable_media_staging_still_returns_evidence() {
+        let work = test_state_dir("boot_media");
+        let mgr = DeviceManager::offline_with_lease(
+            work.path().join("state"),
+            TokenConfig::new("h".repeat(64), "a".repeat(64)),
+            Arc::new(StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+        )
+        .unwrap();
+        let id = "SIM-BOOT";
+        let dev = mgr
+            .register_simulated_device(DeviceIdentity {
+                device_id: id.into(),
+                serial: id.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let epoch = dev.boot_epoch.load(Ordering::Acquire);
+        let before = dev.logs.len();
+        dev.invalidate_boot();
+        store_boot(&dev, &simulated_pstore(id).files, epoch);
+        assert!(dev.pstore.lock().snippets.is_empty());
+        assert_eq!(dev.logs.len(), before);
+        let guard = dev.pstore_read.lock().await;
+        *dev.pstore.lock() = BootEvidence {
+            epoch: epoch + 1,
+            status: Some("loading"),
+            ..Default::default()
+        };
+        let capture = mgr.create_forensic_bundle_dto_live(id, 30, "fixture");
+        let publish = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let after = uniodeck_proto::ingest_now_us();
+            store_boot(&dev, &[], epoch + 1);
+            drop(guard);
+            after
+        };
+        let (evidence, after) = tokio::join!(capture, publish);
+        let timeline = evidence.unwrap().redaction_timeline;
+        assert!(timeline["capture_window"]["end_mono_us"].as_u64().unwrap() < after);
+        assert_eq!(timeline["pstore_status"], "empty");
+        assert_eq!(dev.pstore.lock().status, Some("empty"));
+        let staging = mgr.state_dir.join("tmp");
+        if staging.is_dir() {
+            fs::remove_dir(&staging).unwrap();
+        }
+        fs::write(staging, b"fixture").unwrap();
+        let evidence = mgr.create_forensic_bundle_dto(id, 15, "fixture").unwrap();
+        assert!(evidence.partial);
+        assert_eq!(evidence.redaction_timeline["media_status"], "failed");
+        assert_eq!(
+            evidence.redaction_timeline["media_error"],
+            "media_staging_failed"
+        );
+        assert_eq!(evidence.redaction_timeline["pstore_status"], "empty");
+    }
+
+    #[tokio::test]
     async fn burst_yuv_ring_preserves_low_fps_bursts_and_coalesces_high_fps() {
         let work = test_state_dir("burst_yuv_ring_and_rate_stats");
         let mgr = DeviceManager::offline_with_lease(
@@ -5579,5 +6376,23 @@ mod tests {
         assert_eq!(stats.inbound_frames_total, 2);
         assert!(stats.inbound_bitrate_kbps > 0);
         assert!(stats.frame_interval_ms_x10 > 0);
+        assert!(stats.video_valid && !stats.audio_valid);
+        dev.advance_stream_epoch();
+        assert!(dev.stream_stats_snapshot().stale);
+        dev.record_inbound_audio_frame_bytes(1000);
+        let audio = dev.stream_stats_snapshot();
+        assert!(audio.audio_valid && !audio.video_valid && !audio.stale);
+        assert!(audio.sample_seq > stats.sample_seq && audio.stream_epoch > stats.stream_epoch);
+        let mut status = dev.status_tx.subscribe();
+        let mut logs = dev.log_tx.subscribe();
+        dev.broadcast_json(&serde_json::json!({"type":"fixture"}));
+        for _ in 0..10000 {
+            let _ = dev.log_tx.send((Bytes::new(), String::new()));
+        }
+        assert!(matches!(
+            logs.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        assert!(status.try_recv().unwrap().contains("fixture"));
     }
 }

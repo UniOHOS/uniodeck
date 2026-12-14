@@ -218,6 +218,8 @@ pub struct StateTransitionRecord {
     pub seq: u64,
     pub from: DeviceSubstate,
     pub to: DeviceSubstate,
+    #[serde(default)]
+    pub ingest_mono_us: u64,
     pub timestamp_ms: u64,
     pub duration_in_prev_ms: u64,
     pub reason: String,
@@ -341,6 +343,7 @@ impl DeviceStateMachine {
             seq: self.next_seq,
             from,
             to,
+            ingest_mono_us: uniodeck_proto::ingest_now_us(),
             timestamp_ms: now_ms,
             duration_in_prev_ms,
             reason: reason.into(),

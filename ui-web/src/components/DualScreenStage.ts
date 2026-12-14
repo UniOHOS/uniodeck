@@ -23,7 +23,7 @@ import {
   type TransportState,
   type WsStreamControlAckMessage,
 } from '../api/client';
-import { onLocaleChange, t, type Locale, type TranslationKey } from '../i18n';
+import { formatLocalTime, onLocaleChange, t, type Locale, type TranslationKey } from '../i18n';
 import {
   VideoSurface,
   type VideoLoadingStage,
@@ -38,6 +38,7 @@ import {
   validateOpticalQuad,
   type QuadValidationResult,
 } from './OpticalCalibrationOverlay';
+import { createIcon, setButtonIconLabel, type IconName } from './icons';
 
 export type OpticalViewMode = 'side-by-side' | 'pip' | 'calibrate';
 
@@ -378,10 +379,16 @@ export interface DualScreenStageOptions {
   onStreamControl?: (opts: StreamControlOptions) => void;
   onRequestIdr?: (displayId: 0 | 1) => void;
   onAudioToggle?: (enabled: boolean) => Promise<boolean> | boolean | void;
+  onAudioVolumeChange?: (volume: number) => void;
+  onAudioMuteChange?: (muted: boolean) => void;
+  onAudioResume?: () => Promise<boolean> | boolean | void;
   onSurfaceFps?: (displayId: 0 | 1, fps: number) => void;
   onStatsChange?: (displayId: 0 | 1, stats: VideoSurfaceStats) => void;
   onPasteText?: (text: string) => Promise<void> | void;
   onFilterPhysicalHealthLogs?: () => void;
+  onWideStageChange?: (wide: boolean) => void;
+  onOpenCommandPalette?: () => void;
+  onControlsStateChange?: () => void;
   onOpticalListCameras?: () => Promise<PhysicalCameraInfo[]>;
   onOpticalGetCalibration?: (
     deviceId: string,
@@ -410,6 +417,56 @@ export interface DualScreenStageOptions {
 const POINTER_MOVE_THROTTLE_MS = 8;
 const STAGE_TOAST_DURATION_MS = 2500;
 const ALT_N_DOUBLE_TAP_WINDOW_MS = 1800;
+const AUDIO_VOLUME_STORAGE_KEY = 'uniodeck.audio.volume';
+const AUDIO_MUTED_STORAGE_KEY = 'uniodeck.audio.muted';
+const DEFAULT_AUDIO_VOLUME = 0.85;
+
+function getAudioStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore storage unavailability in sandboxed contexts.
+  }
+  return null;
+}
+
+function loadSavedAudioVolume(): number {
+  try {
+    const raw = getAudioStorage()?.getItem(AUDIO_VOLUME_STORAGE_KEY);
+    if (raw === null || raw === undefined) return DEFAULT_AUDIO_VOLUME;
+    const parsed = Number.parseFloat(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_AUDIO_VOLUME;
+    return Math.min(1, Math.max(0, parsed));
+  } catch {
+    return DEFAULT_AUDIO_VOLUME;
+  }
+}
+
+function saveAudioVolume(volume: number): void {
+  try {
+    getAudioStorage()?.setItem(AUDIO_VOLUME_STORAGE_KEY, volume.toFixed(2));
+  } catch {
+    // Ignore storage unavailability in sandboxed contexts.
+  }
+}
+
+function loadSavedAudioMuted(): boolean {
+  try {
+    return getAudioStorage()?.getItem(AUDIO_MUTED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveAudioMuted(muted: boolean): void {
+  try {
+    getAudioStorage()?.setItem(AUDIO_MUTED_STORAGE_KEY, muted ? 'true' : 'false');
+  } catch {
+    // Ignore storage unavailability in sandboxed contexts.
+  }
+}
 const KEYCODE_RECENT_APPS = 2078;
 const KEYCODE_NOTIFICATION_SHADE = 2800;
 const KEYCODE_CONTROL_CENTER = 2801;
@@ -524,8 +581,10 @@ const KEYBOARD_SHORTCUT_ROWS: readonly ShortcutRowSpec[] = [
 
 interface QuickKeyBinding {
   btn: HTMLButtonElement;
+  icon?: IconName;
   labelKey: TranslationKey;
   titleKey: TranslationKey;
+  isSideButton?: boolean;
 }
 
 export class DualScreenStage {
@@ -537,6 +596,10 @@ export class DualScreenStage {
   private readonly stageGridEl: HTMLDivElement;
   private readonly primaryPane: HTMLDivElement;
   private readonly secondaryPane: HTMLDivElement;
+  private primaryBezelEl!: HTMLDivElement;
+  private readonly abortTouchHiddenBtn: HTMLButtonElement;
+  private readonly cmdkTriggerBtn: HTMLButtonElement;
+  private readonly connectionEl = document.createElement('div');
   private readonly lockPillEl: HTMLSpanElement;
   private readonly lockTextEl: HTMLSpanElement;
   private readonly streamMetricsEl: HTMLSpanElement;
@@ -552,6 +615,15 @@ export class DualScreenStage {
   private readonly secondaryToggleBtn: HTMLButtonElement;
   private readonly requestIdrBtn: HTMLButtonElement;
   private readonly audioToggleBtn: HTMLButtonElement;
+  private readonly audioVolumeBtn: HTMLButtonElement;
+  private readonly audioPopoverEl: HTMLDivElement;
+  private readonly audioPopoverTitleEl: HTMLSpanElement;
+  private readonly audioPopoverPctEl: HTMLSpanElement;
+  private readonly audioMuteBtn: HTMLButtonElement;
+  private readonly audioVolumeSliderEl: HTMLInputElement;
+  private readonly audioSuspendedBarEl: HTMLDivElement;
+  private readonly audioSuspendedTextEl: HTMLSpanElement;
+  private readonly audioResumeBtn: HTMLButtonElement;
   private readonly opticalToggleBtn: HTMLButtonElement;
   private readonly shortcutsToggleBtn: HTMLButtonElement;
   private readonly opticalToolbarPaneEl: HTMLDivElement;
@@ -563,6 +635,9 @@ export class DualScreenStage {
   private readonly opticalModePipBtn: HTMLButtonElement;
   private readonly opticalModeCalBtn: HTMLButtonElement;
   private readonly opticalVerifyBtn: HTMLButtonElement;
+  private opticalReceived = 0;
+  private linkReceived = 0;
+  private readonly linkEvidence = document.createElement('span');
   private readonly opticalVerdictEl: HTMLSpanElement;
   private readonly opticalMetricsEl: HTMLSpanElement;
   private readonly opticalStatusEl: HTMLSpanElement;
@@ -602,6 +677,38 @@ export class DualScreenStage {
   private secondaryVisible = false;
   private shortcutsOpen = false;
   private audioEnabled = false;
+  private audioGeneration = 0;
+  private selection = 0;
+  private readonly pressed = new Set<number>();
+  readonly clearPressed = () => { this.pressed.clear(); };
+
+  resetSelection(): void {
+    ++this.selection;
+    ++this.audioGeneration;
+    this.activeDisplayId = 0;
+    this.clearPressed();
+    this.setAudioEnabled(false);
+    this.setAudioContextSuspended(false);
+    this.setAudioPopoverOpen(false);
+    this.setCapabilities();
+    this.currentTier = undefined;
+    this.lastStreamAck = undefined;
+    this.setTransportState();
+    this.setPhysicalDisplayHealth(null);
+    this.currentCodec = this.currentStreamSource = '';
+    this.primarySurface.resetStream();
+    this.secondarySurface.resetStream();
+    this.resetPrimaryDisplayPowerState();
+    this.secondarySurface.resetDisplayPowerState();
+    if (this.secondaryVisible) {
+      this.setSecondaryVisible(false);
+    }
+    this.syncStreamMetrics();
+  }
+  private audioVolumeLevel = loadSavedAudioVolume();
+  private audioMutedState = loadSavedAudioMuted();
+  private audioPopoverOpen = false;
+  private audioContextSuspended = false;
   private privacyMaskEnabled = false;
   private audioLoopbackAvailable: boolean | null = null;
   private currentTransport: TransportState | string | undefined;
@@ -612,6 +719,7 @@ export class DualScreenStage {
   private lastAltNAtMs = 0;
   private physicalHealth: PhysicalDisplayHealthSnapshot | null = null;
   private physicalHealthOpen = false;
+  private lastPhysicalPopoverKey = '';
   private opticalEnabled = false;
   private opticalViewMode: OpticalViewMode = 'side-by-side';
   private opticalDeviceId: string | null = null;
@@ -747,6 +855,78 @@ export class DualScreenStage {
       void this.handleAudioToggleClick();
     });
 
+    this.audioVolumeBtn = document.createElement('button');
+    this.audioVolumeBtn.type = 'button';
+    this.audioVolumeBtn.className = 'btn btn-ghost btn-xs stage-audio-volume-btn';
+    this.audioVolumeBtn.dataset['action'] = 'audio-volume-popover';
+    this.audioVolumeBtn.setAttribute('aria-expanded', 'false');
+    this.audioVolumeBtn.hidden = true;
+    this.audioVolumeBtn.addEventListener('click', (event: MouseEvent) => {
+      event.stopPropagation();
+      this.setAudioPopoverOpen(!this.audioPopoverOpen);
+    });
+
+    this.audioPopoverEl = document.createElement('div');
+    this.audioPopoverEl.className = 'stage-audio-popover';
+    this.audioPopoverEl.dataset['audioPopover'] = 'true';
+    this.audioPopoverEl.setAttribute('role', 'dialog');
+    this.audioPopoverEl.hidden = true;
+
+    const audioPopHead = document.createElement('div');
+    audioPopHead.className = 'stage-audio-popover-head';
+    this.audioPopoverTitleEl = document.createElement('span');
+    this.audioPopoverTitleEl.className = 'stage-audio-popover-title';
+    this.audioPopoverPctEl = document.createElement('span');
+    this.audioPopoverPctEl.className = 'stage-audio-popover-pct';
+    audioPopHead.append(this.audioPopoverTitleEl, this.audioPopoverPctEl);
+
+    const audioPopRow = document.createElement('div');
+    audioPopRow.className = 'stage-audio-popover-row';
+    this.audioMuteBtn = document.createElement('button');
+    this.audioMuteBtn.type = 'button';
+    this.audioMuteBtn.className = 'btn btn-ghost btn-xs';
+    this.audioMuteBtn.dataset['action'] = 'audio-mute-toggle';
+    this.audioMuteBtn.addEventListener('click', () => {
+      this.setAudioMuted(!this.audioMutedState);
+    });
+
+    this.audioVolumeSliderEl = document.createElement('input');
+    this.audioVolumeSliderEl.type = 'range';
+    this.audioVolumeSliderEl.min = '0';
+    this.audioVolumeSliderEl.max = '100';
+    this.audioVolumeSliderEl.step = '1';
+    this.audioVolumeSliderEl.className = 'stage-audio-slider';
+    this.audioVolumeSliderEl.dataset['audioVolumeSlider'] = 'true';
+    this.audioVolumeSliderEl.value = String(Math.round(this.audioVolumeLevel * 100));
+    this.audioVolumeSliderEl.addEventListener('input', () => {
+      const pct = Number.parseFloat(this.audioVolumeSliderEl.value);
+      const vol = Number.isFinite(pct) ? Math.min(1, Math.max(0, pct / 100)) : this.audioVolumeLevel;
+      if (vol > 0 && this.audioMutedState) {
+        this.audioMutedState = false;
+        saveAudioMuted(false);
+        this.options.onAudioMuteChange?.(false);
+      }
+      this.setAudioVolume(vol);
+    });
+    audioPopRow.append(this.audioMuteBtn, this.audioVolumeSliderEl);
+
+    this.audioSuspendedBarEl = document.createElement('div');
+    this.audioSuspendedBarEl.className = 'stage-audio-suspended-bar';
+    this.audioSuspendedBarEl.dataset['audioSuspendedBanner'] = 'true';
+    this.audioSuspendedBarEl.hidden = true;
+    this.audioSuspendedTextEl = document.createElement('span');
+    this.audioSuspendedTextEl.className = 'stage-audio-suspended-text';
+    this.audioResumeBtn = document.createElement('button');
+    this.audioResumeBtn.type = 'button';
+    this.audioResumeBtn.className = 'btn btn-secondary btn-xs';
+    this.audioResumeBtn.dataset['action'] = 'audio-resume';
+    this.audioResumeBtn.addEventListener('click', () => {
+      void this.handleAudioResumeClick();
+    });
+    this.audioSuspendedBarEl.append(this.audioSuspendedTextEl, this.audioResumeBtn);
+
+    this.audioPopoverEl.append(audioPopHead, audioPopRow, this.audioSuspendedBarEl);
+
     this.opticalToggleBtn = document.createElement('button');
     this.opticalToggleBtn.type = 'button';
     this.opticalToggleBtn.className = 'btn btn-ghost btn-xs';
@@ -771,6 +951,7 @@ export class DualScreenStage {
       this.secondaryToggleBtn,
       this.requestIdrBtn,
       this.audioToggleBtn,
+      this.audioVolumeBtn,
       this.opticalToggleBtn,
       this.shortcutsToggleBtn,
     );
@@ -808,7 +989,7 @@ export class DualScreenStage {
 
     this.opticalVerifyBtn = document.createElement('button');
     this.opticalVerifyBtn.type = 'button';
-    this.opticalVerifyBtn.className = 'btn btn-accent btn-xs';
+    this.opticalVerifyBtn.className = 'btn btn-secondary btn-xs';
     this.opticalVerifyBtn.dataset['action'] = 'optical-verify-now';
     this.opticalVerifyBtn.addEventListener('click', () => {
       void this.verifyOpticalNow();
@@ -822,12 +1003,12 @@ export class DualScreenStage {
     );
 
     const optModeGroup = document.createElement('div');
-    optModeGroup.className = 'optical-toolbar-group';
+    optModeGroup.className = 'optical-toolbar-group apple-segmented apple-segmented-sm';
 
     const makeModeBtn = (mode: OpticalViewMode) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'btn btn-ghost btn-xs';
+      btn.className = 'apple-seg-btn';
       btn.dataset['opticalMode'] = mode;
       btn.setAttribute('aria-pressed', mode === this.opticalViewMode ? 'true' : 'false');
       btn.addEventListener('click', () => {
@@ -845,7 +1026,7 @@ export class DualScreenStage {
     optStatusGroup.className = 'optical-toolbar-group';
 
     this.opticalVerdictEl = document.createElement('span');
-    this.opticalVerdictEl.className = 'badge badge-muted';
+    this.opticalVerdictEl.className = 'badge badge-muted optical-verdict-pill';
     this.opticalVerdictEl.dataset['opticalVerdict'] = 'uncalibrated';
 
     this.opticalMetricsEl = document.createElement('span');
@@ -856,7 +1037,8 @@ export class DualScreenStage {
     this.opticalStatusEl.className = 'optical-status-text';
     this.opticalStatusEl.dataset['opticalStatus'] = 'true';
 
-    optStatusGroup.append(this.opticalVerdictEl, this.opticalMetricsEl, this.opticalStatusEl);
+    this.linkEvidence.className = 'link-evidence';
+    optStatusGroup.append(this.linkEvidence, this.opticalVerdictEl);
 
     this.opticalEmptyNoticeEl = document.createElement('div');
     this.opticalEmptyNoticeEl.className = 'optical-empty-notice';
@@ -873,6 +1055,10 @@ export class DualScreenStage {
     // Center stage grid (phone bezel centered horizontally and vertically)
     this.stageGridEl = document.createElement('div');
     this.stageGridEl.className = 'stage-grid';
+    this.connectionEl.className = 'stage-connection';
+    this.connectionEl.setAttribute('role', 'status');
+    this.connectionEl.hidden = true;
+    this.element.append(this.connectionEl);
 
     this.toastElement = document.createElement('div');
     this.toastElement.className = 'stage-toast stage-toast-info';
@@ -895,9 +1081,9 @@ export class DualScreenStage {
 
     this.shortcutsCloseBtn = document.createElement('button');
     this.shortcutsCloseBtn.type = 'button';
-    this.shortcutsCloseBtn.className = 'btn btn-ghost btn-xs stage-shortcuts-close';
+    this.shortcutsCloseBtn.className = 'btn btn-ghost btn-xs stage-shortcuts-close popover-close-btn';
     this.shortcutsCloseBtn.dataset['action'] = 'close-shortcuts';
-    this.shortcutsCloseBtn.textContent = '×';
+    this.shortcutsCloseBtn.appendChild(createIcon('x', 13));
     this.shortcutsCloseBtn.addEventListener('click', () => {
       this.setShortcutsOpen(false);
     });
@@ -934,6 +1120,9 @@ export class DualScreenStage {
       onWakeScreen: () => {
         this.emitKeyTap(18);
       },
+      onScreenOffChange: () => {
+        this.options.onControlsStateChange?.();
+      },
     });
     this.secondarySurface = new VideoSurface({
       displayId: 1,
@@ -953,11 +1142,16 @@ export class DualScreenStage {
       onLockscreenPreviewChange: () => {
         this.syncLockscreenPreviewPill();
       },
+      onScreenOffChange: () => {
+        this.options.onControlsStateChange?.();
+      },
     });
 
     // Local human control stage defaults to lockscreen preview visible (mask off).
     this.primarySurface.setLocalPrivacyMaskEnabled(false);
     this.secondarySurface.setLocalPrivacyMaskEnabled(false);
+    // Secondary surface wake button starts demoted so Iron Rule 3 stays <= 1 accent CTA.
+    this.secondarySurface.setWakeButtonDemoted(true);
 
     this.primaryPane = this.createSurfacePane(this.primarySurface, 0);
     this.secondaryPane = this.createSurfacePane(this.secondarySurface, 1);
@@ -970,9 +1164,12 @@ export class DualScreenStage {
 
     const opticalSideHeader = document.createElement('div');
     opticalSideHeader.className = 'optical-side-header';
+    const opticalBadgeDot = document.createElement('span');
+    opticalBadgeDot.className = 'optical-side-dot';
+    opticalBadgeDot.setAttribute('aria-hidden', 'true');
     this.opticalSideTitleEl = document.createElement('span');
     this.opticalSideTitleEl.className = 'optical-side-title';
-    opticalSideHeader.appendChild(this.opticalSideTitleEl);
+    opticalSideHeader.append(opticalBadgeDot, this.opticalSideTitleEl);
 
     const opticalSideBody = document.createElement('div');
     opticalSideBody.className = 'optical-side-body';
@@ -992,10 +1189,16 @@ export class DualScreenStage {
     });
     this.opticalOverlay.element.hidden = true;
 
+    const opticalSideFooter = document.createElement('div');
+    opticalSideFooter.className = 'optical-side-footer';
+    opticalSideFooter.append(this.opticalMetricsEl, this.opticalStatusEl);
+
     opticalSideBody.append(
+      opticalSideHeader,
       this.opticalSideEmptyEl,
       this.opticalRectifiedImgEl,
       this.opticalOverlay.element,
+      opticalSideFooter,
     );
 
     this.opticalCalControlsEl = document.createElement('div');
@@ -1028,7 +1231,7 @@ export class DualScreenStage {
       this.opticalResetCalBtn,
     );
 
-    this.opticalSidePaneEl.append(opticalSideHeader, opticalSideBody, this.opticalCalControlsEl);
+    this.opticalSidePaneEl.append(opticalSideBody, this.opticalCalControlsEl);
 
     this.opticalPipCardEl = document.createElement('div');
     this.opticalPipCardEl.className = 'optical-pip-card';
@@ -1065,112 +1268,87 @@ export class DualScreenStage {
       this.toastElement,
       this.shortcutsPopoverEl,
       this.physicalHealthPopoverEl,
+      this.audioPopoverEl,
       this.primaryPane,
       this.secondaryPane,
       this.opticalSidePaneEl,
       this.opticalPipCardEl,
     );
 
-    // Bottom centered floating capsule hardware shortcut dock
+    // Bottom centered compact 3-key micro-capsule navigation bar (strictly narrower than phone bezel)
     const dockWrap = document.createElement('div');
     dockWrap.className = 'stage-hw-dock-wrap';
 
     this.hwDockEl = document.createElement('div');
-    this.hwDockEl.className = 'stage-hw-dock';
+    this.hwDockEl.className = 'stage-hw-dock stage-hw-dock-3key';
     this.hwDockEl.setAttribute('role', 'toolbar');
 
     const navKeys: Array<{
       id: string;
+      icon: IconName;
       labelKey: TranslationKey;
       titleKey: TranslationKey;
       keycode: number;
     }> = [
-      { id: 'back', labelKey: 'stage.hw.back', titleKey: 'stage.hw.backTitle', keycode: 2 },
-      { id: 'home', labelKey: 'stage.hw.home', titleKey: 'stage.hw.homeTitle', keycode: 1 },
+      { id: 'back', icon: 'chevron-left', labelKey: 'stage.hw.back', titleKey: 'stage.hw.backTitle', keycode: 2 },
+      { id: 'home', icon: 'home', labelKey: 'stage.hw.home', titleKey: 'stage.hw.homeTitle', keycode: 1 },
       {
         id: 'recent',
+        icon: 'layers',
         labelKey: 'stage.hw.recent',
         titleKey: 'stage.hw.recentTitle',
         keycode: KEYCODE_RECENT_APPS,
       },
     ];
-    const sideKeys: Array<{
-      id: string;
-      labelKey: TranslationKey;
-      titleKey: TranslationKey;
-      keycode: number;
-    }> = [
-      { id: 'vol-down', labelKey: 'stage.hw.volDown', titleKey: 'stage.hw.volDownTitle', keycode: 17 },
-      { id: 'vol-up', labelKey: 'stage.hw.volUp', titleKey: 'stage.hw.volUpTitle', keycode: 16 },
-      { id: 'power', labelKey: 'stage.hw.power', titleKey: 'stage.hw.powerTitle', keycode: 18 },
-    ];
 
-    const addHwBtn = (item: {
-      id: string;
-      labelKey: TranslationKey;
-      titleKey: TranslationKey;
-      keycode: number;
-    }) => {
+    for (const item of navKeys) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'hw-dock-btn';
       btn.dataset['keycode'] = String(item.keycode);
       btn.dataset['hwAction'] = item.id;
       btn.addEventListener('click', () => {
+        this.triggerButtonPressFeedback(btn);
         this.emitKeyTap(item.keycode);
       });
       this.quickActionButtons.push(btn);
-      this.quickKeyBindings.push({ btn, labelKey: item.labelKey, titleKey: item.titleKey });
-      this.hwDockEl.appendChild(btn);
-    };
-
-    for (const item of navKeys) {
-      addHwBtn(item);
-    }
-
-    const div1 = document.createElement('span');
-    div1.className = 'hw-dock-divider';
-    div1.setAttribute('aria-hidden', 'true');
-    this.hwDockEl.appendChild(div1);
-
-    for (const item of sideKeys) {
-      addHwBtn(item);
-    }
-
-    const div2 = document.createElement('span');
-    div2.className = 'hw-dock-divider';
-    div2.setAttribute('aria-hidden', 'true');
-    this.hwDockEl.appendChild(div2);
-
-    const abortTouchBtn = document.createElement('button');
-    abortTouchBtn.type = 'button';
-    abortTouchBtn.className = 'hw-dock-btn hw-dock-btn-danger';
-    abortTouchBtn.dataset['hwAction'] = 'abort-touch';
-    abortTouchBtn.addEventListener('click', () => {
-      this.clearAllPointerDots();
-      this.clearAllActivePointers();
-      this.triggerButtonPressFeedback(abortTouchBtn);
-      this.emitInput({
-        eventKind: InputEventKind.ABORT_ALL_TOUCH,
-        displayId: this.activeDisplayId,
-        pointerOrSlot: 0,
-        xOrKeycode: 0,
-        yOrScancode: 0,
-        pressureOrDeltaX: 0,
-        deltaY: 0,
-        modifiers: 0,
+      this.quickKeyBindings.push({
+        btn,
+        icon: item.icon,
+        labelKey: item.labelKey,
+        titleKey: item.titleKey,
       });
-      this.showToast(t('stage.toast.touchesCleared'), 'ok');
+      this.hwDockEl.appendChild(btn);
+    }
+
+    // Abort-touch kept accessible for standalone stage tests; in 2.0 shell it is invoked via More (...) menu.
+    this.abortTouchHiddenBtn = document.createElement('button');
+    this.abortTouchHiddenBtn.type = 'button';
+    this.abortTouchHiddenBtn.className = 'hw-dock-btn hw-dock-btn-danger stage-abort-hidden-btn';
+    this.abortTouchHiddenBtn.dataset['hwAction'] = 'abort-touch';
+    this.abortTouchHiddenBtn.addEventListener('click', () => {
+      this.abortAllTouch(this.abortTouchHiddenBtn);
     });
-    this.quickActionButtons.push(abortTouchBtn);
+    this.quickActionButtons.push(this.abortTouchHiddenBtn);
     this.quickKeyBindings.push({
-      btn: abortTouchBtn,
+      btn: this.abortTouchHiddenBtn,
+      icon: 'hand',
       labelKey: 'stage.hw.abortTouch',
       titleKey: 'stage.hw.abortTouchTitle',
     });
-    this.hwDockEl.appendChild(abortTouchBtn);
 
-    dockWrap.appendChild(this.hwDockEl);
+    // Subtle whisper-quiet Cmd+K keyboard trigger in bottom-right corner of Mirror stage
+    this.cmdkTriggerBtn = document.createElement('button');
+    this.cmdkTriggerBtn.type = 'button';
+    this.cmdkTriggerBtn.className = 'stage-cmdk-fab';
+    this.cmdkTriggerBtn.dataset['action'] = 'open-cmdk';
+    this.cmdkTriggerBtn.appendChild(createIcon('keyboard', 14));
+    this.cmdkTriggerBtn.addEventListener('click', (event: MouseEvent) => {
+      event.stopPropagation();
+      this.options.onOpenCommandPalette?.();
+    });
+
+    dockWrap.append(this.hwDockEl, this.abortTouchHiddenBtn, this.cmdkTriggerBtn);
     this.element.append(toolbar, this.opticalToolbarPaneEl, this.stageGridEl, dockWrap);
 
     this.onWindowKeydown = (event: KeyboardEvent) => {
@@ -1179,6 +1357,7 @@ export class DualScreenStage {
         document.activeElement === this.secondaryPane;
       this.tryHandleShortcut(event, paneFocused);
     };
+    window.addEventListener('blur', this.clearPressed);
     window.addEventListener('keydown', this.onWindowKeydown, true);
 
     this.onDocumentPointerdown = (event: Event) => {
@@ -1198,6 +1377,14 @@ export class DualScreenStage {
         ) {
           this.physicalHealthOpen = false;
           this.syncPhysicalHealthUi();
+        }
+      }
+      if (this.audioPopoverOpen) {
+        if (
+          !target ||
+          (!this.audioPopoverEl.contains(target) && !this.audioVolumeBtn.contains(target))
+        ) {
+          this.setAudioPopoverOpen(false);
         }
       }
     };
@@ -1228,6 +1415,10 @@ export class DualScreenStage {
 
   get isShortcutsOpen(): boolean {
     return this.shortcutsOpen;
+  }
+
+  setCommandPaletteOpen(open: boolean): void {
+    this.element.classList.toggle('is-cmdk-open', Boolean(open));
   }
 
   get isOpticalLoopbackEnabled(): boolean {
@@ -1347,6 +1538,7 @@ export class DualScreenStage {
           displayId: this.activeDisplayId,
         });
         if (seq !== this.opticalReqSeq || !this.opticalEnabled) return;
+        this.opticalReceived = Date.now();
         this.opticalSnapshot = snap;
         this.opticalStatusCustom = null;
       } catch (err) {
@@ -1436,6 +1628,164 @@ export class DualScreenStage {
     return this.audioEnabled;
   }
 
+  get audioVolume(): number {
+    return this.audioVolumeLevel;
+  }
+
+  get isAudioMuted(): boolean {
+    return this.audioMutedState;
+  }
+
+  get isAudioPopoverOpen(): boolean {
+    return this.audioPopoverOpen;
+  }
+
+  get isSecondarySupported(): boolean {
+    return this.secondarySupported;
+  }
+
+  get isAudioAvailable(): boolean {
+    return this.audioLoopbackAvailable === true;
+  }
+
+  get isAudioContextSuspended(): boolean {
+    return this.audioContextSuspended;
+  }
+
+  toggleOptical(): void {
+    this.setOpticalEnabled(!this.opticalEnabled);
+  }
+
+  togglePrivacyMask(): void {
+    const nextMask = !this.privacyMaskEnabled;
+    this.setLocalPrivacyMaskEnabled(nextMask);
+    this.options.onStreamControl?.({
+      primary: true,
+      secondary: this.secondaryVisible,
+      audio: this.audioLoopbackAvailable !== true ? false : this.audioEnabled,
+      lockscreen_preview: !nextMask,
+    });
+  }
+
+  toggleSecondary(): void {
+    const nextVisible = !this.secondaryVisible;
+    this.setSecondaryVisible(nextVisible);
+    this.emitStreamControl();
+  }
+
+  requestIdr(): void {
+    this.options.onRequestIdr?.(this.activeDisplayId);
+  }
+
+  async toggleAudio(): Promise<void> {
+    await this.handleAudioToggleClick();
+  }
+
+  toggleAudioMute(): void {
+    this.setAudioMuted(!this.audioMutedState);
+  }
+
+  async resumeAudio(): Promise<void> {
+    await this.handleAudioResumeClick();
+  }
+
+  abortAllTouch(sourceBtn?: HTMLButtonElement): void {
+    this.clearAllPointerDots();
+    this.clearAllActivePointers();
+    if (sourceBtn) {
+      this.triggerButtonPressFeedback(sourceBtn);
+    }
+    this.emitInput({
+      eventKind: InputEventKind.ABORT_ALL_TOUCH,
+      displayId: this.activeDisplayId,
+      pointerOrSlot: 0,
+      xOrKeycode: 0,
+      yOrScancode: 0,
+      pressureOrDeltaX: 0,
+      deltaY: 0,
+      modifiers: 0,
+    });
+    this.showToast(t('stage.toast.touchesCleared'), 'ok');
+  }
+
+  reparentPrimarySurfaceTo(container: HTMLElement | null): void {
+    const target = container ?? this.primaryBezelEl;
+    if (!target) return;
+    if (this.primarySurface.element.parentElement !== target) {
+      if (container) {
+        this.primarySurface.element.style.width = '100%';
+        this.primarySurface.element.style.height = '100%';
+        target.appendChild(this.primarySurface.element);
+      } else {
+        target.prepend(this.primarySurface.element);
+        this.applyStageSurfaceFit();
+      }
+    }
+  }
+
+  getRenderMeta(): {
+    rendererLabel: string;
+    resolution: string;
+    clientFps: number;
+    clientBitrateKbps: number;
+    frameIntervalMs: number;
+    decodeRenderMs: number;
+    clientDroppedFrames: number;
+  } {
+    const stats = this.primarySurface.getStats();
+    const h264HwActive = this.currentStreamSource.toLowerCase().includes('h264');
+    const baseModeLabel =
+      stats.mode === 'raw-nal'
+        ? t('video.modeWebCodecs')
+        : stats.mode === 'fmp4-lowlatency'
+          ? t('video.modeMse')
+          : stats.mode === 'yuv420p-webgl'
+            ? t('video.modeWebGl')
+            : h264HwActive
+              ? t('video.modeCanvas')
+              : t('video.modeMjpeg');
+    return {
+      rendererLabel: h264HwActive ? `${baseModeLabel} (${t('video.h264Hw')})` : baseModeLabel,
+      resolution: `${stats.width}x${stats.height}`,
+      clientFps: stats.fpsSampled ? stats.fps : NaN,
+      clientBitrateKbps: stats.bitrateSampled ? stats.bitrateKbps : NaN,
+      frameIntervalMs: stats.frameIntervalMs || NaN,
+      decodeRenderMs: stats.decodeRenderMs,
+      clientDroppedFrames: stats.droppedFrames,
+    };
+  }
+
+  setAudioVolume(volume: number): void {
+    const clamped = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : DEFAULT_AUDIO_VOLUME;
+    this.audioVolumeLevel = clamped;
+    saveAudioVolume(clamped);
+    if (clamped > 0 && this.audioMutedState) {
+      this.audioMutedState = false;
+      saveAudioMuted(false);
+      this.options.onAudioMuteChange?.(false);
+    }
+    this.options.onAudioVolumeChange?.(clamped);
+    this.syncAudioButton();
+  }
+
+  setAudioMuted(muted: boolean): void {
+    this.audioMutedState = Boolean(muted);
+    saveAudioMuted(this.audioMutedState);
+    this.options.onAudioMuteChange?.(this.audioMutedState);
+    this.syncAudioButton();
+  }
+
+  setAudioContextSuspended(suspended: boolean): void {
+    this.audioContextSuspended = Boolean(suspended);
+    this.syncAudioButton();
+  }
+
+  setAudioPopoverOpen(open: boolean): void {
+    const canOpen = this.audioEnabled && this.audioLoopbackAvailable === true;
+    this.audioPopoverOpen = Boolean(open) && canOpen;
+    this.syncAudioButton();
+  }
+
   get isPrivacyMaskEnabled(): boolean {
     return this.privacyMaskEnabled;
   }
@@ -1472,8 +1822,34 @@ export class DualScreenStage {
     this.syncLockscreenPreviewPill();
   }
 
+  get isPrimaryScreenOffVisible(): boolean {
+    return this.primarySurface.isScreenOffOverlayVisible;
+  }
+
+  get isSecondaryScreenOffVisible(): boolean {
+    return this.secondaryVisible && this.secondarySurface.isScreenOffOverlayVisible;
+  }
+
+  setPrimaryWakeButtonDemoted(demoted: boolean): void {
+    this.primarySurface.setWakeButtonDemoted(demoted);
+  }
+
+  setSecondaryWakeButtonDemoted(demoted: boolean): void {
+    this.secondarySurface.setWakeButtonDemoted(demoted);
+  }
+
+  setOpticalSaveButtonDemoted(demoted: boolean): void {
+    const next = Boolean(demoted);
+    this.opticalSaveCalBtn.classList.toggle('btn-accent', !next);
+    this.opticalSaveCalBtn.classList.toggle('btn-secondary', next);
+  }
+
   setPrimaryDisplayPowerState(dpmsOn: boolean, brightness: number): void {
     this.primarySurface.setDisplayPowerState(dpmsOn, brightness);
+  }
+
+  setSecondaryDisplayPowerState(dpmsOn: boolean, brightness: number): void {
+    this.secondarySurface.setDisplayPowerState(dpmsOn, brightness);
   }
 
   setLoadingStage(stage: VideoLoadingStage): void {
@@ -1481,6 +1857,7 @@ export class DualScreenStage {
   }
 
   setPhysicalDisplayHealth(health?: PhysicalDisplayHealthSnapshot | null): void {
+    this.linkReceived = health ? Date.now() : 0;
     this.physicalHealth = health ?? null;
     this.syncPhysicalHealthUi();
   }
@@ -1497,7 +1874,11 @@ export class DualScreenStage {
   }
 
   async initializeDecoders(serverHint?: NegotiatedVideoMode): Promise<NegotiatedVideoMode> {
+    const sel = this.selection;
     const primaryMode = await this.primarySurface.initialize(serverHint);
+    if (sel !== this.selection) {
+      return primaryMode;
+    }
     await this.secondarySurface.initialize(serverHint);
     return primaryMode;
   }
@@ -1541,6 +1922,7 @@ export class DualScreenStage {
     }
 
     this.audioLoopbackAvailable = manifest.audio_loopback;
+    if (!manifest.audio_loopback) ++this.audioGeneration;
     if (!manifest.audio_loopback && this.audioEnabled) {
       this.audioEnabled = false;
       void this.options.onAudioToggle?.(false);
@@ -1587,7 +1969,13 @@ export class DualScreenStage {
     this.syncAudioButton();
   }
 
+  setDisconnected(disconnected: boolean): void {
+    this.connectionEl.hidden = !disconnected;
+    this.connectionEl.textContent = t('app.disconnected');
+  }
+
   setInteractive(allowed: boolean, reason = ''): void {
+    if (!allowed) { this.clearPressed(); ++this.selection; }
     this.interactive = allowed;
     this.lockReason = reason;
     this.element.dataset['inputLocked'] = allowed ? 'false' : 'true';
@@ -1613,7 +2001,16 @@ export class DualScreenStage {
       ? t('stage.hideSecondary')
       : t('stage.showSecondary');
     this.syncSecondaryToggleVisibility();
+    this.notifyWideStageChange();
     this.applyStageSurfaceFit();
+    this.options.onControlsStateChange?.();
+  }
+
+  private notifyWideStageChange(): void {
+    const opticalSideActive =
+      this.opticalEnabled &&
+      (this.opticalViewMode === 'side-by-side' || this.opticalViewMode === 'calibrate');
+    this.options.onWideStageChange?.(this.secondaryVisible || opticalSideActive);
   }
 
   private syncSecondaryToggleVisibility(): void {
@@ -1638,6 +2035,10 @@ export class DualScreenStage {
   }
 
   dispose(): void {
+    ++this.selection;
+    ++this.audioGeneration;
+    ++this.opticalReqSeq;
+    window.removeEventListener('blur', this.clearPressed);
     window.removeEventListener('keydown', this.onWindowKeydown, true);
     window.removeEventListener('resize', this.onWindowResize);
     document.removeEventListener('pointerdown', this.onDocumentPointerdown);
@@ -1665,9 +2066,11 @@ export class DualScreenStage {
   }
 
   private applyLocale(): void {
+    this.setDisconnected(!this.connectionEl.hidden);
     this.syncLockPill();
     this.syncStreamMetrics();
     this.syncLockscreenPreviewPill();
+    this.lastPhysicalPopoverKey = '';
     this.syncPhysicalHealthUi();
     this.syncOpticalUi();
     this.syncTransportBadge();
@@ -1682,9 +2085,32 @@ export class DualScreenStage {
     this.renderShortcutsPopover();
     this.syncAudioButton();
     this.hwDockEl.setAttribute('aria-label', t('stage.hwDockAria'));
+    this.cmdkTriggerBtn.title = t('nav.cmdkOpen');
+    this.cmdkTriggerBtn.dataset['tooltip'] = t('nav.cmdkOpen');
+    this.cmdkTriggerBtn.setAttribute('aria-label', t('nav.cmdkOpen'));
     for (const item of this.quickKeyBindings) {
-      item.btn.textContent = t(item.labelKey);
-      item.btn.title = t(item.titleKey);
+      const label = t(item.labelKey);
+      const tip = t(item.titleKey);
+      if (item.isSideButton) {
+        const sr = document.createElement('span');
+        sr.className = 'sr-only';
+        sr.textContent = label;
+        item.btn.replaceChildren(sr);
+        item.btn.dataset['tooltip'] = label;
+        item.btn.setAttribute('aria-label', tip);
+        item.btn.removeAttribute('title');
+      } else if (item.icon) {
+        setButtonIconLabel(item.btn, item.icon, label, {
+          size: 16,
+          labelClass: 'sr-only',
+        });
+        item.btn.dataset['tooltip'] = label;
+        item.btn.setAttribute('aria-label', tip);
+        item.btn.removeAttribute('title');
+      } else {
+        item.btn.textContent = label;
+        item.btn.title = tip;
+      }
     }
   }
 
@@ -1772,9 +2198,8 @@ export class DualScreenStage {
       }
     }
     if (
-      event.ctrlKey &&
+      (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
-      !event.metaKey &&
       !event.shiftKey &&
       (event.code === 'KeyV' || event.key.toLowerCase() === 'v')
     ) {
@@ -1783,14 +2208,41 @@ export class DualScreenStage {
     return false;
   }
 
+  private isStageVisible(): boolean {
+    return this.element.closest('[hidden]') === null;
+  }
+
+  private hasExternalOpenOverlay(): boolean {
+    if (typeof document === 'undefined') return false;
+    const candidates = document.querySelectorAll(
+      '[role="dialog"]:not([hidden]), [role="menu"]:not([hidden]), .cmdk-palette:not(.is-palette-closed)',
+    );
+    for (const el of candidates) {
+      if (
+        el === this.shortcutsPopoverEl ||
+        el === this.physicalHealthPopoverEl ||
+        el === this.audioPopoverEl
+      ) {
+        continue;
+      }
+      if (el.closest('[hidden]') === null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private tryHandleShortcut(event: KeyboardEvent, paneFocused: boolean): boolean {
     if (this.handledKeyEvents.has(event)) {
       return true;
     }
+    if (event.isComposing || event.defaultPrevented || !this.isStageVisible() || this.hasExternalOpenOverlay()) {
+      return false;
+    }
 
     // 0) Escape ALWAYS closes popovers when open, regardless of focus.
     if (
-      (this.shortcutsOpen || this.physicalHealthOpen) &&
+      (this.shortcutsOpen || this.physicalHealthOpen || this.audioPopoverOpen) &&
       !event.ctrlKey &&
       !event.altKey &&
       !event.metaKey &&
@@ -1807,6 +2259,9 @@ export class DualScreenStage {
         this.physicalHealthOpen = false;
         this.syncPhysicalHealthUi();
       }
+      if (this.audioPopoverOpen) {
+        this.setAudioPopoverOpen(false);
+      }
       return true;
     }
 
@@ -1814,7 +2269,7 @@ export class DualScreenStage {
       return false;
     }
 
-    // 1) Escape sends Back when interactive and popover is closed.
+    // 1) Escape sends Back when interactive and all popovers/dialogs/menus are closed.
     if (
       !event.ctrlKey &&
       !event.altKey &&
@@ -1822,7 +2277,7 @@ export class DualScreenStage {
       !event.shiftKey &&
       (event.code === 'Escape' || event.key === 'Escape' || event.key === 'Esc')
     ) {
-      if (!this.interactive) {
+      if (!this.interactive || this.hasExternalOpenOverlay()) {
         return false;
       }
       this.handledKeyEvents.add(event);
@@ -1904,12 +2359,11 @@ export class DualScreenStage {
       }
     }
 
-    // 4) Ctrl + V pastes host clipboard text directly to phone when stage pane is focused.
+    // 4) Ctrl + V or Cmd + V pastes host clipboard text directly to phone when stage pane is focused.
     if (
       paneFocused &&
-      event.ctrlKey &&
+      (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
-      !event.metaKey &&
       !event.shiftKey &&
       (event.code === 'KeyV' || event.key.toLowerCase() === 'v')
     ) {
@@ -1923,13 +2377,14 @@ export class DualScreenStage {
   }
 
   private async triggerHostClipboardPaste(): Promise<void> {
+    const generation = this.selection;
     const readText = navigator.clipboard?.readText;
     if (typeof readText !== 'function') {
       return;
     }
     try {
       const text = await readText.call(navigator.clipboard);
-      if (text && this.interactive) {
+      if (text && generation === this.selection && this.interactive) {
         await this.options.onPasteText?.(text);
       }
     } catch {
@@ -2004,19 +2459,45 @@ export class DualScreenStage {
           ? t('physicalHealth.healthyHint')
           : t('physicalHealth.unverifiedHint');
     this.physicalHealthBtn.title = summaryReason;
+    this.linkEvidence.dataset['status'] = status;
+    this.linkEvidence.textContent = t('stage.linkEvidence', {
+      result: this.physicalHealthBtn.textContent, sec: h?.window_secs ?? '—',
+      time: formatLocalTime(h ? this.linkReceived : 0),
+    });
+    this.linkEvidence.title = summaryReason;
 
     this.physicalHealthPopoverEl.hidden = !this.physicalHealthOpen;
     if (!this.physicalHealthOpen) {
+      this.lastPhysicalPopoverKey = '';
       return;
     }
+    const popoverKey = JSON.stringify({
+      status,
+      layerText,
+      dpu: h?.dpu_error_count ?? 0,
+      restart: h?.dpu_restart_count ?? 0,
+      ulps: h?.dsi_ulps_error_count ?? 0,
+      jank: h?.rs_jank_burst_count ?? 0,
+      fence: (h?.vsync_error_count ?? 0) + (h?.fence_error_count ?? 0),
+      reasons: h?.reasons ?? [summaryReason],
+      evidence: h?.recent_evidence ?? [],
+      title: t('physicalHealth.popoverTitle'),
+      btn: t('physicalHealth.filterLogsBtn'),
+    });
+    if (popoverKey === this.lastPhysicalPopoverKey && this.physicalHealthPopoverEl.childElementCount > 0) {
+      this.positionPhysicalHealthPopover();
+      return;
+    }
+    this.lastPhysicalPopoverKey = popoverKey;
     const head = document.createElement('div');
     head.className = 'physical-health-popover-head';
     const title = document.createElement('span');
     title.textContent = t('physicalHealth.popoverTitle');
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'btn btn-ghost btn-xs';
-    closeBtn.textContent = 'x';
+    closeBtn.className = 'btn btn-ghost btn-xs popover-close-btn';
+    closeBtn.setAttribute('aria-label', t('physicalHealth.closeAria'));
+    closeBtn.appendChild(createIcon('x', 13));
     closeBtn.addEventListener('click', () => {
       this.physicalHealthOpen = false;
       this.syncPhysicalHealthUi();
@@ -2050,9 +2531,9 @@ export class DualScreenStage {
 
     const filterBtn = document.createElement('button');
     filterBtn.type = 'button';
-    filterBtn.className = 'btn btn-ghost btn-xs';
+    filterBtn.className = 'btn btn-secondary btn-xs';
     filterBtn.dataset['action'] = 'stage-filter-physical-health-logs';
-    filterBtn.textContent = t('physicalHealth.filterLogsBtn');
+    setButtonIconLabel(filterBtn, 'filter', t('physicalHealth.filterLogsBtn'), { size: 12 });
     filterBtn.addEventListener('click', () => {
       this.physicalHealthOpen = false;
       this.syncPhysicalHealthUi();
@@ -2060,6 +2541,61 @@ export class DualScreenStage {
     });
 
     this.physicalHealthPopoverEl.replaceChildren(head, meta, reasonsList, evBox, filterBtn);
+    this.positionPhysicalHealthPopover();
+  }
+
+  private positionPhysicalHealthPopover(): void {
+    if (!this.physicalHealthOpen) return;
+    const gridRect = this.stageGridEl.getBoundingClientRect();
+    const bezelRect = this.primaryBezelEl?.getBoundingClientRect() ?? null;
+    const popEl = this.physicalHealthPopoverEl;
+    if (gridRect.width <= 0) {
+      popEl.style.position = '';
+      popEl.style.left = '';
+      popEl.style.right = '12px';
+      popEl.style.top = '10px';
+      popEl.style.maxWidth = '';
+      popEl.dataset['anchorSide'] = 'top-right';
+      return;
+    }
+    const rightGutter = bezelRect && bezelRect.width > 0 ? gridRect.right - bezelRect.right : 0;
+    const leftGutter = bezelRect && bezelRect.width > 0 ? bezelRect.left - gridRect.left : 0;
+    const viewportW = typeof window !== 'undefined' ? window.innerWidth : 0;
+    const viewportRightSpace =
+      bezelRect && bezelRect.width > 0 && viewportW > 0 ? viewportW - bezelRect.right : 0;
+
+    if (rightGutter >= 270) {
+      popEl.style.position = '';
+      popEl.style.top = '10px';
+      popEl.style.left = '';
+      popEl.style.right = '12px';
+      popEl.style.maxWidth = `${Math.min(340, Math.floor(rightGutter - 16))}px`;
+      popEl.dataset['anchorSide'] = 'right-gutter';
+    } else if (bezelRect && bezelRect.width > 0 && viewportRightSpace >= 320) {
+      const leftPx = Math.round(bezelRect.right + 14);
+      const topPx = Math.max(56, Math.round(gridRect.top + 10));
+      const maxW = Math.min(344, Math.max(260, Math.floor(viewportW - leftPx - 16)));
+      popEl.style.position = 'fixed';
+      popEl.style.top = `${topPx}px`;
+      popEl.style.left = `${leftPx}px`;
+      popEl.style.right = 'auto';
+      popEl.style.maxWidth = `${maxW}px`;
+      popEl.dataset['anchorSide'] = 'beside-phone-right';
+    } else if (leftGutter >= 270) {
+      popEl.style.position = '';
+      popEl.style.top = '10px';
+      popEl.style.right = '';
+      popEl.style.left = '12px';
+      popEl.style.maxWidth = `${Math.min(340, Math.floor(leftGutter - 16))}px`;
+      popEl.dataset['anchorSide'] = 'left-gutter';
+    } else {
+      popEl.style.position = '';
+      popEl.style.top = '10px';
+      popEl.style.left = '';
+      popEl.style.right = '12px';
+      popEl.style.maxWidth = `${Math.min(340, Math.max(240, Math.floor(gridRect.width - 24)))}px`;
+      popEl.dataset['anchorSide'] = 'top-right';
+    }
   }
 
   applyStageSurfaceFit(): void {
@@ -2087,8 +2623,21 @@ export class DualScreenStage {
       : 26;
     const dualGap = csStage ? parsePx(csStage.gap, 20) : 20;
 
+    const opticalSideActive =
+      this.opticalEnabled &&
+      (this.opticalViewMode === 'side-by-side' || this.opticalViewMode === 'calibrate');
+    const opticalReservedW = opticalSideActive
+      ? Math.min(
+          this.secondaryVisible ? 300 : 410,
+          Math.max(220, Math.round(stageW * (this.secondaryVisible ? 0.3 : 0.44))),
+        ) + dualGap
+      : 0;
+    const effectiveStageW = opticalSideActive
+      ? Math.max(220, stageW - opticalReservedW)
+      : stageW;
+
     const fit = computeStageSurfaceFit({
-      stageWidth: stageW,
+      stageWidth: effectiveStageW,
       stageHeight: stageH,
       primaryFrame: this.primarySurface.stageFitDimensions,
       secondaryVisible: this.secondaryVisible,
@@ -2096,17 +2645,34 @@ export class DualScreenStage {
       paddingHorizontal: padH,
       paddingVertical: padV,
       dualGap,
+      dualStackedBreakpointWidth: opticalSideActive && this.secondaryVisible ? 420 : 640,
     });
 
     this.stageGridEl.style.flexDirection = fit.layoutMode === 'dual-column' ? 'column' : '';
-    this.primarySurface.element.style.width = `${fit.primary.width}px`;
-    this.primarySurface.element.style.height = `${fit.primary.height}px`;
+    if (this.primarySurface.element.parentElement === this.primaryBezelEl) {
+      this.primarySurface.element.style.width = `${fit.primary.width}px`;
+      this.primarySurface.element.style.height = `${fit.primary.height}px`;
+    }
+    if (opticalSideActive) {
+      const bezelOuterH = Math.max(320, Math.min(stageH - 12, fit.primary.height + 20));
+      const matchedW = Math.min(408, Math.max(296, fit.primary.width + 20));
+      this.opticalSidePaneEl.style.height = `${bezelOuterH}px`;
+      this.opticalSidePaneEl.style.width = `${matchedW}px`;
+      this.opticalSidePaneEl.style.flexBasis = `${matchedW}px`;
+    } else {
+      this.opticalSidePaneEl.style.height = '';
+      this.opticalSidePaneEl.style.width = '';
+      this.opticalSidePaneEl.style.flexBasis = '';
+    }
     if (fit.secondary && this.secondaryVisible) {
       this.secondarySurface.element.style.width = `${fit.secondary.width}px`;
       this.secondarySurface.element.style.height = `${fit.secondary.height}px`;
     } else {
       this.secondarySurface.element.style.width = '';
       this.secondarySurface.element.style.height = '';
+    }
+    if (this.physicalHealthOpen) {
+      this.positionPhysicalHealthPopover();
     }
   }
 
@@ -2120,6 +2686,7 @@ export class DualScreenStage {
     this.privacyMaskBtn.title = this.privacyMaskEnabled
       ? t('stage.privacyMaskOnTitle')
       : t('stage.privacyMaskOffTitle');
+    this.options.onControlsStateChange?.();
   }
 
   private syncLockscreenPreviewPill(): void {
@@ -2251,7 +2818,9 @@ export class DualScreenStage {
     this.opticalCameraLabelEl.textContent = t('stage.optical.cameraLabel');
     this.opticalRefreshCamerasBtn.textContent = t('stage.optical.refreshCameras');
     this.opticalModeSideBtn.textContent = t('stage.optical.mode.sideBySide');
-    this.opticalModePipBtn.textContent = t('stage.optical.mode.pip');
+    setButtonIconLabel(this.opticalModePipBtn, 'pip', t('stage.optical.mode.pip'), {
+      variant: this.opticalViewMode === 'pip' ? 'filled' : 'outline',
+    });
     this.opticalModeCalBtn.textContent = t('stage.optical.mode.calibrate');
     this.opticalVerifyBtn.textContent = t('stage.optical.verifyNow');
     this.opticalSideTitleEl.textContent = t('stage.optical.sideTitle');
@@ -2270,23 +2839,37 @@ export class DualScreenStage {
     this.opticalModeCalBtn.classList.toggle('active', this.opticalViewMode === 'calibrate');
     this.opticalModeCalBtn.setAttribute('aria-pressed', String(this.opticalViewMode === 'calibrate'));
 
-    const existingValues = Array.from(this.opticalCameraSelectEl.options).map((o) => o.value);
-    const desiredValues = this.opticalCameras.map((c) => c.camera_id);
-    if (
-      existingValues.length !== desiredValues.length ||
-      existingValues.some((v, idx) => v !== desiredValues[idx])
-    ) {
-      this.opticalCameraSelectEl.replaceChildren();
-      for (const cam of this.opticalCameras) {
+    if (this.opticalCameras.length === 0) {
+      const placeholderText = t('stage.optical.noCameraOption');
+      const currentOpt = this.opticalCameraSelectEl.options[0];
+      if (
+        this.opticalCameraSelectEl.options.length !== 1 ||
+        currentOpt?.value !== '' ||
+        currentOpt?.textContent !== placeholderText
+      ) {
+        this.opticalCameraSelectEl.replaceChildren();
         const opt = document.createElement('option');
-        opt.value = cam.camera_id;
-        opt.textContent = `${cam.name} (${cam.camera_id})`;
+        opt.value = '';
+        opt.disabled = true;
+        opt.selected = true;
+        opt.textContent = placeholderText;
         this.opticalCameraSelectEl.appendChild(opt);
       }
+    } else {
+      const select = this.opticalCameraSelectEl;
+      const names = this.opticalCameras.map(cam => cam.name?.trim() || cam.camera_id);
+      this.opticalCameras.forEach((cam, i) => {
+        const opt = select.options[i] ?? select.appendChild(document.createElement('option'));
+        const name = names[i]!;
+        const label = names.indexOf(name) === names.lastIndexOf(name) ? name : name + ' #' + (i + 1);
+        if (opt.value !== cam.camera_id) opt.value = cam.camera_id;
+        if (opt.textContent !== label) opt.textContent = label;
+        opt.title = name + ' / ' + cam.camera_id;
+      });
+      select.options.length = names.length;
+      if (this.opticalSelectedCameraId) select.value = this.opticalSelectedCameraId;
     }
-    if (this.opticalSelectedCameraId) {
-      this.opticalCameraSelectEl.value = this.opticalSelectedCameraId;
-    }
+    this.opticalCameraSelectEl.title = this.opticalCameraSelectEl.selectedOptions[0]?.title ?? '';
 
     const noCameras = this.opticalEnabled && this.opticalCameras.length === 0;
     this.opticalEmptyNoticeEl.hidden = !noCameras;
@@ -2299,10 +2882,13 @@ export class DualScreenStage {
     const showPip = this.opticalEnabled && this.opticalViewMode === 'pip';
     const isCal = this.opticalEnabled && this.opticalViewMode === 'calibrate';
 
+    this.stageGridEl.classList.toggle('optical-side-active', showSide);
     this.opticalSidePaneEl.hidden = !showSide;
     this.opticalPipCardEl.hidden = !showPip;
     this.opticalOverlay.element.hidden = !isCal;
     this.opticalCalControlsEl.hidden = !isCal;
+    this.notifyWideStageChange();
+    this.options.onControlsStateChange?.();
 
     const hasImg = this.opticalFrameObjectUrl !== null;
     this.opticalRectifiedImgEl.hidden = isCal || !hasImg;
@@ -2318,15 +2904,25 @@ export class DualScreenStage {
 
     const verdict = this.opticalSnapshot?.verdict ?? 'uncalibrated';
     const meta = resolveOpticalVerdictMeta(verdict);
-    this.opticalVerdictEl.className = meta.badgeClass;
+    this.opticalVerdictEl.className = `${meta.badgeClass} optical-verdict-pill`;
     this.opticalVerdictEl.dataset['opticalVerdict'] = verdict;
-    this.opticalVerdictEl.textContent = t(meta.labelKey);
+    this.opticalVerdictEl.textContent = t('stage.optical.checked', {
+      result: t(meta.labelKey), time: formatLocalTime(this.opticalSnapshot ? this.opticalReceived : 0),
+    });
     this.opticalPipVerdictEl.className = meta.badgeClass;
     this.opticalPipVerdictEl.dataset['opticalVerdict'] = verdict;
     this.opticalPipVerdictEl.textContent = t(meta.labelKey);
 
     const metricsText = formatOpticalMetricsText(this.opticalSnapshot?.metrics);
-    this.opticalMetricsEl.textContent = metricsText;
+    if (this.opticalMetricsEl.textContent !== metricsText) {
+      this.opticalMetricsEl.replaceChildren();
+      for (const metric of metricsText.split(' | ')) {
+        const item = document.createElement('span');
+        item.textContent = metric;
+        if (this.opticalMetricsEl.childElementCount) this.opticalMetricsEl.append(' | ');
+        this.opticalMetricsEl.append(item);
+      }
+    }
     this.opticalPipMetricsEl.textContent = metricsText;
     this.opticalStatusEl.textContent =
       this.opticalStatusCustom ?? this.opticalSnapshot?.reason ?? '';
@@ -2334,10 +2930,28 @@ export class DualScreenStage {
     this.syncOpticalQuadValidationUi(validateOpticalQuad(this.opticalOverlay.getQuad()));
   }
 
+  private async handleAudioResumeClick(): Promise<void> {
+    if (!this.options.onAudioResume) {
+      return;
+    }
+    try {
+      const generation = ++this.audioGeneration;
+      const resumed = await this.options.onAudioResume();
+      if (generation !== this.audioGeneration) return;
+      if (resumed === true) {
+        this.audioContextSuspended = false;
+        this.syncAudioButton();
+      }
+    } catch {
+      // Keep suspended notice visible on failure.
+    }
+  }
+
   private async handleAudioToggleClick(): Promise<void> {
     if (this.audioLoopbackAvailable !== true) {
       return;
     }
+    const generation = ++this.audioGeneration;
     const desired = !this.audioEnabled;
     let effective = desired;
     if (this.options.onAudioToggle) {
@@ -2350,7 +2964,12 @@ export class DualScreenStage {
         effective = false;
       }
     }
+    if (generation !== this.audioGeneration || !this.audioLoopbackAvailable) return;
     this.audioEnabled = effective;
+    if (!effective) {
+      this.audioPopoverOpen = false;
+      this.audioContextSuspended = false;
+    }
     this.syncAudioButton();
     this.emitStreamControl();
   }
@@ -2365,12 +2984,18 @@ export class DualScreenStage {
 
   private syncAudioButton(): void {
     if (this.audioLoopbackAvailable !== true) {
+      this.audioPopoverOpen = false;
+      this.audioContextSuspended = false;
       this.audioToggleBtn.disabled = true;
       this.audioToggleBtn.classList.remove('active');
       this.audioToggleBtn.classList.add('btn-audio-na');
       this.audioToggleBtn.textContent = t('stage.audioNa');
       this.audioToggleBtn.dataset['audioAvailable'] = 'false';
       this.audioToggleBtn.title = t('stage.audioNaTitle');
+      this.audioVolumeBtn.hidden = true;
+      this.audioVolumeBtn.setAttribute('aria-expanded', 'false');
+      this.audioPopoverEl.hidden = true;
+      this.options.onControlsStateChange?.();
       return;
     }
     this.audioToggleBtn.disabled = false;
@@ -2383,6 +3008,39 @@ export class DualScreenStage {
     this.audioToggleBtn.title = this.audioEnabled
       ? t('stage.audioOnTitle')
       : t('stage.audioOffTitle');
+
+    const showVolumeControl = this.audioEnabled;
+    if (!showVolumeControl) {
+      this.audioPopoverOpen = false;
+    }
+    const pct = Math.round(this.audioVolumeLevel * 100);
+    this.audioVolumeBtn.hidden = !showVolumeControl;
+    this.audioVolumeBtn.setAttribute('aria-expanded', this.audioPopoverOpen ? 'true' : 'false');
+    this.audioVolumeBtn.classList.toggle('active', this.audioPopoverOpen);
+    this.audioVolumeBtn.classList.toggle('is-muted', this.audioMutedState);
+    this.audioVolumeBtn.classList.toggle('is-suspended', this.audioContextSuspended);
+    this.audioVolumeBtn.title = this.audioContextSuspended
+      ? t('stage.audioSuspendedHint')
+      : t('stage.audioVolumeTitle');
+    this.audioVolumeBtn.textContent = this.audioMutedState
+      ? t('stage.audioMute')
+      : this.audioContextSuspended
+        ? `${pct}% !`
+        : `${pct}%`;
+
+    this.audioPopoverTitleEl.textContent = t('stage.audioVolumeLabel');
+    this.audioPopoverPctEl.textContent = this.audioMutedState ? '0%' : `${pct}%`;
+    this.audioMuteBtn.textContent = this.audioMutedState
+      ? t('stage.audioUnmute')
+      : t('stage.audioMute');
+    this.audioMuteBtn.classList.toggle('active', this.audioMutedState);
+    this.audioVolumeSliderEl.value = String(pct);
+    this.audioVolumeSliderEl.setAttribute('aria-label', t('stage.audioVolumeLabel'));
+    this.audioSuspendedTextEl.textContent = t('stage.audioSuspendedHint');
+    this.audioResumeBtn.textContent = t('stage.audioResumeBtn');
+    this.audioSuspendedBarEl.hidden = !this.audioContextSuspended;
+    this.audioPopoverEl.hidden = !this.audioPopoverOpen;
+    this.options.onControlsStateChange?.();
   }
 
   private syncTransportBadge(): void {
@@ -2428,7 +3086,65 @@ export class DualScreenStage {
     if (displayId === 0) {
       const bezel = document.createElement('div');
       bezel.className = 'phone-bezel';
-      bezel.append(surface.element);
+      this.primaryBezelEl = bezel;
+
+      // Tactile physical titanium side hardware buttons mounted along the right bezel edge
+      const sideCluster = document.createElement('div');
+      sideCluster.className = 'phone-side-buttons';
+      sideCluster.setAttribute('role', 'group');
+
+      const sideSpecs: Array<{
+        id: string;
+        cls: string;
+        labelKey: TranslationKey;
+        titleKey: TranslationKey;
+        keycode: number;
+      }> = [
+        {
+          id: 'vol-up',
+          cls: 'phone-side-btn phone-side-btn-vol-up',
+          labelKey: 'stage.hw.volUp',
+          titleKey: 'stage.hw.volUpTitle',
+          keycode: 16,
+        },
+        {
+          id: 'vol-down',
+          cls: 'phone-side-btn phone-side-btn-vol-down',
+          labelKey: 'stage.hw.volDown',
+          titleKey: 'stage.hw.volDownTitle',
+          keycode: 17,
+        },
+        {
+          id: 'power',
+          cls: 'phone-side-btn phone-side-btn-power',
+          labelKey: 'stage.hw.power',
+          titleKey: 'stage.hw.powerTitle',
+          keycode: 18,
+        },
+      ];
+
+      for (const spec of sideSpecs) {
+        const sideBtn = document.createElement('button');
+        sideBtn.type = 'button';
+        sideBtn.className = spec.cls;
+        sideBtn.dataset['hwAction'] = spec.id;
+        sideBtn.dataset['keycode'] = String(spec.keycode);
+        sideBtn.addEventListener('click', (event: MouseEvent) => {
+          event.stopPropagation();
+          this.triggerButtonPressFeedback(sideBtn);
+          this.emitKeyTap(spec.keycode);
+        });
+        this.quickActionButtons.push(sideBtn);
+        this.quickKeyBindings.push({
+          btn: sideBtn,
+          labelKey: spec.labelKey,
+          titleKey: spec.titleKey,
+          isSideButton: true,
+        });
+        sideCluster.appendChild(sideBtn);
+      }
+
+      bezel.append(surface.element, sideCluster);
       pane.appendChild(bezel);
     } else {
       const bezel = document.createElement('div');
@@ -2824,6 +3540,8 @@ export class DualScreenStage {
     );
 
     pane.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.isComposing || event.defaultPrevented || !this.isStageVisible() ||
+          this.hasExternalOpenOverlay() || isEditableElement(event.target) || ((event.metaKey || event.ctrlKey) && ['b','s','1','2','3','4','k','f','i','v',','].includes(event.key.toLowerCase()))) return;
       if (this.tryHandleShortcut(event, true)) {
         return;
       }
@@ -2836,6 +3554,7 @@ export class DualScreenStage {
         return;
       }
       event.preventDefault();
+      this.pressed.add(keycode);
       this.emitInput({
         eventKind: InputEventKind.KEY_DOWN,
         displayId,
@@ -2849,7 +3568,7 @@ export class DualScreenStage {
     });
 
     pane.addEventListener('keyup', (event: KeyboardEvent) => {
-      if (!this.interactive || this.isConsumedShortcutKey(event)) {
+      if (!this.pressed.delete(mapKeyboardEventToOhosKeycode(event)) || !this.interactive || event.isComposing || this.hasExternalOpenOverlay() || this.isConsumedShortcutKey(event)) {
         return;
       }
       const keycode = mapKeyboardEventToOhosKeycode(event);

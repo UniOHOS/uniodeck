@@ -34,10 +34,11 @@ static uniodeck_proto_v1_AvcMode probe_avc_mode(void)
     return uniodeck_proto_v1_AvcMode_AVC_MODE_PHASE1_LEDGER;
 }
 
-ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
-                                bool dev_tap_ready,
-                                bool bridge_2b_ready,
-                                uniodeck_proto_v1_CapabilityManifest *out_manifest)
+ud_status_t ud_capability_probe_ex(const ud_agent_config_t *cfg,
+                                   bool dev_tap_video_ready,
+                                   bool dev_tap_audio_ready,
+                                   bool bridge_2b_ready,
+                                   uniodeck_proto_v1_CapabilityManifest *out_manifest)
 {
     if (out_manifest == NULL) {
         return UD_ERR_INVALID_ARG;
@@ -50,7 +51,7 @@ ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
     bool has_uinput_dev = (access("/dev/uinput", W_OK) == 0);
     bool has_kmsg = (access("/dev/kmsg", R_OK) == 0);
 
-    if (dev_tap_ready) {
+    if (dev_tap_video_ready) {
         out_manifest->tier = uniodeck_proto_v1_DeviceTier_TIER_DEV_NATIVE_1;
         out_manifest->display_primary = true;
         out_manifest->display_secondary = true;
@@ -59,7 +60,6 @@ ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
         out_manifest->primary_height = 3200u;
         out_manifest->secondary_width = 1920u;
         out_manifest->secondary_height = 1080u;
-        out_manifest->audio_loopback = true;
         out_manifest->atomic_privacy_blank = true;
     } else if (bridge_2b_ready) {
         out_manifest->tier = uniodeck_proto_v1_DeviceTier_TIER_PORTABLE_2B;
@@ -68,7 +68,6 @@ ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
         out_manifest->max_fps = 10u;
         out_manifest->primary_width = 1080u;
         out_manifest->primary_height = 2400u;
-        out_manifest->audio_loopback = false;
         out_manifest->atomic_privacy_blank = false;
     } else {
         out_manifest->tier = uniodeck_proto_v1_DeviceTier_TIER_PORTABLE_2A;
@@ -77,10 +76,10 @@ ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
         out_manifest->max_fps = 10u;
         out_manifest->primary_width = 1080u;
         out_manifest->primary_height = 2400u;
-        out_manifest->audio_loopback = false;
         out_manifest->atomic_privacy_blank = false;
     }
 
+    out_manifest->audio_loopback = dev_tap_audio_ready;
     out_manifest->input_uinput = has_uinput_dev || has_uinput_bin;
     out_manifest->utf8_ime = bridge_2b_ready;
     out_manifest->clipboard_bidi = bridge_2b_ready;
@@ -89,8 +88,8 @@ ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
 
     add_cap_detail(out_manifest,
                    "dev_tap",
-                   dev_tap_ready,
-                   dev_tap_ready ? "local_socket_active" : "not_connected");
+                   dev_tap_video_ready,
+                   dev_tap_video_ready ? "local_socket_active" : "not_connected");
     add_cap_detail(out_manifest,
                    "bridge_2b",
                    bridge_2b_ready,
@@ -106,4 +105,12 @@ ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
                    out_manifest->audio_loopback,
                    out_manifest->audio_loopback ? "pcm_48k_socket" : "requires_tier1_tap");
     return UD_OK;
+}
+
+ud_status_t ud_capability_probe(const ud_agent_config_t *cfg,
+                                bool dev_tap_ready,
+                                bool bridge_2b_ready,
+                                uniodeck_proto_v1_CapabilityManifest *out_manifest)
+{
+    return ud_capability_probe_ex(cfg, dev_tap_ready, dev_tap_ready, bridge_2b_ready, out_manifest);
 }

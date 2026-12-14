@@ -3072,3 +3072,720 @@ async fn l3_optical_loopback_calibration_snapshot_privacy_forensic_and_stream_cl
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn audio_4b_capability_hot_unlock_directed_fanout_and_stream_control() {
+    use uniodeck_daemon::agent_session::{AgentOutboundCmd, AgentSessionHandle};
+    use uniodeck_daemon::{DaemonProfile, start_live_dev_daemon};
+    use uniodeck_proto::{CapabilityManifest, ControlEnvelope, DeviceTier, control_envelope};
+
+    let work = test_workdir("audio_4b_e2e");
+    let cfg = DaemonLaunchConfig {
+        profile: DaemonProfile::LiveDev,
+        state_dir: work.path().join("state"),
+        auto_discover: false,
+        ui_dist_dir: None,
+        hdc_bin: Some("/nonexistent-hdc-binary-for-unit-test".to_owned()),
+        fastboot_bin: Some("/nonexistent-fastboot-binary-for-unit-test".to_owned()),
+        ..DaemonLaunchConfig::default()
+    };
+    let daemon = start_live_dev_daemon(cfg)
+        .await
+        .expect("start offline live-dev daemon");
+    let base = daemon.base_url();
+    let ws_base = daemon.ws_base_url();
+    let human = daemon.runtime_info.human_token.clone();
+    let agent = daemon.runtime_info.agent_token.clone();
+    let origin = format!("http://{}", daemon.bind_addr);
+
+    let dev = daemon
+        .state
+        .devices
+        .register_device(DeviceIdentity {
+            device_id: "phys-audio-4b-01".to_owned(),
+            serial: "PHYS-AUDIO-4B-01".to_owned(),
+            alias: Some("Offline Audio 4B Target".to_owned()),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register offline physical test device");
+    let (mock_agent, mut cmd_rx) = AgentSessionHandle::new_for_test();
+    dev.try_set_agent_session(mock_agent)
+        .expect("attach mock agent session");
+
+    let connect_ws = |token: String, role: &'static str, caller_sid: Option<&'static str>| {
+        let ws_url = format!("{ws_base}/ws/v1/devices/phys-audio-4b-01");
+        let origin = origin.clone();
+        async move {
+            let mut req = ws_url.into_client_request().expect("ws req");
+            req.headers_mut().insert(
+                "Origin",
+                HeaderValue::from_str(&origin).expect("origin header"),
+            );
+            let (mut ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("connect ws");
+            let auth = serde_json::json!({
+                "type": "auth",
+                "token": token,
+                "role": role,
+                "codecs": ["mjpeg"],
+                "caller_session_id": caller_sid,
+            });
+            ws.send(WsMessage::Text(auth.to_string().into()))
+                .await
+                .expect("send auth");
+            let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("auth_ok timeout")
+                .expect("auth_ok item")
+                .expect("auth_ok ok");
+            let val: serde_json::Value =
+                serde_json::from_str(&first.into_text().expect("auth_ok text"))
+                    .expect("auth_ok json");
+            assert_eq!(val["type"], "auth_ok");
+            assert_eq!(val["capabilities"]["audio_loopback"], false);
+            ws
+        }
+    };
+
+    let mut ws_a = connect_ws(human.clone(), "control", None).await;
+    let mut ws_b = connect_ws(agent.clone(), "spectator", Some("agent-no-audio")).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while dev.stream_hub.active_viewers() != 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(dev.stream_hub.active_viewers(), 2);
+
+    // Drain initial connect StreamControl/IDR commands.
+    while cmd_rx.try_recv().is_ok() {}
+
+    // Helper to extract the next StreamControl.enable_audio emitted to the agent.
+    async fn recv_stream_control_audio(
+        rx: &mut tokio::sync::mpsc::Receiver<AgentOutboundCmd>,
+    ) -> Option<bool> {
+        let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < wait_until {
+            let rem = wait_until.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Some(AgentOutboundCmd::MuxFrame(frame)))
+                    if frame.header.channel == ChannelId::Control =>
+                {
+                    if let Ok(env) = ControlEnvelope::decode_bounded(&frame.payload)
+                        && let Some(control_envelope::Payload::StreamControl(sc)) = env.payload
+                    {
+                        return sc.enable_audio;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        None
+    }
+
+    // 1. Viewer A requests audio=true BEFORE audio_loopback becomes true ->
+    //    agent receives enable_audio=false until capability flips true.
+    ws_a.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "stream_control",
+            "audio": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send stream_control audio=true");
+
+    let mut saw_ack_a = false;
+    for _ in 0..8 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+            .await
+            .expect("ack timeout")
+            .expect("ack frame")
+            .expect("ack ok");
+        if let WsMessage::Text(txt) = msg {
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["type"] == "stream_control_ack" {
+                assert_eq!(v["audio"], true);
+                saw_ack_a = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_ack_a, "Viewer A must receive stream_control_ack");
+    assert_eq!(
+        recv_stream_control_audio(&mut cmd_rx).await,
+        Some(false),
+        "must not enable_audio on agent before audio_loopback=true"
+    );
+
+    // 2. Simulate CapabilityManifest(audio_loopback=true) hot update ->
+    //    daemon auto-pushes StreamControl(enable_audio=true) to agent and broadcasts device_status!
+    daemon.state.devices.apply_agent_capabilities_manifest(
+        &dev,
+        CapabilityManifest {
+            tier: DeviceTier::TierPortable2a.into(),
+            display_primary: true,
+            display_secondary: false,
+            max_fps: 120,
+            primary_width: 1440,
+            primary_height: 3200,
+            secondary_width: 0,
+            secondary_height: 0,
+            audio_loopback: true,
+            input_uinput: true,
+            utf8_ime: true,
+            clipboard_bidi: false,
+            atomic_privacy_blank: false,
+            kmsg_pstore: true,
+            avc_mode: 1,
+            details: vec![],
+        },
+    );
+
+    assert_eq!(
+        recv_stream_control_audio(&mut cmd_rx).await,
+        Some(true),
+        "hot audio_loopback=true with audio viewer MUST auto-dispatch StreamControl(enable_audio=true)"
+    );
+
+    // 3. Inject 4 x 3840B (48kHz S16LE stereo 20ms) ChannelId::Audio frames ->
+    //    Viewer A receives all 4 losslessly; Viewer B receives ZERO audio frames!
+    let mut expected_payloads = Vec::new();
+    for idx in 0u8..4 {
+        let mut pcm = vec![0u8; 3840];
+        for (j, slot) in pcm.iter_mut().enumerate() {
+            *slot = idx.wrapping_mul(31).wrapping_add((j & 0xFF) as u8);
+        }
+        expected_payloads.push(pcm.clone());
+        let frame = MuxFrame::new(
+            ChannelId::Audio,
+            FrameFlags::NONE,
+            1_000_000 + u64::from(idx) * 20_000,
+            pcm,
+        )
+        .expect("build audio mux frame");
+        dev.ingest_inbound_audio_frame(frame);
+    }
+
+    let mut received_a: Vec<Vec<u8>> = Vec::new();
+    let mut saw_hot_status_a = false;
+    let recv_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while received_a.len() < 4 && tokio::time::Instant::now() < recv_deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+            .await
+            .expect("ws_a recv timeout")
+            .expect("ws_a msg")
+            .expect("ws_a ok");
+        match msg {
+            WsMessage::Binary(bin) => {
+                let mf = MuxFrame::decode(&bin).expect("decode audio mux");
+                if mf.header.channel == ChannelId::Audio {
+                    received_a.push(mf.payload.to_vec());
+                }
+            }
+            WsMessage::Text(txt) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && v["type"] == "device_status"
+                    && v["device"]["capabilities"]["audio_loopback"] == true
+                {
+                    saw_hot_status_a = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_hot_status_a,
+        "Viewer A must observe hot device_status with audio_loopback=true"
+    );
+    assert_eq!(
+        received_a, expected_payloads,
+        "Viewer A must receive all 4 raw 48kHz S16LE PCM frames losslessly"
+    );
+
+    // Verify Viewer B (audio=false) received ZERO ChannelId::Audio frames using a ping/pong barrier.
+    ws_b.send(WsMessage::Text(
+        serde_json::json!({ "type": "ping" }).to_string().into(),
+    ))
+    .await
+    .expect("send ping to ws_b");
+    let mut saw_pong_b = false;
+    let mut audio_leaked_to_b = 0usize;
+    let b_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !saw_pong_b && tokio::time::Instant::now() < b_deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(1), ws_b.next())
+            .await
+            .expect("ws_b recv timeout")
+            .expect("ws_b msg")
+            .expect("ws_b ok");
+        match msg {
+            WsMessage::Binary(bin) => {
+                if let Ok(mf) = MuxFrame::decode(&bin)
+                    && mf.header.channel == ChannelId::Audio
+                {
+                    audio_leaked_to_b += 1;
+                }
+            }
+            WsMessage::Text(txt) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && v["type"] == "pong"
+                {
+                    saw_pong_b = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_pong_b, "Viewer B must receive pong barrier");
+    assert_eq!(
+        audio_leaked_to_b, 0,
+        "Viewer B (audio=false) MUST NOT receive any ChannelId::Audio frames"
+    );
+
+    // 4. Verify REST /status reports lightweight inbound audio stats.
+    let client = loopback_http_client();
+    let status_resp = client
+        .get(format!("{base}/api/v1/devices/phys-audio-4b-01/status"))
+        .bearer_auth(&agent)
+        .header("X-UnioDeck-Caller", "scope:audio-4b-test")
+        .send()
+        .await
+        .expect("get status");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_val: serde_json::Value = status_resp.json().await.expect("status json");
+    assert_eq!(status_val["capabilities"]["audio_loopback"], true);
+    assert_eq!(status_val["stream_stats"]["audio_inbound_frames_total"], 4);
+    assert!(
+        status_val["stream_stats"]["audio_inbound_kbps"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        status_val["stream_stats"]["audio_inbound_frames_per_sec"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 4
+    );
+
+    // 5. Viewer A turns audio off -> daemon immediately sends StreamControl(enable_audio=false).
+    ws_a.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "stream_control",
+            "audio": false
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send stream_control audio=false");
+    assert_eq!(
+        recv_stream_control_audio(&mut cmd_rx).await,
+        Some(false),
+        "disabling last audio viewer MUST immediately send enable_audio=false"
+    );
+
+    // 6. Re-enable audio on Viewer A, then close WS -> Drop guard MUST send enable_audio=false.
+    ws_a.send(WsMessage::Text(
+        serde_json::json!({
+            "type": "stream_control",
+            "audio": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("re-enable audio");
+    assert_eq!(recv_stream_control_audio(&mut cmd_rx).await, Some(true));
+
+    let _ = ws_a.close(None).await;
+    assert_eq!(
+        recv_stream_control_audio(&mut cmd_rx).await,
+        Some(false),
+        "disconnecting last audio viewer MUST immediately send enable_audio=false"
+    );
+
+    let _ = ws_b.close(None).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn logs_http_endpoint_supports_structured_fields_regex_exclude_and_rejects_bad_regex_400() {
+    use uniodeck_proto::{LogLevel, LogSource};
+
+    let work = test_workdir("http_logs_structured_query");
+    let mut cfg = DaemonLaunchConfig {
+        state_dir: work.path().join("state"),
+        ..DaemonLaunchConfig::default()
+    };
+    cfg.ui_dist_dir = None;
+
+    let daemon = start_daemon(cfg).await.expect("start offline daemon");
+    let dev = daemon
+        .state
+        .devices
+        .register_simulated_device(DeviceIdentity {
+            device_id: "SIM-LOGS-Q1".to_owned(),
+            serial: "SIM-LOGS-Q1".to_owned(),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register sim device");
+
+    dev.push_device_log(
+        10_000,
+        1_765_317_100_001,
+        LogSource::Hilog,
+        LogLevel::Warn,
+        "12-13 18:01:22.100  2420  3554 W C05320/HiviewDFX: heartbeat noise".to_owned(),
+    );
+    dev.push_device_log(
+        20_000,
+        1_765_317_100_002,
+        LogSource::Hilog,
+        LogLevel::Error,
+        "12-13 18:01:22.200  2420  3555 E C05320/HiviewDFX: camera_pipe ERR_701".to_owned(),
+    );
+    dev.push_device_log(
+        30_000,
+        1_765_317_100_003,
+        LogSource::Hilog,
+        LogLevel::Error,
+        "12-13 18:01:22.300  1124  1190 E C01406/RenderService: dpu fence ERR_702".to_owned(),
+    );
+
+    let base = daemon.base_url();
+    let token = daemon.runtime_info.agent_token.clone();
+    let client = loopback_http_client();
+
+    let ok_resp = client
+        .get(format!("{base}/api/v1/devices/SIM-LOGS-Q1/logs"))
+        .bearer_auth(&token)
+        .query(&[
+            ("keyword", "ERR_(701|702)"),
+            ("regex", "true"),
+            ("exclude", "heartbeat,dpu fence"),
+            ("pid", "2420"),
+            ("domain", "C05320"),
+            ("tag", "HiviewDFX"),
+        ])
+        .send()
+        .await
+        .expect("logs query");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let body: serde_json::Value = ok_resp.json().await.expect("logs json");
+    assert_eq!(body["total_matched"], 1);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["entries"][0]["pid"], 2420);
+    assert_eq!(body["entries"][0]["tid"], 3555);
+    assert_eq!(body["entries"][0]["domain"], "C05320");
+    assert_eq!(body["entries"][0]["tag"], "HiviewDFX");
+
+    // Invalid regex MUST return 400 Bad Request with ERR_INVALID_REGEX.
+    let bad_resp = client
+        .get(format!("{base}/api/v1/devices/SIM-LOGS-Q1/logs"))
+        .bearer_auth(&token)
+        .query(&[("keyword", "[invalid("), ("regex", "true")])
+        .send()
+        .await
+        .expect("bad regex request");
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_body: serde_json::Value = bad_resp.json().await.expect("bad regex json");
+    assert_eq!(bad_body["code"], "ERR_INVALID_REGEX");
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn faultlogs_and_pstore_http_endpoints_enforce_auth_traversal_redaction_and_forensic_summary()
+{
+    use uniodeck_core::verify_forensic_bundle;
+
+    let work = test_workdir("http_faultlogs_pstore");
+    let mut cfg = DaemonLaunchConfig {
+        state_dir: work.path().join("state"),
+        ..DaemonLaunchConfig::default()
+    };
+    cfg.ui_dist_dir = None;
+
+    let daemon = start_daemon(cfg).await.expect("start offline daemon");
+    let _dev = daemon
+        .state
+        .devices
+        .register_simulated_device(DeviceIdentity {
+            device_id: "SIM-DIAG-01".to_owned(),
+            serial: "SIM-DIAG-01".to_owned(),
+            product: Some("generic-ohos".to_owned()),
+            ..DeviceIdentity::default()
+        })
+        .await
+        .expect("register sim device");
+
+    let base = daemon.base_url();
+    let token = daemon.runtime_info.agent_token.clone();
+    let client = loopback_http_client();
+
+    // 0. Online initialization MUST already have injected LogSource::Pstore AND preserved healthy
+    //    live physical display status (historical Pstore must never trigger false display stalls),
+    //    even BEFORE any manual GET /pstore call!
+    let init_pstore_logs: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/devices/SIM-DIAG-01/logs?sources=pstore"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("init pstore logs")
+        .json()
+        .await
+        .expect("init pstore logs json");
+    assert!(
+        init_pstore_logs["total_matched"].as_u64().unwrap_or(0) >= 1,
+        "expected online initialization to pre-populate LogSource::Pstore"
+    );
+    let init_status_resp = client
+        .get(format!("{base}/api/v1/devices/SIM-DIAG-01/status"))
+        .bearer_auth(&token)
+        .header("X-UnioDeck-Caller", "scope:diag-pstore-test")
+        .send()
+        .await
+        .expect("init status");
+    assert_eq!(init_status_resp.status(), StatusCode::OK);
+    let init_status: serde_json::Value = init_status_resp.json().await.expect("init status json");
+    assert_eq!(init_status["crash_count"], 0);
+    assert_eq!(init_status["physical_stall_detected"], false);
+    assert_ne!(
+        init_status["physical_display_health"]["status"],
+        "physical_display_stall"
+    );
+    assert_ne!(init_status["physical_display_health"]["status"], "degraded");
+    assert_eq!(
+        init_status["physical_display_health"]["dpu_restart_count"],
+        0
+    );
+    assert_eq!(init_status["physical_display_health"]["dpu_error_count"], 0);
+
+    // Pre-Pstore-GET forensic bundle MUST already archive online-initialized Pstore snippets!
+    let pre_bundle_resp = client
+        .post(format!("{base}/api/v1/devices/SIM-DIAG-01/forensic-bundle"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "window_sec": 60, "reason": "pre_get_pstore_check" }))
+        .send()
+        .await
+        .expect("pre-get forensic bundle");
+    assert_eq!(pre_bundle_resp.status(), StatusCode::OK);
+    let pre_bundle_json: serde_json::Value = pre_bundle_resp.json().await.expect("pre bundle json");
+    assert!(
+        pre_bundle_json["summary_markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Pstore 启动遗言摘要")
+    );
+
+    // 1. All 3 endpoints MUST enforce authentication (401 without Bearer token).
+    for path in [
+        "/api/v1/devices/SIM-DIAG-01/faultlogs",
+        "/api/v1/devices/SIM-DIAG-01/faultlogs/cppcrash-com.ohos.camera-20010032-20261213180122",
+        "/api/v1/devices/SIM-DIAG-01/pstore",
+    ] {
+        let unauth = client
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .expect("unauth request");
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 on {path}"
+        );
+    }
+
+    // 2. GET /faultlogs?limit=50 returns deterministic simulated entries with live_read=false, simulated=true.
+    let list_resp = client
+        .get(format!(
+            "{base}/api/v1/devices/SIM-DIAG-01/faultlogs?limit=50"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("faultlogs list");
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value = list_resp.json().await.expect("faultlogs json");
+    assert_eq!(list_json["device_id"], "SIM-DIAG-01");
+    assert_eq!(list_json["live_read"], false);
+    assert_eq!(list_json["simulated"], true);
+    let entries = list_json["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["fault_type"], "cppcrash");
+    assert_eq!(entries[0]["process_name"], "com.ohos.camera");
+    assert_eq!(entries[0]["pid"], 4312);
+    let first_filename = entries[0]["filename"].as_str().expect("filename str");
+
+    // Respect ?limit=2
+    let list_lim: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/devices/SIM-DIAG-01/faultlogs?limit=2"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("faultlogs limit")
+        .json()
+        .await
+        .expect("limit json");
+    assert_eq!(list_lim["entries"].as_array().expect("arr").len(), 2);
+
+    // 3. GET /faultlogs/{filename} returns redacted body (email + host path scrubbed).
+    let body_resp = client
+        .get(format!(
+            "{base}/api/v1/devices/SIM-DIAG-01/faultlogs/{first_filename}"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("faultlog body");
+    assert_eq!(body_resp.status(), StatusCode::OK);
+    let body_json: serde_json::Value = body_resp.json().await.expect("body json");
+    assert_eq!(body_json["device_id"], "SIM-DIAG-01");
+    assert_eq!(body_json["live_read"], false);
+    assert_eq!(body_json["simulated"], true);
+    assert_eq!(body_json["filename"], first_filename);
+    assert_eq!(body_json["fault_type"], "cppcrash");
+    assert_eq!(body_json["process_name"], "com.ohos.camera");
+    assert_eq!(body_json["truncated"], false);
+    let content = body_json["content"].as_str().expect("content str");
+    assert!(content.contains("[REDACTED:EMAIL]"));
+    assert!(content.contains("[REDACTED:HOME_USER]"));
+    assert!(!content.contains("diag-user@example.com"));
+    assert!(!content.contains(concat!("/", "home", "/demo/")));
+
+    // 4. Strict filename validation rejects path traversal and shell metacharacters with 400.
+    assert!(matches!(
+        daemon
+            .state
+            .devices
+            .read_faultlog_content("SIM-DIAG-01", "..")
+            .await,
+        Err(uniodeck_daemon::DeviceManagerError::InvalidArgument(_))
+    ));
+    for bad_name in [
+        "a..b",
+        "bad;id",
+        "bad$name",
+        "bad%2Fname",
+        "..%2Fetc%2Fpasswd",
+        ".env",
+    ] {
+        let bad_resp = client
+            .get(format!(
+                "{base}/api/v1/devices/SIM-DIAG-01/faultlogs/{bad_name}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("bad filename request");
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for bad filename '{bad_name}'"
+        );
+    }
+
+    // Valid syntax but nonexistent file -> 404.
+    let missing_resp = client
+        .get(format!(
+            "{base}/api/v1/devices/SIM-DIAG-01/faultlogs/cppcrash-missing-100-20261213180000"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("missing faultlog");
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // 5. GET /pstore returns redacted ramoops content, injects LogSource::Pstore, and feeds forensic bundle SUMMARY.md.
+    let pstore_resp = client
+        .get(format!("{base}/api/v1/devices/SIM-DIAG-01/pstore"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("pstore request");
+    assert_eq!(pstore_resp.status(), StatusCode::OK);
+    let pstore_json: serde_json::Value = pstore_resp.json().await.expect("pstore json");
+    assert_eq!(pstore_json["device_id"], "SIM-DIAG-01");
+    assert_eq!(pstore_json["live_read"], false);
+    assert_eq!(pstore_json["simulated"], true);
+    assert_eq!(pstore_json["available"], true);
+    let pfiles = pstore_json["files"].as_array().expect("pstore files");
+    assert_eq!(pfiles.len(), 1);
+    assert_eq!(pfiles[0]["filename"], "console-ramoops-0");
+    let pcontent = pfiles[0]["content"].as_str().expect("pstore content");
+    assert!(pcontent.contains("watchdog timeout"));
+    assert!(pcontent.contains("[REDACTED:EMAIL]"));
+    assert!(!pcontent.contains("diag-user@example.com"));
+
+    // Verify LogSource::Pstore entries were injected and queryable via /logs?sources=pstore.
+    let pstore_logs: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/devices/SIM-DIAG-01/logs?sources=pstore"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("pstore logs")
+        .json()
+        .await
+        .expect("pstore logs json");
+    assert!(
+        pstore_logs["total_matched"].as_u64().unwrap_or(0) >= 1,
+        "expected injected LogSource::Pstore entries"
+    );
+    assert_eq!(pstore_logs["entries"][0]["source"], "PSTORE");
+
+    // Verify 60s forensic bundle archives Pstore summary and passes strict dual SHA256SUMS verification.
+    let bundle_resp = client
+        .post(format!("{base}/api/v1/devices/SIM-DIAG-01/forensic-bundle"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "window_sec": 60, "reason": "pstore_audit" }))
+        .send()
+        .await
+        .expect("forensic bundle");
+    assert_eq!(bundle_resp.status(), StatusCode::OK);
+    let bundle_json: serde_json::Value = bundle_resp.json().await.expect("bundle json");
+    let summary_md = bundle_json["summary_markdown"]
+        .as_str()
+        .expect("summary md");
+    assert!(summary_md.contains("Pstore 启动遗言摘要"));
+    assert!(summary_md.contains("watchdog timeout"));
+    assert!(!summary_md.contains("diag-user@example.com"));
+
+    let bundle_dir = PathBuf::from(bundle_json["bundle_dir"].as_str().expect("bundle_dir"));
+    assert!(
+        bundle_dir
+            .join("redacted_shareable/pstore_boot_redacted.log")
+            .is_file()
+    );
+    let (outer_v, raw_v) = verify_forensic_bundle(&bundle_dir).expect("verify bundle");
+    assert!(outer_v.ok && raw_v.ok);
+
+    // 6. Unknown device returns 404 across all 3 endpoints.
+    for suffix in [
+        "faultlogs",
+        "faultlogs/cppcrash-a-1-20261213180000",
+        "pstore",
+    ] {
+        let nf = client
+            .get(format!("{base}/api/v1/devices/NO-SUCH-DEV/{suffix}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("not found dev");
+        assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+    }
+
+    daemon.shutdown().await;
+}

@@ -47,6 +47,7 @@ export class BaselineDiffView {
   private readonly unsubscribeLocale: () => void;
 
   private busy = false;
+  private compareSeq = 0;
   private currentDiff: BaselineDiffResponse | null = null;
   private statusState: BaselineStatusState = { kind: 'idle' };
 
@@ -61,15 +62,15 @@ export class BaselineDiffView {
 
     this.baselineInputEl = document.createElement('input');
     this.baselineInputEl.type = 'text';
-    this.baselineInputEl.className = 'input-compact';
+    this.baselineInputEl.className = 'input-compact baseline-build-input';
 
     this.candidateInputEl = document.createElement('input');
     this.candidateInputEl.type = 'text';
-    this.candidateInputEl.className = 'input-compact';
+    this.candidateInputEl.className = 'input-compact baseline-build-input';
 
     this.compareBtn = document.createElement('button');
     this.compareBtn.type = 'button';
-    this.compareBtn.className = 'btn btn-accent';
+    this.compareBtn.className = 'btn btn-secondary';
     this.compareBtn.dataset['action'] = 'compare-baselines';
     this.compareBtn.addEventListener('click', () => {
       void this.triggerCompare();
@@ -141,7 +142,21 @@ export class BaselineDiffView {
     this.renderDiffTable(diff);
   }
 
+  clear(): void {
+    ++this.compareSeq;
+    this.busy = false;
+    this.compareBtn.disabled = false;
+    this.currentDiff = null;
+    this.statusState = { kind: 'idle' };
+    this.overallBadgeEl.className = 'verdict-badge verdict-muted';
+    this.overallBadgeEl.textContent = t('baseline.noDiff');
+    delete this.overallBadgeEl.dataset['verdict'];
+    this.renderStatus();
+    this.renderEmptyRow(t('baseline.emptyHint'));
+  }
+
   dispose(): void {
+    this.clear();
     this.unsubscribeLocale();
   }
 
@@ -243,18 +258,31 @@ export class BaselineDiffView {
 
     const tdDelta = document.createElement('td');
     tdDelta.className = 'num-cell';
+    const verdict = safeVerdict(m.verdict, true);
+    const arrow = m.delta_abs > 0 ? '↑' : m.delta_abs < 0 ? '↓' : '→';
     const sign = m.delta_abs > 0 ? '+' : '';
     const pctText =
       m.delta_pct !== null && Number.isFinite(m.delta_pct)
         ? ` (${m.delta_pct > 0 ? '+' : ''}${m.delta_pct.toFixed(1)}%)`
         : '';
-    tdDelta.textContent = `${sign}${formatNum(m.delta_abs)}${unit}${pctText}`;
+    const deltaPill = document.createElement('span');
+    const deltaTone =
+      verdict === 'REGRESSION'
+        ? 'delta-regression'
+        : verdict === 'WARN'
+          ? 'delta-warn'
+          : verdict === 'INCONCLUSIVE' || m.delta_abs === 0
+            ? 'delta-neutral'
+            : 'delta-improve';
+    deltaPill.className = `delta-pill ${deltaTone}`;
+    deltaPill.textContent = `${arrow} ${sign}${formatNum(m.delta_abs)}${unit}${pctText}`;
+    tdDelta.appendChild(deltaPill);
 
     const tdVerdict = document.createElement('td');
     const badge = document.createElement('span');
-    badge.className = `verdict-badge ${VERDICT_CLASS[safeVerdict(m.verdict, true)]}`;
-    badge.dataset['verdict'] = safeVerdict(m.verdict, true);
-    badge.textContent = t(VERDICT_LABEL_KEY[safeVerdict(m.verdict, true)]);
+    badge.className = `verdict-badge ${VERDICT_CLASS[verdict]}`;
+    badge.dataset['verdict'] = verdict;
+    badge.textContent = t(VERDICT_LABEL_KEY[verdict]);
     tdVerdict.appendChild(badge);
 
     tr.append(tdMetric, tdBase, tdCand, tdDelta, tdVerdict);
@@ -272,22 +300,27 @@ export class BaselineDiffView {
       this.renderStatus();
       return;
     }
+    const seq = ++this.compareSeq;
     this.busy = true;
     this.compareBtn.disabled = true;
     this.statusState = { kind: 'comparing', base, cand };
     this.renderStatus();
     try {
       const diff = await this.options.onCompare(base, cand);
+      if (seq !== this.compareSeq) return;
       this.setDiff(diff);
     } catch (err) {
+      if (seq !== this.compareSeq) return;
       this.statusState = {
         kind: 'failed',
         err: err instanceof Error ? err.message : String(err),
       };
       this.renderStatus();
     } finally {
-      this.busy = false;
-      this.compareBtn.disabled = false;
+      if (seq === this.compareSeq) {
+        this.busy = false;
+        this.compareBtn.disabled = false;
+      }
     }
   }
 }

@@ -129,6 +129,65 @@ describe('dual-mode live-dev-v2 and external held_by_other spectator policy', ()
     await expect(client.getDeviceStatus('dev-1')).rejects.toThrow();
   });
 
+  it('revalidates the original selection after transient disconnects and stops on invalid health', async () => {
+    const sockets: MockWebSocket[] = [];
+    globalThis.WebSocket = class extends MockWebSocket {
+      constructor(url: string) { super(url); sockets.push(this); }
+    } as unknown as typeof WebSocket;
+    window.__UNIODECK_BOOTSTRAP__ = {
+      baseUrl: 'http://127.0.0.1:47333', token: crypto.randomUUID(),
+      callerSessionId: 'fixture:reconnect', role: 'control',
+    };
+    const device = (device_id: string) => ({ device_id, alias: device_id, simulated: true,
+      transport: 'usb', adapter: 'portable', substate: 'HMOS_ONLINE', lease_state: 'STANDALONE_IDLE' });
+    let ids = ['A', 'B'];
+    let mode = 'online';
+    let release!: () => void;
+    const pendingHistory = new Promise<void>(resolve => { release = resolve; });
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/health')) {
+        if (mode === 'offline') throw new TypeError('offline');
+        return Response.json({ ok: mode !== 'invalid', profile: 'live-dev-v2' });
+      }
+      if (url.endsWith('/devices')) return Response.json({ devices: ids.map(device) });
+      const id = url.includes('/A/') ? 'A' : 'B';
+      if (url.endsWith('/status')) return Response.json({device_id:id,device:device(id),live_read:false,simulated:true});
+      if (url.endsWith('/takeover')) return Response.json({ device_id:id,live_read:false,
+        gate_state:'STANDALONE_IDLE',external_lease:{state:'unlocked'} });
+      if (url.includes('/logs')) await pendingHistory;
+      return Response.json({device_id:id,entries:[],count:0});
+    };
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const app = new UnioDeckApp(root);
+    try {
+      await app.start();
+      expect(sockets).toHaveLength(1);
+      release();
+      sockets[0]!.pushJson({type:'auth_ok',gate_state:'STANDALONE_IDLE'});
+      sockets[0]!.close();
+      const refresh = root.querySelector<HTMLButtonElement>('[data-action=refresh]')!;
+      mode = 'offline';
+      refresh.click();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(root.childElementCount).toBe(1);
+      mode = 'online';
+      ids = ['B'];
+      refresh.click();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(sockets).toHaveLength(1);
+      ids = ['B','A'];
+      refresh.click();
+      await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      expect(sockets[1]!.url).toMatch(/\/A$/);
+      mode = 'invalid';
+      refresh.click();
+      await vi.waitFor(() => expect(root.childElementCount).toBe(0));
+      expect(sockets[1]!.closed).toBe(true);
+    } finally { release(); app.dispose(); }
+  });
+
   it('supports live-dev-v2 multi-device switching, live_read=true, and zero-device standby in UnioDeckApp', async () => {
     const token = 'b'.repeat(64);
     const sockets: MockWebSocket[] = [];
