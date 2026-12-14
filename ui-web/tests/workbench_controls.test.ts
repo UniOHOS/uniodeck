@@ -417,9 +417,51 @@ describe('OHOS MultimodalInput keycodes, 1440x3200 stage controls, PCM audio, Sn
 
     (panel.element.querySelector('[data-action="confirm-reboot"]') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(onLifecycleOp).toHaveBeenCalledTimes(3));
-    expect(onLifecycleOp).toHaveBeenLastCalledWith('reboot', { target: 'REBOOTING_WAIT' });
+    expect(onLifecycleOp).toHaveBeenLastCalledWith('reboot', { target: 'REBOOTING_WAIT' }, 'demo');
     expect(confirmBar.hidden).toBe(true);
 
     panel.dispose();
   });
 });
+
+for (const scenario of ['normal', 'target', 'switch', 'return', 'language', 'double', 'close', 'failure']) {
+  it('binds reboot confirmation to its snapshot / ' + scenario, async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const onLifecycleOp = vi.fn(async () => {
+      await pending;
+      if (scenario === 'failure') throw new Error('failed');
+      return { ok: true, substate: 'REBOOTING_WAIT', detail: 'late response' };
+    });
+    const panel = new RegressionLifecyclePanel({ onLifecycleOp });
+    panel.setTarget('A');
+    panel.openLifecycleSheet();
+    const sheet = panel.lifecycleSheetElement;
+    const click = (name: string) => sheet.querySelector<HTMLButtonElement>('[data-action="' + name + '"]')!.click();
+    click('reboot');
+    const select = sheet.querySelector<HTMLSelectElement>('select:disabled')!;
+    expect(select.value).toBe('REBOOTING_WAIT');
+    if (scenario === 'target') { select.value = 'RECOVERY'; select.dispatchEvent(new Event('change')); }
+    if (scenario === 'switch' || scenario === 'return') panel.setTarget('B');
+    if (scenario === 'return') panel.setTarget('A');
+    if (scenario === 'language') {
+      const confirmation = sheet.querySelector('.rl-confirm-text')!;
+      expect(confirmation.textContent).toMatch(/确认继续？$/);
+      setLocale('en');
+      expect(confirmation.textContent).toContain('REBOOTING_WAIT');
+      expect(confirmation.textContent).toMatch(/Continue\?$/);
+    }
+    click('confirm-reboot');
+    if (scenario === 'double') click('confirm-reboot');
+    if (scenario === 'close') panel.closeLifecycleSheet();
+    finish(); await pending; await Promise.resolve();
+    if (scenario === 'failure') click('confirm-reboot');
+    if (['switch', 'return', 'target'].includes(scenario)) expect(onLifecycleOp).not.toHaveBeenCalled();
+    else {
+      expect(onLifecycleOp).toHaveBeenCalledTimes(1);
+      expect(onLifecycleOp).toHaveBeenCalledWith('reboot', { target: 'REBOOTING_WAIT' }, 'A');
+    }
+    if (scenario === 'close') expect(sheet.textContent).not.toContain('late response');
+    panel.dispose(); setLocale('zh-CN');
+  });
+}

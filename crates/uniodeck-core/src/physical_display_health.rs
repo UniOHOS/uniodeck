@@ -317,6 +317,10 @@ impl PhysicalDisplayHealthMonitor {
         _level: LogLevel,
         line: &str,
     ) -> bool {
+        // Historical last-boot Pstore (`ramoops`) logs must never trigger live display stalls.
+        if source == LogSource::Pstore {
+            return false;
+        }
         self.last_observed_wall_ms = self.last_observed_wall_ms.max(wall_ms);
         if source == LogSource::Kmsg {
             self.observed_kmsg_source = true;
@@ -1009,5 +1013,28 @@ mod tests {
             PhysicalDisplaySuspectedLayer::RenderServicePhysical
         );
         assert_eq!(snap_rs.vsync_error_count, 2);
+    }
+
+    #[test]
+    fn historical_pstore_ramoops_lines_never_trigger_live_physical_display_stall() {
+        let t0 = 3_000_000u64;
+        let mut mon = PhysicalDisplayHealthMonitor::default();
+        mon.set_kmsg_pstore_available(true);
+        assert!(!mon.observe_log(
+            t0,
+            LogSource::Pstore,
+            LogLevel::Error,
+            "[console-ramoops-0] [ 412.105001] [DPU-E] need_restart_dpu_display pending during warm reset",
+        ));
+        assert!(!mon.observe_log(
+            t0 + 100,
+            LogSource::Pstore,
+            LogLevel::Error,
+            "[console-ramoops-0] [ 412.106000] [DPU-E] dsi_tmg_te_det_sel_force_update underflow",
+        ));
+        let snap = mon.evaluate_at(t0 + 500);
+        assert_eq!(snap.status, PhysicalDisplayHealthStatus::Healthy);
+        assert!(!snap.stall_detected);
+        assert!(snap.recent_evidence.is_empty());
     }
 }

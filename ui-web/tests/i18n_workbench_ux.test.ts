@@ -474,9 +474,13 @@ describe('i18n (zh-CN default + live toggle), theme switch, transport link prior
       const app = new UnioDeckApp(root);
       await app.start();
 
-      // Verify Chinese tab labels on initial mount.
-      const tabTexts = Array.from(root.querySelectorAll('.tab-btn')).map((el) => el.textContent);
-      expect(tabTexts).toEqual(['实时日志', '60 秒取证', '基线对比', '回归与生命周期']);
+      // Verify Chinese 2.0 sidebar workspace labels & Lab sub-tabs on initial mount.
+      const wsTexts = Array.from(root.querySelectorAll('[data-workspace] .sidebar-nav-label')).map(
+        (el) => el.textContent,
+      );
+      expect(wsTexts).toEqual(['实时镜像', '日志与崩溃', '取证归档', '基线与回归']);
+      const labTabTexts = Array.from(root.querySelectorAll('.tab-btn')).map((el) => el.textContent);
+      expect(labTabTexts).toEqual(['基线对比', '回归测试']);
 
       const ws = MockWs.latest;
       expect(ws).not.toBeNull();
@@ -522,15 +526,14 @@ describe('i18n (zh-CN default + live toggle), theme switch, transport link prior
       expect(root.querySelector('.telemetry-panel')?.textContent).toContain('88%');
       expect(root.querySelector('.telemetry-panel')?.textContent).toContain('60.0 fps');
 
-      // Toggling locale updates inspector tabs too.
+      // Toggling locale updates sidebar workspaces & Lab sub-tabs too.
       (root.querySelector('[data-locale-toggle="true"]') as HTMLButtonElement).click();
-      const enTabTexts = Array.from(root.querySelectorAll('.tab-btn')).map((el) => el.textContent);
-      expect(enTabTexts).toEqual([
-        'Live Logs',
-        '60s Forensic',
-        'Baseline Diff',
-        'Regression & Lifecycle',
-      ]);
+      const enWsTexts = Array.from(root.querySelectorAll('[data-workspace] .sidebar-nav-label')).map(
+        (el) => el.textContent,
+      );
+      expect(enWsTexts).toEqual(['Live Mirror', 'Console & Faults', 'Forensics', 'Lab & Diff']);
+      const enLabTexts = Array.from(root.querySelectorAll('.tab-btn')).map((el) => el.textContent);
+      expect(enLabTexts).toEqual(['Baseline Diff', 'Regression']);
 
       app.dispose();
     } finally {

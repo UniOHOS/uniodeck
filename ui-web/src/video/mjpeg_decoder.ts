@@ -26,7 +26,9 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
   private readonly canvas: HTMLCanvasElement;
   private readonly hooks: VideoDecoderHooks;
   private decoding = false;
-  private pendingQueue: Array<{ payload: Uint8Array; ptsUs: bigint }> = [];
+  private decodeEpoch = 0;
+  private activeDecodeToken = 0;
+  private pendingQueue: Array<{ payload: Uint8Array; ptsUs: bigint; epoch: number }> = [];
   private lastEnqueuedPtsUs: bigint | null = null;
   private droppedFrames = 0;
   private disposed = false;
@@ -44,6 +46,7 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
     if (this.disposed || payload.byteLength === 0) {
       return;
     }
+    const epoch = this.decodeEpoch;
     if (this.decoding) {
       const ptsDeltaUs =
         this.lastEnqueuedPtsUs !== null && ptsUs >= this.lastEnqueuedPtsUs
@@ -56,14 +59,16 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
         this.hooks.onFrameDropped?.(1, this.droppedFrames);
       }
       this.lastEnqueuedPtsUs = ptsUs;
-      this.pendingQueue.push({ payload: payload.slice(), ptsUs });
+      this.pendingQueue.push({ payload: payload.slice(), ptsUs, epoch });
       return;
     }
     this.lastEnqueuedPtsUs = ptsUs;
-    void this.decodeSingle(payload.slice(), ptsUs);
+    void this.decodeSingle(payload.slice(), ptsUs, epoch);
   }
 
   clearCanvasToBlack(): void {
+    this.decodeEpoch += 1;
+    this.decoding = false;
     this.pendingQueue = [];
     this.lastEnqueuedPtsUs = null;
     const ctx = this.canvas.getContext('2d');
@@ -75,6 +80,8 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
   }
 
   reset(): void {
+    this.decodeEpoch += 1;
+    this.decoding = false;
     this.pendingQueue = [];
     this.lastEnqueuedPtsUs = null;
     this.droppedFrames = 0;
@@ -82,11 +89,14 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
 
   dispose(): void {
     this.disposed = true;
+    this.decodeEpoch += 1;
+    this.decoding = false;
     this.pendingQueue = [];
     this.lastEnqueuedPtsUs = null;
   }
 
-  private async decodeSingle(payload: Uint8Array, ptsUs: bigint): Promise<void> {
+  private async decodeSingle(payload: Uint8Array, ptsUs: bigint, epoch: number): Promise<void> {
+    const token = ++this.activeDecodeToken;
     this.decoding = true;
     const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
@@ -97,25 +107,29 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
       if (typeof globalThis.createImageBitmap === 'function') {
         const bitmap = await globalThis.createImageBitmap(blob);
         try {
-          if (!this.disposed) {
-            const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs;
-            this.paintBitmap(bitmap.width, bitmap.height, bitmap, ptsUs, elapsedMs);
+          if (!this.disposed && epoch === this.decodeEpoch) {
+            this.paintBitmap(bitmap.width, bitmap.height, bitmap, ptsUs, startMs);
           }
         } finally {
           bitmap.close();
         }
       } else {
-        await this.decodeWithImageElement(blob, mimeType, ptsUs, startMs);
+        await this.decodeWithImageElement(blob, mimeType, ptsUs, startMs, epoch);
       }
     } catch (err) {
-      if (!this.disposed) {
+      if (!this.disposed && epoch === this.decodeEpoch) {
         this.hooks.onError?.(err instanceof Error ? err : new Error(String(err)));
       }
     } finally {
-      this.decoding = false;
-      const next = this.pendingQueue.shift();
-      if (next && !this.disposed) {
-        void this.decodeSingle(next.payload, next.ptsUs);
+      if (token === this.activeDecodeToken) {
+        this.decoding = false;
+        while (this.pendingQueue.length > 0 && !this.disposed) {
+          const next = this.pendingQueue.shift()!;
+          if (next.epoch === this.decodeEpoch) {
+            void this.decodeSingle(next.payload, next.ptsUs, next.epoch);
+            break;
+          }
+        }
       }
     }
   }
@@ -125,6 +139,7 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
     mimeType: SniffedImageMime,
     ptsUs: bigint,
     startMs: number,
+    epoch: number,
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (typeof URL.createObjectURL !== 'function') {
@@ -135,9 +150,8 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
       const img = new Image();
       img.onload = () => {
         try {
-          if (!this.disposed) {
-            const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs;
-            this.paintBitmap(img.naturalWidth || img.width, img.naturalHeight || img.height, img, ptsUs, elapsedMs);
+          if (!this.disposed && epoch === this.decodeEpoch) {
+            this.paintBitmap(img.naturalWidth || img.width, img.naturalHeight || img.height, img, ptsUs, startMs);
           }
           resolve();
         } finally {
@@ -146,6 +160,10 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
+        if (epoch !== this.decodeEpoch || this.disposed) {
+          resolve();
+          return;
+        }
         reject(new Error(`Failed to decode ${mimeType} frame`));
       };
       img.src = url;
@@ -157,7 +175,7 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
     height: number,
     source: CanvasImageSource,
     ptsUs: bigint,
-    decodeRenderMs?: number,
+    startMs: number,
   ): void {
     if (width > 0 && height > 0 && (this.canvas.width !== width || this.canvas.height !== height)) {
       this.canvas.width = width;
@@ -167,13 +185,10 @@ export class MjpegVideoDecoder implements VideoFrameDecoder {
     if (ctx) {
       ctx.drawImage(source, 0, 0, this.canvas.width, this.canvas.height);
     }
-    const cleanDecodeMs =
-      decodeRenderMs !== undefined && Number.isFinite(decodeRenderMs) && decodeRenderMs >= 0
-        ? Math.round(decodeRenderMs * 100) / 100
-        : undefined;
+    const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs;
     this.hooks.onFrameRendered?.(width, height, ptsUs);
-    if (cleanDecodeMs !== undefined) {
-      this.hooks.onFrameTiming?.(cleanDecodeMs);
+    if (ctx && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
+      this.hooks.onFrameTiming?.(Math.round(elapsedMs * 100) / 100);
     }
   }
 }

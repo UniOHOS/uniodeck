@@ -403,6 +403,12 @@ pub trait DeviceAdapter: Send + Sync {
         None
     }
 
+    /// Optional default reverse read-only audio tap Unix domain socket path exposed by a
+    /// privileged system media sidecar (passed to `uniodeck-agent --audio-tap-sock`).
+    fn default_audio_tap_sock(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Probes the current lifecycle substate of a device handled by this adapter.
     async fn probe_substate(&self, identity: &DeviceIdentity) -> AdapterResult<DeviceSubstate>;
 

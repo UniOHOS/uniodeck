@@ -10,25 +10,30 @@ use std::time::{Duration, Instant};
 use blake2::{Blake2b512, Digest};
 use bytes::Bytes;
 use parking_lot::Mutex;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use uniodeck_core::LeaseGateState;
 use uniodeck_proto::{
     ChannelId, DeviceSubstate, FrameFlags, LogEntry, LogSource, MuxFrame, VideoCodec,
 };
+use uniodeck_transport::sentinel_shell::validate_hdc_serial;
 
 use crate::device_manager::{
-    BroadcastVideoFormat, DeviceManager, ManagedDevice, ensure_dir_0700, ingest_deduped_live_logs,
+    BroadcastVideoFormat, DaemonProfile, DeviceManager, ManagedDevice, ensure_dir_0700,
     now_epoch_ms,
 };
-use crate::live_collector::{collect_live_logs, parse_image_dimensions, run_host_cmd_timeout};
+use crate::live_collector::{
+    classify_ohos_source_and_level, parse_image_dimensions, run_host_cmd_timeout,
+};
 
 const RING_ENCODE_MIN_INTERVAL_MS: u64 = 1_000; // <= 1 fps into 60s H.264 forensic ring (low host CPU)
 const FALLBACK_2A_BURST_WINDOW_MS: u64 = 3_000;
 const FALLBACK_2A_BURST_INTERVAL: Duration = Duration::from_millis(80);
 const FALLBACK_2A_IDLE_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_STILL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FALLBACK_LOG_LINE_BYTES: usize = 16 * 1024;
+const FALLBACK_LOG_BACKOFF_MS: [u64; 3] = [500, 2_000, 5_000];
 
 /// Job pushed to the non-blocking background H.264 ring encoder so live canvas never stalls.
 pub struct RingEncodeJob {
@@ -51,6 +56,7 @@ pub struct DeviceStreamHub {
     last_ring_encode_ms: AtomicU64,
     last_hash: Mutex<Option<[u8; 32]>>,
     ring_tx: mpsc::Sender<RingEncodeJob>,
+    state_tx: watch::Sender<u64>,
 }
 
 impl DeviceStreamHub {
@@ -78,11 +84,17 @@ impl DeviceStreamHub {
                 {
                     let mut recorder = dev.media_recorder.lock();
                     recorder.set_explicit_user_opt_in(true);
-                    let _ = recorder.ingest_mux_frame(VideoCodec::H264Annexb, &frame, None);
+                    let _ = recorder.ingest_at(
+                        VideoCodec::H264Annexb,
+                        &frame,
+                        None,
+                        uniodeck_proto::ingest_now_us(),
+                    );
                 }
             }
         });
 
+        let (state_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             active_viewers: AtomicUsize::new(0),
             secondary_viewers: AtomicUsize::new(0),
@@ -97,12 +109,18 @@ impl DeviceStreamHub {
             last_ring_encode_ms: AtomicU64::new(0),
             last_hash: Mutex::new(None),
             ring_tx,
+            state_tx,
         })
     }
 
     #[must_use]
     pub fn active_viewers(&self) -> usize {
         self.active_viewers.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn audio_viewers(&self) -> usize {
+        self.audio_viewers.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -168,18 +186,32 @@ impl DeviceStreamHub {
         self.force_refresh.store(true, Ordering::Relaxed);
     }
 
+    pub fn notify_state_changed(&self) {
+        self.state_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    #[must_use]
+    pub fn subscribe_state_changes(&self) -> watch::Receiver<u64> {
+        self.state_tx.subscribe()
+    }
+
     pub fn add_viewer(&self) -> usize {
         self.force_refresh.store(true, Ordering::Relaxed);
-        self.active_viewers.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.active_viewers.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_state_changed();
+        next
     }
 
     pub fn remove_viewer(&self) -> usize {
-        self.active_viewers
+        let rem = self
+            .active_viewers
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 Some(n.saturating_sub(1))
             })
             .unwrap_or(0)
-            .saturating_sub(1)
+            .saturating_sub(1);
+        self.notify_state_changed();
+        rem
     }
 
     pub fn set_secondary_delta(&self, enable: bool) {
@@ -381,6 +413,16 @@ impl ViewerSubscriptionGuard {
     #[must_use]
     pub const fn human_preview_enabled(&self) -> bool {
         self.is_human && self.human_preview_subscribed
+    }
+
+    #[must_use]
+    pub const fn audio_subscribed(&self) -> bool {
+        self.audio_subscribed
+    }
+
+    #[must_use]
+    pub const fn secondary_subscribed(&self) -> bool {
+        self.secondary_subscribed
     }
 
     pub fn update_subscriptions(
@@ -695,7 +737,12 @@ pub fn ingest_live_video_frame(
                 .clone()
                 .unwrap_or_else(|| "source_privacy_blank".to_owned());
             let mut recorder = dev.media_recorder.lock();
-            let _ = recorder.ingest_mux_frame(VideoCodec::H264Annexb, &frame, Some(&reason));
+            let _ = recorder.ingest_at(
+                VideoCodec::H264Annexb,
+                &frame,
+                Some(&reason),
+                uniodeck_proto::ingest_now_us(),
+            );
         }
         if let Ok(encoded) = frame.encode() {
             dev.broadcast_mux_frame(Bytes::from(encoded));
@@ -737,7 +784,12 @@ pub fn ingest_live_video_frame(
                     .clone()
                     .unwrap_or_else(|| "source_privacy_blank".to_owned());
                 let mut recorder = dev.media_recorder.lock();
-                let _ = recorder.ingest_mux_frame(VideoCodec::H264Annexb, &blank, Some(&reason));
+                let _ = recorder.ingest_at(
+                    VideoCodec::H264Annexb,
+                    &blank,
+                    Some(&reason),
+                    uniodeck_proto::ingest_now_us(),
+                );
             }
         }
 
@@ -836,10 +888,401 @@ pub fn ingest_live_video_frame(
     if display_id == 0 && !frame.payload.is_empty() {
         let mut recorder = dev.media_recorder.lock();
         recorder.set_explicit_user_opt_in(true);
-        let _ = recorder.ingest_mux_frame(VideoCodec::H264Annexb, &frame, None);
+        let _ = recorder.ingest_at(
+            VideoCodec::H264Annexb,
+            &frame,
+            None,
+            uniodeck_proto::ingest_now_us(),
+        );
     }
 
     broadcast_h264_dual_stream(dev, display_id, frame, false);
+}
+
+/// Command specification for one non-blocking fallback streaming log child process.
+#[derive(Debug, Clone)]
+pub(crate) struct FallbackLogStreamSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub default_source: LogSource,
+}
+
+#[cfg(unix)]
+struct StreamChildGroupGuard {
+    pgid: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl StreamChildGroupGuard {
+    const fn new(pgid: Option<libc::pid_t>) -> Self {
+        Self { pgid }
+    }
+
+    fn kill_group(&mut self) {
+        if let Some(pgid) = self.pgid.take()
+            && pgid > 0
+        {
+            // SAFETY: `pgid` was isolated via `setpgid(0, 0)` in our spawned child before exec.
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StreamChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+/// On-demand host-side streaming log subprocess group (`hdc -t <serial> shell hilog` +
+/// `hdc -t <serial> shell hilog -t kmsg`). Spawned strictly when
+/// `viewers > 0 && is_online_phys && !agent_connected`, and cleanly terminated immediately on
+/// `viewers == 0`, `agent_connected`, or drop (0 viewers => 0 child processes => 0 CPU).
+pub(crate) struct FallbackLogStreams {
+    stop_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl FallbackLogStreams {
+    /// Starts streaming `hdc -t <serial> shell hilog` and `hdc -t <serial> shell hilog -t kmsg`.
+    pub(crate) fn start_hdc(hdc_bin: &str, serial: &str, dev: Arc<ManagedDevice>) -> Option<Self> {
+        if hdc_bin.is_empty()
+            || hdc_bin.starts_with('-')
+            || hdc_bin.chars().any(char::is_control)
+            || validate_hdc_serial(serial).is_err()
+        {
+            return None;
+        }
+        let specs = vec![
+            FallbackLogStreamSpec {
+                program: hdc_bin.to_owned(),
+                args: vec![
+                    "-t".to_owned(),
+                    serial.to_owned(),
+                    "shell".to_owned(),
+                    "hilog".to_owned(),
+                ],
+                default_source: LogSource::Hilog,
+            },
+            FallbackLogStreamSpec {
+                program: hdc_bin.to_owned(),
+                args: vec![
+                    "-t".to_owned(),
+                    serial.to_owned(),
+                    "shell".to_owned(),
+                    "hilog".to_owned(),
+                    "-t".to_owned(),
+                    "kmsg".to_owned(),
+                ],
+                default_source: LogSource::Kmsg,
+            },
+        ];
+        Some(Self::start_specs(specs, dev))
+    }
+
+    /// Starts streaming tasks for arbitrary command specifications (also used by offline unit tests).
+    pub(crate) fn start_specs(specs: Vec<FallbackLogStreamSpec>, dev: Arc<ManagedDevice>) -> Self {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut tasks = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let task_dev = Arc::clone(&dev);
+            let task_stop = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                run_streaming_log_child_loop(spec, task_dev, task_stop).await;
+            }));
+        }
+        Self { stop_tx, tasks }
+    }
+
+    /// Signals immediate shutdown and awaits clean child termination/reaping.
+    pub(crate) async fn stop(mut self) {
+        let _ = self.stop_tx.send(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while let Some(handle) = self.tasks.last_mut() {
+            if tokio::time::timeout_at(deadline, &mut *handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+            self.tasks.pop();
+        }
+    }
+}
+
+impl Drop for FallbackLogStreams {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        for handle in self.tasks.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let space = max_bytes.saturating_sub(buf.len());
+            let take = pos.min(space);
+            if take > 0 {
+                buf.extend_from_slice(&available[..take]);
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let space = max_bytes.saturating_sub(buf.len());
+        let take = available.len().min(space);
+        if take > 0 {
+            buf.extend_from_slice(&available[..take]);
+        }
+        let avail_len = available.len();
+        reader.consume(avail_len);
+    }
+    while matches!(buf.last(), Some(b'\r' | b'\0')) {
+        buf.pop();
+    }
+    if let Err(err) = std::str::from_utf8(buf) {
+        buf.truncate(err.valid_up_to());
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+async fn run_streaming_log_child_loop(
+    spec: FallbackLogStreamSpec,
+    dev: Arc<ManagedDevice>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut backoff_idx = 0usize;
+    let mut line_buf = Vec::with_capacity(512);
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        let started_at = Instant::now();
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        {
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates child + descendants.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        let Ok(mut child) = cmd.spawn() else {
+            let wait_ms =
+                FALLBACK_LOG_BACKOFF_MS[backoff_idx.min(FALLBACK_LOG_BACKOFF_MS.len() - 1)];
+            backoff_idx = (backoff_idx + 1).min(FALLBACK_LOG_BACKOFF_MS.len() - 1);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                _ = stop_rx.changed() => break,
+            }
+            continue;
+        };
+
+        #[cfg(unix)]
+        let mut pg_guard = StreamChildGroupGuard::new(
+            child
+                .id()
+                .and_then(|id| libc::pid_t::try_from(id).ok())
+                .filter(|&pid| pid > 0),
+        );
+
+        let Some(stdout) = child.stdout.take() else {
+            #[cfg(unix)]
+            pg_guard.kill_group();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            break;
+        };
+
+        let mut reader = BufReader::new(stdout);
+        let mut stopped = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        stopped = true;
+                        break;
+                    }
+                }
+                line_res = read_bounded_line(&mut reader, &mut line_buf, MAX_FALLBACK_LOG_LINE_BYTES) => {
+                    match line_res {
+                        Ok(Some(raw_line)) => {
+                            let trimmed = raw_line.trim_end();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let (src, level) = classify_ohos_source_and_level(spec.default_source, trimmed);
+                            if src == LogSource::Kmsg {
+                                dev.sync_kmsg_capability(true);
+                            }
+                            let wall_ms = now_epoch_ms();
+                            let pts_us = dev.next_monotonic_log_pts_us(wall_ms);
+                            let line_owned = trimmed.to_owned();
+
+                            let payload = LogEntry {
+                                source: src,
+                                level,
+                                wall_ts_ms: wall_ms,
+                                line: line_owned,
+                            };
+                            if let Ok(raw) = payload.encode()
+                                && let Ok(lf) = MuxFrame::new(
+                                    ChannelId::Logs,
+                                    FrameFlags::NONE,
+                                    pts_us,
+                                    raw,
+                                )
+                                && let Ok(encoded) = lf.encode()
+                            {
+                                dev.ingest_log(pts_us,payload,"host_mono",Some(Bytes::from(encoded)));
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        if stopped || *stop_rx.borrow() {
+            #[cfg(unix)]
+            pg_guard.kill_group();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            break;
+        }
+
+        #[cfg(unix)]
+        pg_guard.kill_group();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        #[cfg(unix)]
+        pg_guard.disarm();
+
+        if started_at.elapsed() >= Duration::from_secs(10) {
+            backoff_idx = 0;
+        }
+        let wait_ms = FALLBACK_LOG_BACKOFF_MS[backoff_idx.min(FALLBACK_LOG_BACKOFF_MS.len() - 1)];
+        backoff_idx = (backoff_idx + 1).min(FALLBACK_LOG_BACKOFF_MS.len() - 1);
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+            _ = stop_rx.changed() => break,
+        }
+    }
+}
+
+/// Event-driven coordinator managing on-demand fallback streaming log child processes
+/// independently of slow Tier 2A captures: starts immediately on `viewers > 0 && is_online_phys
+/// && !agent_connected`, and terminates immediately on `viewers == 0`, `agent_connected`,
+/// offline detach, or daemon shutdown (0 viewers => 0 child processes => 0 CPU).
+fn spawn_fallback_log_supervisor(
+    hdc_bin: String,
+    dev: Arc<ManagedDevice>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut state_rx = dev.stream_hub.subscribe_state_changes();
+        let mut fallback_log_streams: Option<FallbackLogStreams> = None;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let viewers = dev.stream_hub.active_viewers();
+            let is_online_phys =
+                !dev.is_simulated() && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline;
+            let agent_connected = dev.is_agent_connected();
+            let want_fallback_logs = viewers > 0 && is_online_phys && !agent_connected;
+
+            if want_fallback_logs {
+                if fallback_log_streams.is_none() {
+                    fallback_log_streams = FallbackLogStreams::start_hdc(
+                        &hdc_bin,
+                        &dev.identity.serial,
+                        Arc::clone(&dev),
+                    );
+                }
+            } else if let Some(streams) = fallback_log_streams.take() {
+                streams.stop().await;
+            }
+
+            tokio::select! {
+                _ = state_rx.changed() => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+        if let Some(streams) = fallback_log_streams.take() {
+            streams.stop().await;
+        }
+    });
+}
+
+/// Re-checks device online status, viewer presence, and agent connection epoch after an async
+/// fallback capture finishes so stale Tier 2A frames/telemetry are NEVER broadcast once
+/// `uniodeck-agent` recovers or changes connection generation mid-capture.
+fn fallback_capture_still_valid(
+    dev: &ManagedDevice,
+    capture_epoch: (u64, u64),
+    require_secondary: bool,
+) -> bool {
+    if dev.is_simulated()
+        || dev.lifecycle.state() != DeviceSubstate::SubstateHmosOnline
+        || dev.stream_hub.active_viewers() == 0
+        || dev.is_agent_connected()
+        || dev.agent_connection_epoch() != capture_epoch
+    {
+        return false;
+    }
+    if require_secondary {
+        let (_, want_sec, _) = dev.stream_hub.requirements();
+        if !want_sec || dev.privacy_state.read().blanked {
+            return false;
+        }
+    }
+    true
 }
 
 /// Spawns the per-device on-demand live streaming, telemetry/log push, and human-takeover window
@@ -849,14 +1292,20 @@ pub fn spawn_device_live_worker(
     dev: Arc<ManagedDevice>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    if !dev.is_simulated() {
+    if !dev.is_simulated() && manager.runtime_mode() != DaemonProfile::LiveDev {
         return;
     }
+    if !dev.is_simulated() {
+        spawn_fallback_log_supervisor(
+            manager.hdc_bin().to_owned(),
+            Arc::clone(&dev),
+            shutdown_rx.clone(),
+        );
+    }
     tokio::spawn(async move {
+        let mut state_rx = dev.stream_hub.subscribe_state_changes();
         let mut last_tel_push = Instant::now() - Duration::from_secs(10);
-        let mut last_log_push = Instant::now() - Duration::from_secs(10);
         let mut last_win_poll = Instant::now() - Duration::from_secs(10);
-        let mut last_log_seq: u64 = 0;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -868,9 +1317,11 @@ pub fn spawn_device_live_worker(
             let is_human_owned = gate.state() == LeaseGateState::HumanOwned;
             let is_online_phys =
                 !dev.is_simulated() && dev.lifecycle.state() == DeviceSubstate::SubstateHmosOnline;
+            let agent_connected = dev.is_agent_connected();
 
             if viewers == 0 && !is_human_owned {
                 tokio::select! {
+                    _ = state_rx.changed() => {}
                     _ = tokio::time::sleep(Duration::from_millis(300)) => {}
                     _ = shutdown_rx.changed() => break,
                 }
@@ -889,19 +1340,19 @@ pub fn spawn_device_live_worker(
                 }
             }
 
-            let agent_connected = dev.is_agent_connected();
-
             // 2. Fallback live telemetry push over WS when viewers > 0 and agent isn't streaming it.
             if viewers > 0
                 && is_online_phys
                 && !agent_connected
                 && last_tel_push.elapsed() >= Duration::from_secs(2)
             {
+                let tel_epoch = dev.agent_connection_epoch();
                 last_tel_push = Instant::now();
                 if manager
                     .refresh_live_telemetry(&dev.identity.device_id, true)
                     .await
                     .is_ok()
+                    && fallback_capture_still_valid(&dev, tel_epoch, false)
                 {
                     let (snap, pts_us) = *dev.telemetry.read();
                     if let Ok(snap_bytes) = snap.encode()
@@ -918,59 +1369,29 @@ pub fn spawn_device_live_worker(
                 }
             }
 
-            // 3. Fallback live logs push over WS when viewers > 0 and agent isn't streaming them.
-            if viewers > 0
-                && is_online_phys
-                && !agent_connected
-                && last_log_push.elapsed() >= Duration::from_millis(1500)
-            {
-                last_log_push = Instant::now();
-                if let Ok(lines) = collect_live_logs(
-                    &dev.shell_executor,
-                    &[LogSource::Hilog, LogSource::Kmsg, LogSource::Avc],
-                    60,
-                )
-                .await
-                {
-                    ingest_deduped_live_logs(&dev, lines);
-                    let recent = dev.logs.snapshot_pts_range(None, None);
-                    let prev_log_seq = last_log_seq;
-                    for entry in recent.into_iter().filter(|e| e.seq > prev_log_seq).take(30) {
-                        last_log_seq = last_log_seq.max(entry.seq);
-                        let payload = LogEntry {
-                            source: entry.source,
-                            level: entry.level,
-                            wall_ts_ms: entry.wall_ts_ms,
-                            line: entry.line,
-                        };
-                        if let Ok(raw) = payload.encode()
-                            && let Ok(lf) =
-                                MuxFrame::new(ChannelId::Logs, FrameFlags::NONE, entry.pts_us, raw)
-                            && let Ok(encoded) = lf.encode()
-                        {
-                            dev.broadcast_mux_frame(Bytes::from(encoded));
-                        }
-                    }
-                }
-            }
-
-            // 4. Fallback Tier 2A on-demand live screen capture when viewers > 0 and agent isn't
+            // 3. Fallback Tier 2A on-demand live screen capture when viewers > 0 and agent isn't
             //    connected yet (guarantees instant live canvas even without ARM64 agent!).
             if viewers > 0 && is_online_phys && !agent_connected {
+                let capture_epoch = dev.agent_connection_epoch();
                 let pts_us = now_epoch_ms().saturating_mul(1000);
                 let is_blanked = dev.privacy_state.read().blanked;
                 let allow_human_preview = dev.stream_hub.allow_human_lockscreen_preview();
                 if is_blanked && !allow_human_preview {
-                    if let Ok(blank) = MuxFrame::new(
-                        ChannelId::VideoPrimary,
-                        FrameFlags::PRIVACY_BLANK,
-                        pts_us,
-                        Vec::new(),
-                    ) {
+                    if fallback_capture_still_valid(&dev, capture_epoch, false)
+                        && let Ok(blank) = MuxFrame::new(
+                            ChannelId::VideoPrimary,
+                            FrameFlags::PRIVACY_BLANK,
+                            pts_us,
+                            Vec::new(),
+                        )
+                    {
                         ingest_live_video_frame(&dev, 0, blank, true);
                     }
                 } else {
                     if let Some(img_bytes) = capture_2a_stream_frame(&manager, &dev, 0).await
+                        && fallback_capture_still_valid(&dev, capture_epoch, false)
+                        && (!dev.privacy_state.read().blanked
+                            || dev.stream_hub.allow_human_lockscreen_preview())
                         && dev.stream_hub.dedup_still_frame(&img_bytes)
                         && let Ok(vf) = MuxFrame::new(
                             ChannelId::VideoPrimary,
@@ -981,10 +1402,9 @@ pub fn spawn_device_live_worker(
                     {
                         ingest_live_video_frame(&dev, 0, vf, true);
                     }
-                    let (_, want_sec, _) = dev.stream_hub.requirements();
-                    if want_sec
-                        && !is_blanked
+                    if fallback_capture_still_valid(&dev, capture_epoch, true)
                         && let Some(sec_bytes) = capture_2a_stream_frame(&manager, &dev, 1).await
+                        && fallback_capture_still_valid(&dev, capture_epoch, true)
                         && let Ok(vf) = MuxFrame::new(
                             ChannelId::VideoSecondary,
                             FrameFlags::KEYFRAME,
@@ -1009,6 +1429,7 @@ pub fn spawn_device_live_worker(
             };
 
             tokio::select! {
+                _ = state_rx.changed() => {}
                 _ = tokio::time::sleep(sleep_dur) => {}
                 _ = shutdown_rx.changed() => break,
             }
@@ -1247,5 +1668,674 @@ Focus window: 42
                 "expected Annex-B start code"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_aborts_every_remaining_task() {
+        let (stop_tx, _) = watch::channel(false);
+        let pin = Arc::new(());
+        let tasks = (0..2)
+            .map(|_| {
+                let guard = Arc::clone(&pin);
+                tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(guard);
+                })
+            })
+            .collect();
+        let streams = FallbackLogStreams { stop_tx, tasks };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), streams.stop())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&pin) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_log_streams_ingest_classify_broadcast_and_cleanly_terminate_children() {
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".build_tmp")
+            .join("test-live-streamer");
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let state_dir = tempfile::Builder::new()
+            .prefix("fallback_logs_")
+            .tempdir_in(&tmp_base)
+            .unwrap();
+
+        let tokens = uniodeck_core::TokenConfig::new("h".repeat(64), "a".repeat(64));
+        let mgr = DeviceManager::new(
+            state_dir.path().to_path_buf(),
+            tokens,
+            None,
+            uniodeck_core::LeaseGateConfig::default(),
+        )
+        .unwrap();
+        let dev = mgr
+            .register_simulated_device(uniodeck_adapters::DeviceIdentity {
+                device_id: "SIM-LOGSTREAM-1".to_owned(),
+                serial: "SIM-LOGSTREAM-1".to_owned(),
+                product: Some("generic".to_owned()),
+                alias: Some("LogStreamSim".to_owned()),
+                ..uniodeck_adapters::DeviceIdentity::default()
+            })
+            .await
+            .unwrap();
+        let mut ws_rx = dev.log_tx.subscribe();
+
+        let pid_file = state_dir.path().join("child.pid");
+        let pid_file_str = pid_file.display().to_string();
+        let specs = vec![
+            FallbackLogStreamSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "echo $$ > '{pid_file_str}'; \
+                         printf '12-13 18:01:22.100  2420  3554 W C05320/CamPipe: stream_hilog_ok\\n'; \
+                         sleep 30"
+                    ),
+                ],
+                default_source: LogSource::Hilog,
+            },
+            FallbackLogStreamSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "printf '08-05 14:22:01.107 0 0 I C02510/kmsg: [DPU-E] underflow\\n'; \
+                     printf '08-05 14:22:01.108 0 0 I C02510/kmsg: audit: avc: denied { read } for pid=4321\\n'; \
+                     sleep 30"
+                        .to_owned(),
+                ],
+                default_source: LogSource::Kmsg,
+            },
+        ];
+
+        let streams = FallbackLogStreams::start_specs(specs, Arc::clone(&dev));
+
+        // Wait up to 3s for all 3 streamed lines to appear in LogAggregator.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut found_all = false;
+        while Instant::now() < deadline {
+            let res = dev.logs.query(&uniodeck_core::LogQuery::default()).unwrap();
+            let has_hilog = res.entries.iter().any(|e| {
+                e.source == LogSource::Hilog
+                    && e.tag.as_deref() == Some("CamPipe")
+                    && e.pid == Some(2420)
+            });
+            let has_kmsg_err = res.entries.iter().any(|e| {
+                e.source == LogSource::Kmsg
+                    && e.level == uniodeck_proto::LogLevel::Error
+                    && e.line.contains("[DPU-E]")
+            });
+            let has_avc_warn = res.entries.iter().any(|e| {
+                e.source == LogSource::Avc
+                    && e.level == uniodeck_proto::LogLevel::Warn
+                    && e.line.contains("avc: denied")
+            });
+            if has_hilog && has_kmsg_err && has_avc_warn {
+                found_all = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            found_all,
+            "expected streamed hilog, kmsg error, and avc warn entries"
+        );
+
+        // Verify at least one ChannelId::Logs binary frame was broadcast over WS.
+        let mut saw_log_mux = false;
+        while let Ok((bytes, json)) = ws_rx.try_recv() {
+            assert!(json.contains("event_seq"));
+            if let Ok(frame) = MuxFrame::decode(&bytes)
+                && frame.header.channel == ChannelId::Logs
+            {
+                saw_log_mux = true;
+                break;
+            }
+        }
+        assert!(
+            saw_log_mux,
+            "expected ChannelId::Logs frame over WS broadcast"
+        );
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert!(child_pid > 0, "expected recorded streaming child PID");
+
+        // Stop streams cleanly and verify the streaming child process is terminated (zero leaks).
+        streams.stop().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        #[cfg(unix)]
+        {
+            // SAFETY: signal 0 checks process existence without modifying anything.
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            assert!(
+                !alive,
+                "streaming child pid {child_pid} must be terminated after stop()"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_truncates_utf8_cleanly_without_replacement_char() {
+        // 18 ASCII + 3-byte Chinese '中' (cut at max_bytes=20) + overflow
+        let payload = b"0123456789abcdefAB\xE4\xB8\xADOVERFLOW\r\nnext_line\n";
+        let mut reader = tokio::io::BufReader::new(&payload[..]);
+        let mut buf = Vec::new();
+        let line1 = read_bounded_line(&mut reader, &mut buf, 20)
+            .await
+            .expect("read line1")
+            .expect("some line1");
+        assert_eq!(line1, "0123456789abcdefAB");
+        assert!(!line1.contains('\u{FFFD}'));
+        let line2 = read_bounded_line(&mut reader, &mut buf, 20)
+            .await
+            .expect("read line2")
+            .expect("some line2");
+        assert_eq!(line2, "next_line");
+    }
+
+    #[tokio::test]
+    async fn fallback_log_streams_preserve_concurrent_identical_lines_without_pts_collision() {
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".build_tmp")
+            .join("test-live-streamer");
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let state_dir = tempfile::Builder::new()
+            .prefix("fallback_pts_race_")
+            .tempdir_in(&tmp_base)
+            .unwrap();
+
+        let tokens = uniodeck_core::TokenConfig::new("h".repeat(64), "a".repeat(64));
+        let mgr = DeviceManager::new(
+            state_dir.path().to_path_buf(),
+            tokens,
+            None,
+            uniodeck_core::LeaseGateConfig::default(),
+        )
+        .unwrap();
+        let dev = mgr
+            .register_simulated_device(uniodeck_adapters::DeviceIdentity {
+                device_id: "SIM-LOG-PTS".to_owned(),
+                serial: "SIM-LOG-PTS".to_owned(),
+                product: Some("generic".to_owned()),
+                ..uniodeck_adapters::DeviceIdentity::default()
+            })
+            .await
+            .unwrap();
+
+        // Two concurrent streams emitting 100 identical lines each (200 total) must suffer ZERO
+        // pts_us collisions and ZERO false deduplication drops.
+        let script = "i=0; while [ $i -lt 100 ]; do printf 'same_burst_line_token\\n'; i=$((i+1)); done; sleep 30";
+        let specs = vec![
+            FallbackLogStreamSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned()],
+                default_source: LogSource::Hilog,
+            },
+            FallbackLogStreamSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned()],
+                default_source: LogSource::Hilog,
+            },
+        ];
+
+        let streams = FallbackLogStreams::start_specs(specs, Arc::clone(&dev));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut matched = 0usize;
+        while Instant::now() < deadline {
+            let res = dev
+                .logs
+                .query(&uniodeck_core::LogQuery {
+                    keyword: Some("same_burst_line_token".to_owned()),
+                    max_inline_bytes: Some(256 * 1024),
+                    ..uniodeck_core::LogQuery::default()
+                })
+                .unwrap();
+            matched = res.total_matched;
+            if matched >= 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        streams.stop().await;
+        assert_eq!(
+            matched, 200,
+            "all 200 concurrent identical lines must get unique monotonic pts_us"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_log_supervisor_starts_and_immediately_stops_on_viewer_zero() {
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".build_tmp")
+            .join("test-live-streamer");
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let state_dir = tempfile::Builder::new()
+            .prefix("fallback_sup_")
+            .tempdir_in(&tmp_base)
+            .unwrap();
+
+        let pid_file = state_dir.path().join("sup_hdc.pid");
+        let fake_hdc = state_dir.path().join("fake_hdc.sh");
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&fake_hdc)
+                .unwrap();
+            writeln!(
+                f,
+                "#!/bin/sh\necho $$ >> '{}'\nprintf '12-13 18:01:22.100 2420 3554 W C05320/SupTest: sup_alive\\n'\nsleep 30",
+                pid_file.display()
+            )
+            .unwrap();
+        }
+
+        let tokens = uniodeck_core::TokenConfig::new("h".repeat(64), "a".repeat(64));
+        let mut mgr = DeviceManager::new_live_dev(
+            state_dir.path().to_path_buf(),
+            tokens,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+            uniodeck_core::LeaseGateConfig::default(),
+            None,
+        )
+        .unwrap();
+        mgr.set_tool_bins_for_test(fake_hdc.to_str().unwrap(), "/nonexistent-fastboot-for-test");
+        let dev = mgr
+            .register_device(uniodeck_adapters::DeviceIdentity {
+                device_id: "MOCKSUP01".to_owned(),
+                serial: "MOCKSUP01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..uniodeck_adapters::DeviceIdentity::default()
+            })
+            .await
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        spawn_fallback_log_supervisor(
+            fake_hdc.display().to_string(),
+            Arc::clone(&dev),
+            shutdown_rx,
+        );
+
+        // With 0 viewers -> 0 child processes must be spawned!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!pid_file.exists(), "0 viewers must spawn 0 child processes");
+
+        // Viewer joins -> fallback streams immediately start and ingest logs.
+        let guard = ViewerSubscriptionGuard::acquire(Arc::clone(&dev), true, false, false, false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_log = false;
+        while Instant::now() < deadline {
+            let res = dev
+                .logs
+                .query(&uniodeck_core::LogQuery {
+                    keyword: Some("sup_alive".to_owned()),
+                    ..uniodeck_core::LogQuery::default()
+                })
+                .unwrap();
+            if res.total_matched >= 1 && pid_file.exists() {
+                saw_log = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_log,
+            "expected fallback supervisor to stream logs on viewer join"
+        );
+
+        let pids: Vec<i32> = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .filter(|&p| p > 0)
+            .collect();
+        assert!(!pids.is_empty());
+
+        // Drop viewer (1 -> 0) -> supervisor MUST wake immediately via watch and kill all children!
+        drop(guard);
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        let mut all_dead = false;
+        while Instant::now() < kill_deadline {
+            #[cfg(unix)]
+            {
+                if pids.iter().all(|&p| unsafe { libc::kill(p, 0) } != 0) {
+                    all_dead = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        assert!(
+            all_dead,
+            "all fallback streaming children {pids:?} must terminate immediately on 0 viewers"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_fallback_live_worker_covers_missing_disconnected_and_reconnected_agent() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".build_tmp")
+            .join("test-live-streamer");
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let state_dir = tempfile::Builder::new()
+            .prefix("phys_live_worker_")
+            .tempdir_in(&tmp_base)
+            .unwrap();
+
+        let seq_file = state_dir.path().join("frame_seq.txt");
+        let base_png_file = state_dir.path().join("base_2x2.png");
+        let minimal_png: [u8; 69] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0xFD, 0xD4, 0x9A, 0x73, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0xC2, 0x00, 0x04, 0x18, 0x00, 0x1E, 0x9C, 0x02,
+            0xFF, 0x7E, 0x06, 0xF1, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        ];
+        std::fs::write(&base_png_file, minimal_png).unwrap();
+        let fake_hdc = state_dir.path().join("fake_hdc_cap.sh");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&fake_hdc)
+                .unwrap();
+            writeln!(
+                f,
+                r#"#!/bin/sh
+if [ "$3" = "file" ] && [ "$4" = "recv" ]; then
+  n=0
+  if [ -f '{seq}' ]; then n=$(cat '{seq}'); fi
+  n=$((n + 1))
+  printf '%s' "$n" > '{seq}'
+  cat '{png}' > "$6"
+  printf 'FRAME_%s' "$n" >> "$6"
+  exit 0
+fi
+cmd="$4"
+tok=$(printf '%s' "$cmd" | sed -n "s/.*__UNIODECK_EXIT_%s_%d__.*' '\([0-9a-fA-F]*\)'.*/\1/p")
+if [ -n "$tok" ]; then
+  printf '\n__UNIODECK_EXIT_%s_0__\n' "$tok"
+fi
+exit 0
+"#,
+                seq = seq_file.display(),
+                png = base_png_file.display()
+            )
+            .unwrap();
+        }
+
+        let tokens = uniodeck_core::TokenConfig::new("h".repeat(64), "a".repeat(64));
+        let mut mgr = DeviceManager::new_live_dev(
+            state_dir.path().join("state"),
+            tokens,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+            uniodeck_core::LeaseGateConfig::default(),
+            None,
+        )
+        .unwrap();
+        mgr.set_tool_bins_for_test(fake_hdc.to_str().unwrap(), "/nonexistent-fastboot");
+        let mgr = Arc::new(mgr);
+        let dev = mgr
+            .register_device(uniodeck_adapters::DeviceIdentity {
+                device_id: "MOCKLIVE01".to_owned(),
+                serial: "MOCKLIVE01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..uniodeck_adapters::DeviceIdentity::default()
+            })
+            .await
+            .unwrap();
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        spawn_device_live_worker(Arc::clone(&mgr), Arc::clone(&dev), shut_rx);
+        let mut ws_rx = dev.ws_tx.subscribe();
+        let _viewer = ViewerSubscriptionGuard::acquire(Arc::clone(&dev), true, false, false, false);
+
+        // Scenario 1: Agent missing -> fallback Tier 2A live worker emits frames cleanly.
+        let got_missing = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(crate::device_manager::WsBroadcastEvent::VideoMuxFrame {
+                    format: crate::device_manager::BroadcastVideoFormat::StillImage,
+                    ..
+                }) = ws_rx.recv().await
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("fallback worker must emit still frames when agent is missing");
+        assert!(got_missing);
+
+        // Scenario 2: Agent connects -> fallback worker yields and stops capturing.
+        let (mock_agent, _mock_rx) = crate::agent_session::AgentSessionHandle::new_for_test();
+        dev.try_set_agent_session(Arc::clone(&mock_agent))
+            .expect("attach mock agent");
+        dev.stream_hub.notify_state_changed();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let count_while_connected = std::fs::read_to_string(&seq_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let count_after_connected_wait = std::fs::read_to_string(&seq_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            count_while_connected, count_after_connected_wait,
+            "fallback worker must pause Tier 2A capture while agent is connected"
+        );
+
+        // Scenario 3: Agent disconnects -> fallback worker resumes; agent reconnects -> yields again.
+        mock_agent.set_connected_for_test(false);
+        dev.stream_hub.notify_state_changed();
+        dev.stream_hub.notify_interaction();
+        let resumed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let cur = std::fs::read_to_string(&seq_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if cur > count_after_connected_wait {
+                    return cur;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("fallback worker must resume after agent disconnects");
+        assert!(resumed > count_after_connected_wait);
+
+        mock_agent.set_connected_for_test(true);
+        dev.stream_hub.notify_state_changed();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let count_after_reonline = std::fs::read_to_string(&seq_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let count_reonline_stable = std::fs::read_to_string(&seq_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            count_after_reonline, count_reonline_stable,
+            "fallback worker must yield again once agent reconnects"
+        );
+
+        let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn inflight_fallback_capture_drops_stale_frame_when_agent_recovers_mid_capture() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".build_tmp")
+            .join("test-live-streamer-epoch");
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let state_dir = tempfile::Builder::new()
+            .prefix("inflight_cap_epoch_")
+            .tempdir_in(&tmp_base)
+            .unwrap();
+
+        let started_marker = state_dir.path().join("cap_started.flag");
+        let release_marker = state_dir.path().join("cap_release.flag");
+        let base_png_file = state_dir.path().join("base_2x2.png");
+        let minimal_png: [u8; 69] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0xFD, 0xD4, 0x9A, 0x73, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0xC2, 0x00, 0x04, 0x18, 0x00, 0x1E, 0x9C, 0x02,
+            0xFF, 0x7E, 0x06, 0xF1, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        ];
+        std::fs::write(&base_png_file, minimal_png).unwrap();
+
+        let fake_hdc = state_dir.path().join("fake_hdc_slow_cap.sh");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&fake_hdc)
+                .unwrap();
+            writeln!(
+                f,
+                r#"#!/bin/sh
+if [ "$3" = "file" ] && [ "$4" = "recv" ]; then
+  printf 'started' > '{started}'
+  i=0
+  while [ ! -f '{release}' ] && [ "$i" -lt 200 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+  cat '{png}' > "$6"
+  printf 'STALE_INFLIGHT_FRAME' >> "$6"
+  exit 0
+fi
+cmd="$4"
+tok=$(printf '%s' "$cmd" | sed -n "s/.*__UNIODECK_EXIT_%s_%d__.*' '\([0-9a-fA-F]*\)'.*/\1/p")
+if [ -n "$tok" ]; then
+  printf '\n__UNIODECK_EXIT_%s_0__\n' "$tok"
+fi
+exit 0
+"#,
+                started = started_marker.display(),
+                release = release_marker.display(),
+                png = base_png_file.display()
+            )
+            .unwrap();
+        }
+
+        let tokens = uniodeck_core::TokenConfig::new("h".repeat(64), "a".repeat(64));
+        let mut mgr = DeviceManager::new_live_dev(
+            state_dir.path().join("state"),
+            tokens,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+            uniodeck_core::LeaseGateConfig::default(),
+            None,
+        )
+        .unwrap();
+        mgr.set_tool_bins_for_test(fake_hdc.to_str().unwrap(), "/nonexistent-fastboot");
+        let mgr = Arc::new(mgr);
+        let dev = mgr
+            .register_device(uniodeck_adapters::DeviceIdentity {
+                device_id: "MOCKINFLIGHT01".to_owned(),
+                serial: "MOCKINFLIGHT01".to_owned(),
+                product: Some("generic-ohos".to_owned()),
+                ..uniodeck_adapters::DeviceIdentity::default()
+            })
+            .await
+            .unwrap();
+
+        // Start with a disconnected agent attached and an active viewer so fallback eligibility
+        // can be verified directly before launching the background worker.
+        let (mock_agent, _mock_rx) = crate::agent_session::AgentSessionHandle::new_for_test();
+        mock_agent.set_connected_for_test(false);
+        dev.try_set_agent_session(Arc::clone(&mock_agent))
+            .expect("attach disconnected mock agent");
+        let _viewer = ViewerSubscriptionGuard::acquire(Arc::clone(&dev), true, false, false, false);
+
+        // Direct epoch check: if agent briefly reconnects and disconnects again, the epoch advances
+        // and the pre-reconnect capture token is invalidated.
+        let epoch_before_flap = dev.agent_connection_epoch();
+        assert!(fallback_capture_still_valid(&dev, epoch_before_flap, false));
+        mock_agent.set_connected_for_test(true);
+        assert!(!fallback_capture_still_valid(
+            &dev,
+            epoch_before_flap,
+            false
+        ));
+        mock_agent.set_connected_for_test(false);
+        assert!(
+            !fallback_capture_still_valid(&dev, epoch_before_flap, false),
+            "even after a transient reconnect+disconnect, stale pre-reconnect epoch must be rejected"
+        );
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        spawn_device_live_worker(Arc::clone(&mgr), Arc::clone(&dev), shut_rx);
+        let mut ws_rx = dev.ws_tx.subscribe();
+
+        // Wait until the slow fallback `hdc file recv` is actively in flight.
+        let wait_start = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !started_marker.is_file() && tokio::time::Instant::now() < wait_start {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            started_marker.is_file(),
+            "in-flight fallback capture must have started"
+        );
+
+        // Agent recovers mid-capture, THEN release the slow fallback capture!
+        mock_agent.set_connected_for_test(true);
+        dev.stream_hub.notify_state_changed();
+        std::fs::write(&release_marker, b"go").unwrap();
+
+        // Confirm ZERO stale StillImage frames are broadcast after agent recovery.
+        let verify_dl = tokio::time::Instant::now() + Duration::from_millis(400);
+        while tokio::time::Instant::now() < verify_dl {
+            if let Ok(Ok(crate::device_manager::WsBroadcastEvent::VideoMuxFrame {
+                format: crate::device_manager::BroadcastVideoFormat::StillImage,
+                ..
+            })) = tokio::time::timeout(Duration::from_millis(50), ws_rx.recv()).await
+            {
+                panic!(
+                    "in-flight fallback StillImage frame must NOT be broadcast after agent recovery"
+                );
+            }
+        }
+        assert!(
+            dev.stream_hub.last_hash.lock().is_none(),
+            "discarded stale fallback frame must not pollute dedup hash"
+        );
+
+        let _ = shut_tx.send(true);
     }
 }

@@ -16,6 +16,10 @@ extern "C" {
 #define UD_DEFAULT_WIFI_PORT      27183u
 #define UD_DEFAULT_SNDBUF_BYTES   (96 * 1024)
 #define UD_MAX_PATH_SHORT         96u
+#define UD_MAX_PATH_SOCK          108u
+#define UD_DEFAULT_AUDIO_TAP_DIR  "/dev/unix/socket"
+#define UD_DEFAULT_AUDIO_TAP_NAME "uniodeck_audio_tap.v1"
+#define UD_DEFAULT_AUDIO_TAP_SOCK "/dev/unix/socket/uniodeck_audio_tap.v1"
 
 typedef enum ud_status {
     UD_OK = 0,
@@ -44,6 +48,7 @@ typedef struct ud_agent_config {
     char lock_path[UD_MAX_PATH_SHORT];
     char tofu_path[UD_MAX_PATH_SHORT];
     char dev_tap_path[UD_MAX_PATH_SHORT];
+    char audio_tap_path[UD_MAX_PATH_SOCK];
     char bridge_2b_path[UD_MAX_PATH_SHORT];
     char wifi_iface[32];
     char wifi_bind_ip[64];
@@ -52,6 +57,7 @@ typedef struct ud_agent_config {
     bool daemonize;
     bool allow_caller_uid;
     bool enable_live_collectors;
+    bool audio_tap_auto_discover;
     uint32_t extra_allowed_uid;
 } ud_agent_config_t;
 

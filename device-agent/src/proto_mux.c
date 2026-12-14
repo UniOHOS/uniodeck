@@ -292,6 +292,7 @@ static ud_status_t slot_store_payload(ud_mux_frame_slot_t *slot,
         memcpy(slot->payload, payload, hdr->payload_len);
     }
     slot->hdr = *hdr;
+    slot->queued_us = ud_monotonic_us();
     return UD_OK;
 }
 
@@ -338,6 +339,25 @@ void ud_prio_queue_set_backpressure(ud_prio_queue_t *q, bool active)
     }
     pthread_mutex_lock(&q->mu);
     q->backpressure = active;
+    pthread_mutex_unlock(&q->mu);
+}
+
+void ud_prio_queue_clear_channel(ud_prio_queue_t *q, uint8_t channel_id)
+{
+    if (q == NULL || !q->initialized || channel_id >= UD_CH_COUNT) {
+        return;
+    }
+    pthread_mutex_lock(&q->mu);
+    ud_ch_queue_t *cq = &q->ch[channel_id];
+    for (size_t i = 0u; i < cq->count; ++i) {
+        size_t idx = (cq->head + i) % UD_PRIO_Q_SLOTS_PER_CH;
+        if (cq->slots[idx].payload != NULL && cq->slots[idx].hdr.payload_len > 0u) {
+            crypto_wipe(cq->slots[idx].payload, cq->slots[idx].hdr.payload_len);
+        }
+        memset(&cq->slots[idx].hdr, 0, sizeof(cq->slots[idx].hdr));
+    }
+    cq->head = 0u;
+    cq->count = 0u;
     pthread_mutex_unlock(&q->mu);
 }
 
@@ -396,6 +416,7 @@ ud_status_t ud_prio_queue_push(ud_prio_queue_t *q,
         if (!is_critical && (q->drop_until_idr[disp] || q->backpressure ||
                              cq->count >= UD_PRIO_Q_SLOTS_PER_CH)) {
             q->drop_until_idr[disp] = true;
+            cq->drops++;
             q->dropped_video_frames++;
             pthread_mutex_unlock(&q->mu);
             return UD_OK;
@@ -406,15 +427,26 @@ ud_status_t ud_prio_queue_push(ud_prio_queue_t *q,
                 /* Drop oldest queued frame to let keyframe / privacy marker pass */
                 cq->head = (cq->head + 1u) % UD_PRIO_Q_SLOTS_PER_CH;
                 cq->count--;
+                cq->drops++;
                 q->dropped_video_frames++;
             }
+        }
+    } else if (hdr->channel_id == UD_CH_AUDIO) {
+        /* Drop-oldest audio policy prevents latency avalanche on transient stalls */
+        if (cq->count >= UD_PRIO_Q_SLOTS_PER_CH) {
+            cq->head = (cq->head + 1u) % UD_PRIO_Q_SLOTS_PER_CH;
+            cq->count--;
+            cq->drops++;
+            q->dropped_audio_frames++;
         }
     } else if (hdr->channel_id == UD_CH_LOGS) {
         uint8_t in_lvl = (hdr->payload_len >= UD_LOG_SUBHDR_SIZE) ? payload[1] : UD_LOG_LEVEL_INFO;
         if (cq->count >= UD_PRIO_Q_SLOTS_PER_CH) {
             if (evict_oldest_non_error_log(cq)) {
+                cq->drops++;
                 q->dropped_log_entries++;
             } else if (in_lvl < UD_LOG_LEVEL_ERROR) {
+                cq->drops++;
                 q->dropped_log_entries++;
                 pthread_mutex_unlock(&q->mu);
                 return UD_OK;
@@ -422,10 +454,12 @@ ud_status_t ud_prio_queue_push(ud_prio_queue_t *q,
                 /* All slots hold ERROR/FATAL and incoming is ERROR/FATAL: evict oldest */
                 cq->head = (cq->head + 1u) % UD_PRIO_Q_SLOTS_PER_CH;
                 cq->count--;
+                cq->drops++;
                 q->dropped_log_entries++;
             }
         }
     } else if (cq->count >= UD_PRIO_Q_SLOTS_PER_CH) {
+        cq->drops++;
         pthread_mutex_unlock(&q->mu);
         return UD_ERR_FULL;
     }
@@ -434,6 +468,7 @@ ud_status_t ud_prio_queue_push(ud_prio_queue_t *q,
     st = slot_store_payload(&cq->slots[tail], hdr, payload);
     if (st == UD_OK) {
         cq->count++;
+        if (cq->count > cq->peak_count) cq->peak_count = cq->count;
     }
     pthread_mutex_unlock(&q->mu);
     return st;
@@ -459,6 +494,8 @@ ud_status_t ud_prio_queue_pop(ud_prio_queue_t *q,
             pthread_mutex_unlock(&q->mu);
             return UD_ERR_BOUNDS;
         }
+        uint64_t waited = ud_monotonic_us() - slot->queued_us;
+        if (waited > cq->peak_wait_us) cq->peak_wait_us = waited;
         *out_hdr = slot->hdr;
         if (slot->hdr.payload_len > 0u) {
             if (out_payload == NULL) {
@@ -486,6 +523,7 @@ ud_status_t ud_prio_queue_pop_dynamic(ud_prio_queue_t *q,
         io_buf == NULL || io_cap == NULL || header_prefix > 64u) {
         return UD_ERR_INVALID_ARG;
     }
+retry:
     pthread_mutex_lock(&q->mu);
     for (size_t rank = 0; rank < UD_CH_COUNT; ++rank) {
         uint8_t ch = k_prio_order[rank];
@@ -500,14 +538,17 @@ ud_status_t ud_prio_queue_pop_dynamic(ud_prio_queue_t *q,
         }
         size_t need = header_prefix + (size_t)slot->hdr.payload_len;
         if (need > 0u && (*io_buf == NULL || *io_cap < need)) {
+            pthread_mutex_unlock(&q->mu);
             uint8_t *nbuf = (uint8_t *)realloc(*io_buf, need);
             if (nbuf == NULL) {
-                pthread_mutex_unlock(&q->mu);
                 return UD_ERR_IO;
             }
             *io_buf = nbuf;
             *io_cap = need;
+            goto retry;
         }
+        uint64_t waited = ud_monotonic_us() - slot->queued_us;
+        if (waited > cq->peak_wait_us) cq->peak_wait_us = waited;
         *out_hdr = slot->hdr;
         if (slot->hdr.payload_len > 0u) {
             memcpy(*io_buf + header_prefix, slot->payload, slot->hdr.payload_len);
@@ -535,6 +576,17 @@ size_t ud_prio_queue_total_count(ud_prio_queue_t *q)
     return total;
 }
 
+size_t ud_prio_queue_channel_count(ud_prio_queue_t *q, uint8_t channel_id)
+{
+    if (q == NULL || !q->initialized || channel_id >= UD_CH_COUNT) {
+        return 0u;
+    }
+    pthread_mutex_lock(&q->mu);
+    size_t count = q->ch[channel_id].count;
+    pthread_mutex_unlock(&q->mu);
+    return count;
+}
+
 uint64_t ud_prio_queue_dropped_video(ud_prio_queue_t *q)
 {
     if (q == NULL || !q->initialized) {
@@ -542,6 +594,17 @@ uint64_t ud_prio_queue_dropped_video(ud_prio_queue_t *q)
     }
     pthread_mutex_lock(&q->mu);
     uint64_t v = q->dropped_video_frames;
+    pthread_mutex_unlock(&q->mu);
+    return v;
+}
+
+uint64_t ud_prio_queue_dropped_audio(ud_prio_queue_t *q)
+{
+    if (q == NULL || !q->initialized) {
+        return 0u;
+    }
+    pthread_mutex_lock(&q->mu);
+    uint64_t v = q->dropped_audio_frames;
     pthread_mutex_unlock(&q->mu);
     return v;
 }

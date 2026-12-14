@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "dev_tap_ingest.h"
+#include "log_stream.h"
 #include "monocypher.h"
 
 #include <arpa/inet.h>
@@ -19,12 +20,8 @@
 #include <unistd.h>
 
 #define UD_MAX_UI_TREE_BYTES       (2u * 1024u * 1024u)
-#define UD_UI_TREE_BATCH_CHUNKS    16u
-#define UD_LOG_DEDUP_SLOTS         1024u
-#define UD_LIVE_HILOG_BUF_CAP      (64u * 1024u)
-#define UD_LIVE_LOG_TAIL_LINES     64u
+#define UD_UI_TREE_BATCH_CHUNKS    1u
 #define UD_LIVE_PRIVACY_INTERVAL   1000000ULL
-#define UD_LIVE_LOG_INTERVAL       1500000ULL
 
 static void wake_main_poll(const ud_transport_state_t *st);
 static void record_live_fps_sample(ud_transport_state_t *st, size_t disp_idx, uint64_t now_us);
@@ -43,23 +40,23 @@ static void on_uitest_frame_cb(bool is_h264,
 
     bool active = false;
     bool vid_pri = false;
-    bool tap_ready = false;
+    bool tap_video_ready = false;
     bool allow_preview = false;
     if (st->live_sync_initialized) {
         pthread_mutex_lock(&st->live_mu);
         active = st->live_has_active_client;
         vid_pri = st->video_primary_enabled;
-        tap_ready = st->dev_tap_ready;
+        tap_video_ready = st->dev_tap_video_ready;
         allow_preview = st->allow_human_lockscreen_preview;
         pthread_mutex_unlock(&st->live_mu);
     } else {
         active = st->live_has_active_client;
         vid_pri = st->video_primary_enabled;
-        tap_ready = st->dev_tap_ready;
+        tap_video_ready = st->dev_tap_video_ready;
         allow_preview = st->allow_human_lockscreen_preview;
     }
 
-    if (!active || !vid_pri || tap_ready) {
+    if (!active || !vid_pri || tap_video_ready) {
         return;
     }
 
@@ -237,11 +234,588 @@ static void clear_pending_ui_tree(ud_transport_state_t *st)
     st->pending_ui_chunk_idx = 0u;
     st->pending_ui_total_chunks = 0u;
     st->pending_ui_pts_us = 0u;
+    st->pending_ui_conn_epoch = 0u;
+    st->pending_ui_transport = UD_TX_TRANSPORT_NONE;
+    st->pending_ui_conn_gen = 0u;
+}
+
+static uint64_t active_conn_gen_for_transport_locked(const ud_transport_state_t *st,
+                                                     ud_tx_transport_t transport)
+{
+    if (st == NULL) {
+        return 0u;
+    }
+    if (transport == UD_TX_TRANSPORT_UDS) {
+        return st->uds_active_conn_gen;
+    }
+    if (transport == UD_TX_TRANSPORT_WIFI) {
+        return st->wifi_active_conn_gen;
+    }
+    return 0u;
+}
+
+static uint64_t get_active_conn_gen_for_transport(ud_transport_state_t *st,
+                                                  ud_tx_transport_t transport)
+{
+    if (st == NULL || transport == UD_TX_TRANSPORT_NONE) {
+        return 0u;
+    }
+    if (!st->ui_tree_sync_initialized) {
+        return active_conn_gen_for_transport_locked(st, transport);
+    }
+    pthread_mutex_lock(&st->ui_tree_mu);
+    uint64_t gen = active_conn_gen_for_transport_locked(st, transport);
+    pthread_mutex_unlock(&st->ui_tree_mu);
+    return gen;
+}
+
+static void clear_bound_ctrl_item(ud_bound_ctrl_item_t *it)
+{
+    if (it == NULL) {
+        return;
+    }
+    if (it->payload != NULL) {
+        crypto_wipe(it->payload, it->payload_len);
+        free(it->payload);
+    }
+    memset(it, 0, sizeof(*it));
+}
+
+static void clear_bound_ctrl_for_transport(ud_transport_state_t *st,
+                                           ud_tx_transport_t transport)
+{
+    if (st == NULL) {
+        return;
+    }
+    size_t write_idx = 0u;
+    for (size_t i = 0u; i < st->bound_ctrl_count; ++i) {
+        bool drop = (transport == UD_TX_TRANSPORT_NONE) ||
+                    (st->bound_ctrl[i].target_transport == transport);
+        if (drop) {
+            clear_bound_ctrl_item(&st->bound_ctrl[i]);
+        } else {
+            if (write_idx != i) {
+                st->bound_ctrl[write_idx] = st->bound_ctrl[i];
+                memset(&st->bound_ctrl[i], 0, sizeof(st->bound_ctrl[i]));
+            }
+            write_idx++;
+        }
+    }
+    st->bound_ctrl_count = write_idx;
+}
+
+static void prune_stale_bound_outbound(ud_transport_state_t *st)
+{
+    if (st == NULL) {
+        return;
+    }
+    uint64_t uds_gen = 0u;
+    uint64_t wifi_gen = 0u;
+    if (st->ui_tree_sync_initialized) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+        uds_gen = st->uds_active_conn_gen;
+        wifi_gen = st->wifi_active_conn_gen;
+        pthread_mutex_unlock(&st->ui_tree_mu);
+    } else {
+        uds_gen = st->uds_active_conn_gen;
+        wifi_gen = st->wifi_active_conn_gen;
+    }
+
+    if (st->pending_ui_json != NULL) {
+        uint64_t cur = (st->pending_ui_transport == UD_TX_TRANSPORT_UDS)
+                           ? uds_gen
+                           : ((st->pending_ui_transport == UD_TX_TRANSPORT_WIFI) ? wifi_gen : 0u);
+        if (st->pending_ui_conn_gen == 0u || cur != st->pending_ui_conn_gen) {
+            clear_pending_ui_tree(st);
+        }
+    }
+
+    size_t write_idx = 0u;
+    for (size_t i = 0u; i < st->bound_ctrl_count; ++i) {
+        ud_bound_ctrl_item_t *it = &st->bound_ctrl[i];
+        uint64_t cur = (it->target_transport == UD_TX_TRANSPORT_UDS)
+                           ? uds_gen
+                           : ((it->target_transport == UD_TX_TRANSPORT_WIFI) ? wifi_gen : 0u);
+        if (it->target_conn_gen == 0u || cur != it->target_conn_gen) {
+            clear_bound_ctrl_item(it);
+        } else {
+            if (write_idx != i) {
+                st->bound_ctrl[write_idx] = st->bound_ctrl[i];
+                memset(&st->bound_ctrl[i], 0, sizeof(st->bound_ctrl[i]));
+            }
+            write_idx++;
+        }
+    }
+    st->bound_ctrl_count = write_idx;
+}
+
+static bool has_bound_ctrl_item_for(const ud_transport_state_t *st,
+                                    ud_tx_transport_t transport,
+                                    uint64_t active_conn_gen)
+{
+    if (st == NULL || transport == UD_TX_TRANSPORT_NONE || active_conn_gen == 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < st->bound_ctrl_count; ++i) {
+        if (st->bound_ctrl[i].target_transport == transport &&
+            st->bound_ctrl[i].target_conn_gen == active_conn_gen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_bound_outbound_for(const ud_transport_state_t *st,
+                                   ud_tx_transport_t transport,
+                                   uint64_t active_conn_gen)
+{
+    if (st == NULL || transport == UD_TX_TRANSPORT_NONE || active_conn_gen == 0u) {
+        return false;
+    }
+    if (st->pending_ui_json != NULL &&
+        st->pending_ui_transport == transport &&
+        st->pending_ui_conn_gen == active_conn_gen) {
+        return true;
+    }
+    return has_bound_ctrl_item_for(st, transport, active_conn_gen);
+}
+
+static ud_status_t enqueue_bound_control_env(ud_transport_state_t *st,
+                                             ud_tx_transport_t target_transport,
+                                             uint64_t target_conn_gen,
+                                             const uniodeck_proto_v1_ControlEnvelope *env,
+                                             uint64_t pts_us)
+{
+    if (st == NULL || env == NULL ||
+        target_transport == UD_TX_TRANSPORT_NONE || target_conn_gen == 0u) {
+        return UD_ERR_INVALID_ARG;
+    }
+    prune_stale_bound_outbound(st);
+    if (get_active_conn_gen_for_transport(st, target_transport) != target_conn_gen) {
+        return UD_OK;
+    }
+    if (st->bound_ctrl_count >= UD_BOUND_CTRL_QUEUE_CAP) {
+        return UD_ERR_FULL;
+    }
+    uint8_t *tmp = (uint8_t *)malloc(UD_MAX_CONTROL_PAYLOAD);
+    if (tmp == NULL) {
+        return UD_ERR_IO;
+    }
+    size_t len = 0u;
+    ud_status_t rc = ud_control_encode(env, tmp, UD_MAX_CONTROL_PAYLOAD, &len);
+    uint8_t *pl = NULL;
+    if (rc == UD_OK && len > 0u) {
+        pl = (uint8_t *)malloc(len);
+        if (pl == NULL) {
+            rc = UD_ERR_IO;
+        } else {
+            memcpy(pl, tmp, len);
+        }
+    }
+    crypto_wipe(tmp, UD_MAX_CONTROL_PAYLOAD);
+    free(tmp);
+    if (rc != UD_OK) {
+        return rc;
+    }
+
+    ud_bound_ctrl_item_t *slot = &st->bound_ctrl[st->bound_ctrl_count++];
+    memset(slot, 0, sizeof(*slot));
+    slot->target_transport = target_transport;
+    slot->target_conn_gen = target_conn_gen;
+    slot->hdr.magic = UD_MUX_MAGIC;
+    slot->hdr.version = UD_MUX_VERSION;
+    slot->hdr.channel_id = UD_CH_CONTROL;
+    slot->hdr.flags = 0u;
+    slot->hdr.payload_len = (uint32_t)len;
+    slot->hdr.pts_us = pts_us;
+    slot->payload = pl;
+    slot->payload_len = len;
+    return UD_OK;
+}
+
+static ud_status_t enqueue_control_reply(ud_transport_state_t *st,
+                                         ud_tx_transport_t target_transport,
+                                         uint64_t target_conn_gen,
+                                         const uniodeck_proto_v1_ControlEnvelope *env,
+                                         uint64_t pts_us)
+{
+    if (target_transport != UD_TX_TRANSPORT_NONE && target_conn_gen != 0u) {
+        return enqueue_bound_control_env(st, target_transport, target_conn_gen, env, pts_us);
+    }
+    return enqueue_control_env(&st->queue, env, pts_us);
+}
+
+static ud_status_t pop_bound_control_for(ud_transport_state_t *st,
+                                         ud_tx_transport_t transport,
+                                         uint64_t active_conn_gen,
+                                         ud_mux_hdr_t *out_hdr,
+                                         uint8_t **io_buf,
+                                         size_t *io_cap,
+                                         size_t header_prefix)
+{
+    if (st == NULL || out_hdr == NULL || io_buf == NULL || io_cap == NULL ||
+        transport == UD_TX_TRANSPORT_NONE || active_conn_gen == 0u) {
+        return UD_ERR_EMPTY;
+    }
+    for (size_t i = 0u; i < st->bound_ctrl_count; ++i) {
+        ud_bound_ctrl_item_t *it = &st->bound_ctrl[i];
+        if (it->target_transport != transport || it->target_conn_gen != active_conn_gen) {
+            continue;
+        }
+        size_t need = header_prefix + it->payload_len;
+        if (need > 0u && (*io_buf == NULL || *io_cap < need)) {
+            uint8_t *nbuf = (uint8_t *)realloc(*io_buf, need);
+            if (nbuf == NULL) {
+                return UD_ERR_IO;
+            }
+            if (need > *io_cap) {
+                memset(nbuf + *io_cap, 0, need - *io_cap);
+            }
+            *io_buf = nbuf;
+            *io_cap = need;
+        }
+        *out_hdr = it->hdr;
+        if (it->payload_len > 0u && it->payload != NULL) {
+            memcpy(*io_buf + header_prefix, it->payload, it->payload_len);
+        }
+        clear_bound_ctrl_item(it);
+        for (size_t j = i + 1u; j < st->bound_ctrl_count; ++j) {
+            st->bound_ctrl[j - 1u] = st->bound_ctrl[j];
+        }
+        st->bound_ctrl_count--;
+        memset(&st->bound_ctrl[st->bound_ctrl_count], 0, sizeof(st->bound_ctrl[0]));
+        return UD_OK;
+    }
+    return UD_ERR_EMPTY;
+}
+
+static void clear_async_ui_tree_result_locked(ud_transport_state_t *st)
+{
+    if (st->ui_tree_result_json != NULL) {
+        crypto_wipe(st->ui_tree_result_json, st->ui_tree_result_len);
+        free(st->ui_tree_result_json);
+        st->ui_tree_result_json = NULL;
+    }
+    st->ui_tree_result_len = 0u;
+    st->ui_tree_result_ready = false;
+    st->ui_tree_result_gen = 0u;
+    st->ui_tree_result_conn_epoch = 0u;
+    st->ui_tree_result_transport = UD_TX_TRANSPORT_NONE;
+    st->ui_tree_result_conn_gen = 0u;
+    st->ui_tree_result_req_id = 0u;
+    st->ui_tree_result_pts_us = 0u;
+    st->ui_tree_result_status = UD_ERR_IO;
+    st->ui_tree_result_privacy_blocked = false;
+}
+
+static uint64_t update_transport_conn_gen(ud_transport_state_t *st,
+                                          ud_tx_transport_t transport,
+                                          bool connected,
+                                          bool clear_all_transports)
+{
+    if (st == NULL) {
+        return 0u;
+    }
+    ud_tx_transport_t clear_scope = clear_all_transports ? UD_TX_TRANSPORT_NONE : transport;
+    clear_bound_ctrl_for_transport(st, clear_scope);
+    if (st->pending_ui_json != NULL &&
+        (clear_scope == UD_TX_TRANSPORT_NONE ||
+         st->pending_ui_transport == clear_scope ||
+         st->pending_ui_transport == UD_TX_TRANSPORT_NONE)) {
+        clear_pending_ui_tree(st);
+    }
+
+    uint64_t next_gen = 0u;
+    if (st->ui_tree_sync_initialized) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+    }
+    st->ui_tree_conn_epoch++;
+    if (transport == UD_TX_TRANSPORT_UDS) {
+        next_gen = connected ? ++st->uds_conn_gen_seq : 0u;
+        st->uds_active_conn_gen = next_gen;
+    } else if (transport == UD_TX_TRANSPORT_WIFI) {
+        next_gen = connected ? ++st->wifi_conn_gen_seq : 0u;
+        st->wifi_active_conn_gen = next_gen;
+    }
+    if (clear_all_transports) {
+        if (!connected && transport != UD_TX_TRANSPORT_UDS) {
+            st->uds_active_conn_gen = 0u;
+        }
+        if (!connected && transport != UD_TX_TRANSPORT_WIFI) {
+            st->wifi_active_conn_gen = 0u;
+        }
+    }
+    if (clear_scope == UD_TX_TRANSPORT_NONE ||
+        st->ui_tree_req_transport == clear_scope ||
+        st->ui_tree_req_transport == UD_TX_TRANSPORT_NONE) {
+        st->ui_tree_cancel_gen++;
+        st->ui_tree_job_pending = false;
+    }
+    if (st->ui_tree_result_ready &&
+        (clear_scope == UD_TX_TRANSPORT_NONE ||
+         st->ui_tree_result_transport == clear_scope ||
+         st->ui_tree_result_transport == UD_TX_TRANSPORT_NONE)) {
+        clear_async_ui_tree_result_locked(st);
+    }
+    if (st->ui_tree_sync_initialized) {
+        pthread_mutex_unlock(&st->ui_tree_mu);
+    }
+    return next_gen;
+}
+
+static void wake_main_poll(const ud_transport_state_t *st);
+
+typedef struct ui_tree_cancel_ctx {
+    ud_transport_state_t *st;
+    uint64_t req_gen;
+    ud_tx_transport_t req_transport;
+    uint64_t req_conn_gen;
+} ui_tree_cancel_ctx_t;
+
+static bool ui_tree_should_cancel_cb(void *user_ctx)
+{
+    ui_tree_cancel_ctx_t *ctx = (ui_tree_cancel_ctx_t *)user_ctx;
+    if (ctx == NULL || ctx->st == NULL) {
+        return true;
+    }
+    if (ud_daemon_should_stop()) {
+        return true;
+    }
+    pthread_mutex_lock(&ctx->st->ui_tree_mu);
+    uint64_t cur_conn_gen = active_conn_gen_for_transport_locked(ctx->st, ctx->req_transport);
+    bool cancelled = ctx->st->ui_tree_stop ||
+                     ctx->st->ui_tree_cancel_gen != ctx->req_gen ||
+                     ctx->req_conn_gen == 0u ||
+                     cur_conn_gen != ctx->req_conn_gen;
+    pthread_mutex_unlock(&ctx->st->ui_tree_mu);
+    return cancelled;
+}
+
+static ud_status_t read_and_unlink_ui_json(const char *path,
+                                           uint8_t **out_buf,
+                                           size_t *out_len);
+static ud_status_t pump_pending_ui_tree(ud_transport_state_t *st);
+
+static void *ui_tree_worker_thread(void *arg)
+{
+    ud_transport_state_t *st = (ud_transport_state_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+        while (!st->ui_tree_stop && !ud_daemon_should_stop() && !st->ui_tree_job_pending) {
+            (void)pthread_cond_wait(&st->ui_tree_cv, &st->ui_tree_mu);
+        }
+        if (st->ui_tree_stop || ud_daemon_should_stop()) {
+            pthread_mutex_unlock(&st->ui_tree_mu);
+            break;
+        }
+        uint64_t req_gen = st->ui_tree_req_gen;
+        uint64_t req_conn_epoch = st->ui_tree_req_conn_epoch;
+        ud_tx_transport_t req_transport = st->ui_tree_req_transport;
+        uint64_t req_conn_gen = st->ui_tree_req_conn_gen;
+        uint32_t req_id = st->ui_tree_req_id;
+        uint64_t req_pts_us = st->ui_tree_req_pts_us;
+        char uitest_bin[256];
+        ud_strlcpy(uitest_bin, st->ui_tree_uitest_bin, sizeof(uitest_bin));
+        st->ui_tree_job_pending = false;
+        pthread_mutex_unlock(&st->ui_tree_mu);
+
+        char ui_path[512];
+        int npath = snprintf(ui_path, sizeof(ui_path), "%s/live_ui_%llu.json",
+                             st->cfg.state_dir, (unsigned long long)req_gen);
+        uint8_t *json_buf = NULL;
+        size_t json_len = 0u;
+        ud_status_t res_status = UD_ERR_IO;
+        bool privacy_blocked = false;
+
+        if (npath > 0 && (size_t)npath < sizeof(ui_path)) {
+            (void)unlink(ui_path);
+            char cmd[] = "dumpLayout";
+            char flag_p[] = "-p";
+            char *argv[] = {uitest_bin, cmd, flag_p, ui_path, NULL};
+            ui_tree_cancel_ctx_t cctx = {st, req_gen, req_transport, req_conn_gen};
+            ud_status_t est = ud_input_2a_exec_safe_cancelable(
+                uitest_bin, argv, 4000, ui_tree_should_cancel_cb, &cctx);
+            if (est == UD_OK) {
+                if (!ud_privacy_gate_ui_tree(&st->privacy)) {
+                    (void)unlink(ui_path);
+                    privacy_blocked = true;
+                    res_status = UD_ERR_BLOCKED_PRIVACY;
+                } else if (read_and_unlink_ui_json(ui_path, &json_buf, &json_len) == UD_OK &&
+                           json_buf != NULL && json_len > 0u) {
+                    res_status = UD_OK;
+                } else {
+                    (void)unlink(ui_path);
+                    res_status = UD_ERR_IO;
+                }
+            } else {
+                (void)unlink(ui_path);
+                res_status = est;
+            }
+        }
+
+        bool publish = false;
+        pthread_mutex_lock(&st->ui_tree_mu);
+        uint64_t cur_conn_gen = active_conn_gen_for_transport_locked(st, req_transport);
+        if (!st->ui_tree_stop &&
+            st->ui_tree_cancel_gen == req_gen &&
+            req_transport != UD_TX_TRANSPORT_NONE &&
+            req_conn_gen != 0u &&
+            cur_conn_gen == req_conn_gen) {
+            clear_async_ui_tree_result_locked(st);
+            st->ui_tree_result_ready = true;
+            st->ui_tree_result_gen = req_gen;
+            st->ui_tree_result_conn_epoch = req_conn_epoch;
+            st->ui_tree_result_transport = req_transport;
+            st->ui_tree_result_conn_gen = req_conn_gen;
+            st->ui_tree_result_req_id = req_id;
+            st->ui_tree_result_pts_us = req_pts_us;
+            st->ui_tree_result_status = res_status;
+            st->ui_tree_result_privacy_blocked = privacy_blocked;
+            st->ui_tree_result_json = json_buf;
+            st->ui_tree_result_len = json_len;
+            json_buf = NULL;
+            json_len = 0u;
+            publish = true;
+        }
+        pthread_mutex_unlock(&st->ui_tree_mu);
+
+        if (json_buf != NULL) {
+            crypto_wipe(json_buf, json_len);
+            free(json_buf);
+        }
+        if (publish) {
+            wake_main_poll(st);
+        }
+    }
+    return NULL;
+}
+
+static void drain_completed_ui_tree(ud_transport_state_t *st)
+{
+    if (st == NULL || !st->ui_tree_sync_initialized) {
+        return;
+    }
+    bool ready = false;
+    uint64_t res_gen = 0u;
+    uint64_t cur_gen = 0u;
+    uint64_t res_conn_epoch = 0u;
+    ud_tx_transport_t res_transport = UD_TX_TRANSPORT_NONE;
+    uint64_t res_conn_gen = 0u;
+    uint64_t cur_transport_conn_gen = 0u;
+    uint32_t req_id = 0u;
+    uint64_t pts_us = 0u;
+    ud_status_t res_status = UD_ERR_IO;
+    bool privacy_blocked = false;
+    uint8_t *json_buf = NULL;
+    size_t json_len = 0u;
+
+    pthread_mutex_lock(&st->ui_tree_mu);
+    if (st->ui_tree_result_ready) {
+        ready = true;
+        res_gen = st->ui_tree_result_gen;
+        cur_gen = st->ui_tree_cancel_gen;
+        res_conn_epoch = st->ui_tree_result_conn_epoch;
+        res_transport = st->ui_tree_result_transport;
+        res_conn_gen = st->ui_tree_result_conn_gen;
+        cur_transport_conn_gen = active_conn_gen_for_transport_locked(st, res_transport);
+        req_id = st->ui_tree_result_req_id;
+        pts_us = st->ui_tree_result_pts_us;
+        res_status = st->ui_tree_result_status;
+        privacy_blocked = st->ui_tree_result_privacy_blocked;
+        json_buf = st->ui_tree_result_json;
+        json_len = st->ui_tree_result_len;
+        st->ui_tree_result_json = NULL;
+        st->ui_tree_result_len = 0u;
+        st->ui_tree_result_ready = false;
+        st->ui_tree_result_gen = 0u;
+        st->ui_tree_result_conn_epoch = 0u;
+        st->ui_tree_result_transport = UD_TX_TRANSPORT_NONE;
+        st->ui_tree_result_conn_gen = 0u;
+    }
+    pthread_mutex_unlock(&st->ui_tree_mu);
+
+    if (!ready) {
+        return;
+    }
+    if (res_gen != cur_gen ||
+        res_transport == UD_TX_TRANSPORT_NONE ||
+        res_conn_gen == 0u ||
+        res_conn_gen != cur_transport_conn_gen) {
+        if (json_buf != NULL) {
+            crypto_wipe(json_buf, json_len);
+            free(json_buf);
+        }
+        return;
+    }
+
+    if (privacy_blocked || !ud_privacy_gate_ui_tree(&st->privacy)) {
+        if (json_buf != NULL) {
+            crypto_wipe(json_buf, json_len);
+            free(json_buf);
+        }
+        uniodeck_proto_v1_ControlEnvelope *reply =
+            (uniodeck_proto_v1_ControlEnvelope *)calloc(1u, sizeof(*reply));
+        if (reply != NULL) {
+            reply->request_id = req_id;
+            reply->which_payload = uniodeck_proto_v1_ControlEnvelope_error_report_tag;
+            ud_strlcpy(reply->payload.error_report.code, "ERR_PRIVACY_BLANKED",
+                       sizeof(reply->payload.error_report.code));
+            ud_strlcpy(reply->payload.error_report.message,
+                       "ui tree blocked during privacy blank",
+                       sizeof(reply->payload.error_report.message));
+            reply->payload.error_report.fatal = false;
+            (void)enqueue_bound_control_env(st, res_transport, res_conn_gen, reply, pts_us);
+            crypto_wipe(reply, sizeof(*reply));
+            free(reply);
+        }
+        return;
+    }
+
+    if (res_status == UD_OK && json_buf != NULL && json_len > 0u) {
+        clear_pending_ui_tree(st);
+        const size_t chunk_cap =
+            sizeof(((uniodeck_proto_v1_ControlEnvelope *)0)->payload.ui_tree_chunk.json_chunk.bytes);
+        st->pending_ui_json = json_buf;
+        st->pending_ui_len = json_len;
+        st->pending_ui_req_id = req_id;
+        st->pending_ui_chunk_idx = 0u;
+        st->pending_ui_total_chunks = (uint32_t)((json_len + chunk_cap - 1u) / chunk_cap);
+        st->pending_ui_pts_us = pts_us;
+        st->pending_ui_conn_epoch = res_conn_epoch;
+        st->pending_ui_transport = res_transport;
+        st->pending_ui_conn_gen = res_conn_gen;
+        return;
+    }
+
+    if (json_buf != NULL) {
+        crypto_wipe(json_buf, json_len);
+        free(json_buf);
+    }
+    uniodeck_proto_v1_ControlEnvelope *reply =
+        (uniodeck_proto_v1_ControlEnvelope *)calloc(1u, sizeof(*reply));
+    if (reply != NULL) {
+        reply->request_id = req_id;
+        reply->which_payload = uniodeck_proto_v1_ControlEnvelope_error_report_tag;
+        ud_strlcpy(reply->payload.error_report.code, "ERR_UITEST_FAILED",
+                   sizeof(reply->payload.error_report.code));
+        ud_strlcpy(reply->payload.error_report.message, "uitest dumpLayout failed",
+                   sizeof(reply->payload.error_report.message));
+        reply->payload.error_report.fatal = false;
+        (void)enqueue_bound_control_env(st, res_transport, res_conn_gen, reply, pts_us);
+        crypto_wipe(reply, sizeof(*reply));
+        free(reply);
+    }
 }
 
 static ud_status_t pump_pending_ui_tree(ud_transport_state_t *st)
 {
     if (st == NULL || st->pending_ui_json == NULL) {
+        return UD_OK;
+    }
+    if (st->pending_ui_transport == UD_TX_TRANSPORT_NONE ||
+        st->pending_ui_conn_gen == 0u ||
+        get_active_conn_gen_for_transport(st, st->pending_ui_transport) != st->pending_ui_conn_gen) {
+        clear_pending_ui_tree(st);
         return UD_OK;
     }
     uniodeck_proto_v1_ControlEnvelope *chunk_env =
@@ -275,7 +849,11 @@ static ud_status_t pump_pending_ui_tree(ud_transport_state_t *st)
                st->pending_ui_json + offset,
                take);
 
-        ud_status_t qst = enqueue_control_env(&st->queue, chunk_env, st->pending_ui_pts_us);
+        ud_status_t qst = enqueue_bound_control_env(st,
+                                                    st->pending_ui_transport,
+                                                    st->pending_ui_conn_gen,
+                                                    chunk_env,
+                                                    st->pending_ui_pts_us);
         if (qst == UD_ERR_FULL) {
             /* Queue full: leave remaining chunks for next flush cycle */
             break;
@@ -376,6 +954,7 @@ ud_status_t ud_transport_init(ud_transport_state_t *st, const ud_agent_config_t 
     st->wake_pipe[1] = -1;
     st->dev_tap.listen_fd = -1;
     st->dev_tap.client_fd = -1;
+    st->audio_tap.fd = -1;
     st->uitest_bridge.listen_fd = -1;
     st->uitest_bridge.client_fd = -1;
     st->uitest_bridge.child_pid = -1;
@@ -418,6 +997,27 @@ ud_status_t ud_transport_init(ud_transport_state_t *st, const ud_agent_config_t 
         return UD_ERR_IO;
     }
     st->input_sync_initialized = true;
+
+    if (pthread_mutex_init(&st->ui_tree_mu, NULL) != 0) {
+        ud_transport_destroy(st);
+        return UD_ERR_IO;
+    }
+    if (pthread_cond_init(&st->ui_tree_cv, NULL) != 0) {
+        pthread_mutex_destroy(&st->ui_tree_mu);
+        ud_transport_destroy(st);
+        return UD_ERR_IO;
+    }
+    st->ui_tree_sync_initialized = true;
+    st->ui_tree_conn_epoch = 1u;
+    ud_strlcpy(st->ui_tree_uitest_bin, "/system/bin/uitest", sizeof(st->ui_tree_uitest_bin));
+#ifdef UNIODECK_TESTING
+    {
+        const char *test_uitest = getenv("UNIODECK_UITEST_BIN");
+        if (test_uitest != NULL && test_uitest[0] != '\0') {
+            ud_strlcpy(st->ui_tree_uitest_bin, test_uitest, sizeof(st->ui_tree_uitest_bin));
+        }
+    }
+#endif
 
     ud_status_t rc = ud_input_engine_init(&st->input_engine, NULL, NULL, NULL);
     if (rc != UD_OK) {
@@ -463,6 +1063,12 @@ ud_status_t ud_transport_init(ud_transport_state_t *st, const ud_agent_config_t 
                               cfg->allow_caller_uid,
                               cfg->extra_allowed_uid);
     }
+    if (cfg->enable_live_collectors &&
+        (cfg->audio_tap_path[0] != '\0' || cfg->audio_tap_auto_discover)) {
+        ud_audio_tap_init(&st->audio_tap,
+                          cfg->audio_tap_path,
+                          cfg->audio_tap_auto_discover);
+    }
     ud_telemetry_sampler_init(&st->telemetry);
     ud_log_collector_init(&st->logs);
     ud_noise_pending_init(&st->pending_noise);
@@ -488,8 +1094,18 @@ void ud_transport_destroy(ud_transport_state_t *st)
     if (st == NULL) {
         return;
     }
+    clear_bound_ctrl_for_transport(st, UD_TX_TRANSPORT_NONE);
     clear_pending_ui_tree(st);
+    if (st->ui_tree_sync_initialized) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+        clear_async_ui_tree_result_locked(st);
+        pthread_mutex_unlock(&st->ui_tree_mu);
+        pthread_cond_destroy(&st->ui_tree_cv);
+        pthread_mutex_destroy(&st->ui_tree_mu);
+        st->ui_tree_sync_initialized = false;
+    }
     ud_uitest_bridge_destroy(&st->uitest_bridge);
+    ud_audio_tap_close(&st->audio_tap);
     ud_dev_tap_close(&st->dev_tap);
     ud_input_engine_destroy(&st->input_engine);
     ud_noise_pending_wipe_all(&st->pending_noise);
@@ -788,6 +1404,126 @@ ud_status_t ud_transport_emit_network_endpoints(ud_transport_state_t *st,
     return rc;
 }
 
+static bool get_tap_video_ready_flag(ud_transport_state_t *st)
+{
+    if (st == NULL) {
+        return false;
+    }
+    if (!st->live_sync_initialized) {
+        return st->dev_tap_video_ready;
+    }
+    pthread_mutex_lock(&st->live_mu);
+    bool v = st->dev_tap_video_ready;
+    pthread_mutex_unlock(&st->live_mu);
+    return v;
+}
+
+static bool get_audio_enabled_flag(ud_transport_state_t *st)
+{
+    if (st == NULL) {
+        return false;
+    }
+    if (!st->live_sync_initialized) {
+        return st->audio_enabled;
+    }
+    pthread_mutex_lock(&st->live_mu);
+    bool v = st->audio_enabled;
+    pthread_mutex_unlock(&st->live_mu);
+    return v;
+}
+
+static void build_live_capability_manifest(ud_transport_state_t *st,
+                                           uniodeck_proto_v1_CapabilityManifest *out_caps)
+{
+    bool tap_video_ready = false;
+    bool tap_audio_ready = false;
+    if (st->live_sync_initialized) {
+        pthread_mutex_lock(&st->live_mu);
+        tap_video_ready = st->dev_tap_video_ready;
+        tap_audio_ready = st->dev_tap_audio_ready;
+        pthread_mutex_unlock(&st->live_mu);
+    } else {
+        tap_video_ready = st->dev_tap_video_ready;
+        tap_audio_ready = st->dev_tap_audio_ready;
+    }
+
+    (void)ud_capability_probe_ex(&st->cfg,
+                                 tap_video_ready,
+                                 tap_audio_ready,
+                                 st->bridge_2b_ready,
+                                 out_caps);
+
+    bool ub_avail = false;
+    bool ub_h264 = false;
+    char ub_eng[24];
+    uint32_t ub_lw = 0u, ub_lh = 0u, ub_fps = 0u;
+    ud_uitest_bridge_get_info(&st->uitest_bridge, &ub_avail, &ub_h264,
+                              ub_eng, sizeof(ub_eng), &ub_lw, &ub_lh, &ub_fps);
+    if (ub_avail) {
+        out_caps->utf8_ime = true;
+        if (!tap_video_ready) {
+            out_caps->display_primary = true;
+            out_caps->input_uinput = true;
+            out_caps->max_fps = (ub_fps > 0u) ? ub_fps : (ub_h264 ? 120u : 30u);
+            if (ub_lw >= 64u && ub_lh >= 64u) {
+                out_caps->primary_width = ub_lw;
+                out_caps->primary_height = ub_lh;
+            }
+            if (out_caps->details_count < 16u) {
+                uniodeck_proto_v1_CapabilityItem *it =
+                    &out_caps->details[out_caps->details_count++];
+                ud_strlcpy(it->name, "uitest_ext", sizeof(it->name));
+                it->available = true;
+                ud_strlcpy(it->reason,
+                           ub_eng[0] != '\0' ? ub_eng : (ub_h264 ? "h264_vs" : "copyscreen"),
+                           sizeof(it->reason));
+            }
+        }
+    }
+}
+
+static void sync_tap_readiness_and_push_caps(ud_transport_state_t *st,
+                                             bool next_video_ready,
+                                             bool next_audio_ready,
+                                             bool has_host_client,
+                                             uint64_t now_us)
+{
+    if (st == NULL) {
+        return;
+    }
+    bool video_changed = false;
+    bool audio_changed = false;
+    if (st->live_sync_initialized) {
+        pthread_mutex_lock(&st->live_mu);
+        video_changed = (st->dev_tap_video_ready != next_video_ready);
+        audio_changed = (st->dev_tap_audio_ready != next_audio_ready);
+        st->dev_tap_video_ready = next_video_ready;
+        st->dev_tap_audio_ready = next_audio_ready;
+        if (video_changed) {
+            pthread_cond_signal(&st->video_cv);
+        }
+        pthread_mutex_unlock(&st->live_mu);
+    } else {
+        video_changed = (st->dev_tap_video_ready != next_video_ready);
+        audio_changed = (st->dev_tap_audio_ready != next_audio_ready);
+        st->dev_tap_video_ready = next_video_ready;
+        st->dev_tap_audio_ready = next_audio_ready;
+    }
+
+    if ((video_changed || audio_changed) && has_host_client) {
+        uniodeck_proto_v1_ControlEnvelope *push =
+            (uniodeck_proto_v1_ControlEnvelope *)calloc(1u, sizeof(*push));
+        if (push != NULL) {
+            push->request_id = 0u;
+            push->which_payload = uniodeck_proto_v1_ControlEnvelope_capabilities_tag;
+            build_live_capability_manifest(st, &push->payload.capabilities);
+            (void)enqueue_control_env(&st->queue, push, now_us);
+            crypto_wipe(push, sizeof(*push));
+            free(push);
+        }
+    }
+}
+
 static void derive_usb_tofu_label(const uint8_t pubkey[UD_NOISE_KEY_LEN], char out_label[24])
 {
     static const char k_hex[] = "0123456789abcdef";
@@ -829,6 +1565,8 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
     }
 
     reply->request_id = env->request_id;
+    ud_tx_transport_t req_transport = is_usb_peer ? UD_TX_TRANSPORT_UDS : UD_TX_TRANSPORT_WIFI;
+    uint64_t req_conn_gen = get_active_conn_gen_for_transport(st, req_transport);
 
     switch (env->which_payload) {
     case uniodeck_proto_v1_ControlEnvelope_hello_tag: {
@@ -840,7 +1578,7 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
             ud_strlcpy(reply->payload.error_report.message, "unsupported protocol version",
                        sizeof(reply->payload.error_report.message));
             reply->payload.error_report.fatal = true;
-            rc = enqueue_control_env(&st->queue, reply, now_us);
+            rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
             break;
         }
         ud_strlcpy(st->current_session_id, h->session_id, sizeof(st->current_session_id));
@@ -863,15 +1601,8 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
                    sizeof(reply->payload.hello.agent_version));
         ud_strlcpy(reply->payload.hello.device_serial, st->cfg.device_serial,
                    sizeof(reply->payload.hello.device_serial));
-        bool tap_ready = false;
-        if (st->live_sync_initialized) {
-            pthread_mutex_lock(&st->live_mu);
-            tap_ready = st->dev_tap_ready;
-            pthread_mutex_unlock(&st->live_mu);
-        } else {
-            tap_ready = st->dev_tap_ready;
-        }
-        reply->payload.hello.tier = tap_ready
+        bool tap_video_ready = get_tap_video_ready_flag(st);
+        reply->payload.hello.tier = tap_video_ready
                                         ? uniodeck_proto_v1_DeviceTier_TIER_DEV_NATIVE_1
                                         : (st->bridge_2b_ready
                                                ? uniodeck_proto_v1_DeviceTier_TIER_PORTABLE_2B
@@ -882,45 +1613,14 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
         reply->payload.hello.is_resume = h->is_resume;
         reply->payload.hello.conn_epoch = st->current_conn_epoch;
         reply->payload.hello.resume_from_pts_us = h->resume_from_pts_us;
-        rc = enqueue_control_env(&st->queue, reply, now_us);
+        rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
 
         if (rc == UD_OK) {
             memset(reply, 0, sizeof(*reply));
             reply->request_id = env->request_id;
             reply->which_payload = uniodeck_proto_v1_ControlEnvelope_capabilities_tag;
-            (void)ud_capability_probe(&st->cfg, tap_ready, st->bridge_2b_ready,
-                                      &reply->payload.capabilities);
-            {
-                bool ub_avail = false;
-                bool ub_h264 = false;
-                char ub_eng[24];
-                uint32_t ub_lw = 0u, ub_lh = 0u, ub_fps = 0u;
-                ud_uitest_bridge_get_info(&st->uitest_bridge, &ub_avail, &ub_h264,
-                                          ub_eng, sizeof(ub_eng), &ub_lw, &ub_lh, &ub_fps);
-                if (ub_avail) {
-                    reply->payload.capabilities.utf8_ime = true;
-                    if (!tap_ready) {
-                        reply->payload.capabilities.display_primary = true;
-                        reply->payload.capabilities.input_uinput = true;
-                        reply->payload.capabilities.max_fps =
-                            (ub_fps > 0u) ? ub_fps : (ub_h264 ? 120u : 30u);
-                        if (ub_lw >= 64u && ub_lh >= 64u) {
-                            reply->payload.capabilities.primary_width = ub_lw;
-                            reply->payload.capabilities.primary_height = ub_lh;
-                        }
-                        if (reply->payload.capabilities.details_count < 16u) {
-                            uniodeck_proto_v1_CapabilityItem *it =
-                                &reply->payload.capabilities.details[reply->payload.capabilities.details_count++];
-                            ud_strlcpy(it->name, "uitest_ext", sizeof(it->name));
-                            it->available = true;
-                            ud_strlcpy(it->reason,
-                                       ub_eng[0] != '\0' ? ub_eng : (ub_h264 ? "h264_vs" : "copyscreen"),
-                                       sizeof(it->reason));
-                        }
-                    }
-                }
-            }
-            rc = enqueue_control_env(&st->queue, reply, now_us);
+            build_live_capability_manifest(st, &reply->payload.capabilities);
+            rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
         }
         if (rc == UD_OK && h->is_resume) {
             size_t replayed = 0u;
@@ -952,7 +1652,7 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
             }
         }
         reply->payload.pair_usb_tofu.paired_ok = paired_ok;
-        rc = enqueue_control_env(&st->queue, reply, now_us);
+        rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
         break;
     }
     case uniodeck_proto_v1_ControlEnvelope_network_endpoints_tag: {
@@ -964,7 +1664,7 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
                        sizeof(reply->payload.network_endpoints.wlan_ipv6));
         }
         reply->payload.network_endpoints.wlan_port = effective_wifi_port(st);
-        rc = enqueue_control_env(&st->queue, reply, now_us);
+        rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
         break;
     }
     case uniodeck_proto_v1_ControlEnvelope_ping_tag: {
@@ -972,11 +1672,12 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
         reply->payload.pong.seq = env->payload.ping.seq;
         reply->payload.pong.host_ts_us = env->payload.ping.host_ts_us;
         reply->payload.pong.device_pts_us = now_us;
-        rc = enqueue_control_env(&st->queue, reply, now_us);
+        rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
         break;
     }
     case uniodeck_proto_v1_ControlEnvelope_stream_control_tag: {
         const uniodeck_proto_v1_StreamControl *sc = &env->payload.stream_control;
+        bool clear_audio_queue = false;
         if (st->live_sync_initialized) {
             pthread_mutex_lock(&st->live_mu);
         }
@@ -1003,6 +1704,9 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
             }
         }
         if (sc->has_enable_audio) {
+            if (st->audio_enabled && !sc->enable_audio) {
+                clear_audio_queue = true;
+            }
             st->audio_enabled = sc->enable_audio;
         }
         if (sc->has_target_fps_primary && sc->target_fps_primary > 0u) {
@@ -1032,6 +1736,9 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
             pthread_cond_signal(&st->video_cv);
             pthread_cond_signal(&st->aux_cv);
             pthread_mutex_unlock(&st->live_mu);
+        }
+        if (clear_audio_queue) {
+            ud_prio_queue_clear_channel(&st->queue, UD_CH_AUDIO);
         }
         rc = UD_OK;
         break;
@@ -1097,7 +1804,7 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
             ud_strlcpy(reply->payload.utf8_text_commit.error, err_buf,
                        sizeof(reply->payload.utf8_text_commit.error));
         }
-        rc = enqueue_control_env(&st->queue, reply, now_us);
+        rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
         break;
     }
     case uniodeck_proto_v1_ControlEnvelope_clipboard_sync_tag: {
@@ -1114,11 +1821,20 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
                                             reply->payload.clipboard_sync.text,
                                             sizeof(reply->payload.clipboard_sync.text)) == UD_OK);
         }
-        rc = enqueue_control_env(&st->queue, reply, now_us);
+        rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
         break;
     }
     case uniodeck_proto_v1_ControlEnvelope_ui_tree_chunk_tag: {
         if (env->payload.ui_tree_chunk.is_request) {
+            char uitest_bin[256];
+            uitest_bin[0] = '\0';
+            if (st->ui_tree_sync_initialized) {
+                pthread_mutex_lock(&st->ui_tree_mu);
+                ud_strlcpy(uitest_bin, st->ui_tree_uitest_bin, sizeof(uitest_bin));
+                pthread_mutex_unlock(&st->ui_tree_mu);
+            } else {
+                ud_strlcpy(uitest_bin, st->ui_tree_uitest_bin, sizeof(uitest_bin));
+            }
             if (!ud_privacy_gate_ui_tree(&st->privacy)) {
                 reply->which_payload = uniodeck_proto_v1_ControlEnvelope_error_report_tag;
                 ud_strlcpy(reply->payload.error_report.code, "ERR_PRIVACY_BLANKED",
@@ -1126,50 +1842,42 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
                 ud_strlcpy(reply->payload.error_report.message, "ui tree blocked during privacy blank",
                            sizeof(reply->payload.error_report.message));
                 reply->payload.error_report.fatal = false;
-                rc = enqueue_control_env(&st->queue, reply, now_us);
+                rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
             } else if (st->cfg.enable_live_collectors &&
-                       access("/system/bin/uitest", X_OK) == 0) {
+                       uitest_bin[0] != '\0' &&
+                       access(uitest_bin, X_OK) == 0) {
                 clear_pending_ui_tree(st);
-                char ui_path[256];
-                int npath = snprintf(ui_path, sizeof(ui_path), "%s/live_ui.json",
-                                     st->cfg.state_dir);
-                bool dumped_ok = false;
-                if (npath > 0 && (size_t)npath < sizeof(ui_path)) {
-                    (void)unlink(ui_path);
-                    char bin[] = "/system/bin/uitest";
-                    char cmd[] = "dumpLayout";
-                    char flag_p[] = "-p";
-                    char *argv[] = {bin, cmd, flag_p, ui_path, NULL};
-                    ud_status_t est = ud_input_2a_exec_safe(bin, argv, 4000);
-                    if (est == UD_OK) {
-                        uint8_t *json_buf = NULL;
-                        size_t json_len = 0u;
-                        if (read_and_unlink_ui_json(ui_path, &json_buf, &json_len) == UD_OK &&
-                            json_buf != NULL && json_len > 0u) {
-                            const size_t chunk_cap =
-                                sizeof(reply->payload.ui_tree_chunk.json_chunk.bytes);
-                            st->pending_ui_json = json_buf;
-                            st->pending_ui_len = json_len;
-                            st->pending_ui_req_id = env->request_id;
-                            st->pending_ui_chunk_idx = 0u;
-                            st->pending_ui_total_chunks =
-                                (uint32_t)((json_len + chunk_cap - 1u) / chunk_cap);
-                            st->pending_ui_pts_us = now_us;
-                            rc = pump_pending_ui_tree(st);
-                            dumped_ok = true;
-                        }
-                    } else {
-                        (void)unlink(ui_path);
+                bool dispatched_async = false;
+                if (st->ui_tree_sync_initialized) {
+                    pthread_mutex_lock(&st->ui_tree_mu);
+                    uint64_t active_gen = active_conn_gen_for_transport_locked(st, req_transport);
+                    if (st->ui_tree_thread_running && active_gen != 0u) {
+                        st->ui_tree_cancel_gen++;
+                        clear_async_ui_tree_result_locked(st);
+                        st->ui_tree_req_gen = st->ui_tree_cancel_gen;
+                        st->ui_tree_req_conn_epoch = st->ui_tree_conn_epoch;
+                        st->ui_tree_req_transport = req_transport;
+                        st->ui_tree_req_conn_gen = active_gen;
+                        st->ui_tree_req_id = env->request_id;
+                        st->ui_tree_req_pts_us = now_us;
+                        st->ui_tree_job_pending = true;
+                        pthread_cond_signal(&st->ui_tree_cv);
+                        dispatched_async = true;
                     }
+                    pthread_mutex_unlock(&st->ui_tree_mu);
                 }
-                if (!dumped_ok) {
+                if (dispatched_async) {
+                    rc = UD_OK;
+                } else {
+                    /* Strictly never fall back to synchronous 4000ms dumpLayout on the main poll loop. */
                     reply->which_payload = uniodeck_proto_v1_ControlEnvelope_error_report_tag;
-                    ud_strlcpy(reply->payload.error_report.code, "ERR_UITEST_FAILED",
+                    ud_strlcpy(reply->payload.error_report.code, "ERR_UITEST_WORKER_UNAVAILABLE",
                                sizeof(reply->payload.error_report.code));
-                    ud_strlcpy(reply->payload.error_report.message, "uitest dumpLayout failed",
+                    ud_strlcpy(reply->payload.error_report.message,
+                               "async ui_tree worker unavailable",
                                sizeof(reply->payload.error_report.message));
                     reply->payload.error_report.fatal = false;
-                    rc = enqueue_control_env(&st->queue, reply, now_us);
+                    rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
                 }
             } else {
                 static const char k_min_tree[] = "{\"root\":{\"nodes\":[]}}";
@@ -1180,7 +1888,7 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
                 reply->payload.ui_tree_chunk.json_chunk.size = (pb_size_t)(sizeof(k_min_tree) - 1u);
                 memcpy(reply->payload.ui_tree_chunk.json_chunk.bytes,
                        k_min_tree, sizeof(k_min_tree) - 1u);
-                rc = enqueue_control_env(&st->queue, reply, now_us);
+                rc = enqueue_control_reply(st, req_transport, req_conn_gen, reply, now_us);
             }
         }
         break;
@@ -1201,51 +1909,6 @@ ud_status_t ud_transport_handle_control(ud_transport_state_t *st,
     free(env);
     free(reply);
     return rc;
-}
-
-static ud_status_t send_raw_all(int fd, const uint8_t *buf, size_t len)
-{
-    const uint64_t deadline_us = ud_monotonic_us() + 2000000ULL;
-    size_t sent = 0u;
-    while (sent < len) {
-        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                uint64_t now = ud_monotonic_us();
-                if (now >= deadline_us) {
-                    return UD_ERR_TIMEOUT;
-                }
-                int wait_ms = ud_poll_remaining_ms(deadline_us, now);
-                struct pollfd pfd;
-                pfd.fd = fd;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                int prc = poll(&pfd, 1, wait_ms);
-                if (prc == 0) {
-                    return UD_ERR_TIMEOUT;
-                }
-                if (prc < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    return UD_ERR_IO;
-                }
-                if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                    return UD_ERR_IO;
-                }
-                continue;
-            }
-            return UD_ERR_IO;
-        }
-        if (n == 0) {
-            return UD_ERR_IO;
-        }
-        sent += (size_t)n;
-    }
-    return UD_OK;
 }
 
 static ud_status_t recv_raw_exact(int fd, uint8_t *buf, size_t len, int timeout_ms)
@@ -1312,108 +1975,6 @@ ud_status_t ud_transport_recv_raw_exact(int fd,
                                         int timeout_ms)
 {
     return recv_raw_exact(fd, buf, len, timeout_ms);
-}
-
-static ud_status_t flush_queue_plaintext_fd(ud_transport_state_t *st, int fd)
-{
-    uint8_t *frame_buf = NULL;
-    size_t frame_cap = 0u;
-    ud_status_t rc = UD_OK;
-    for (;;) {
-        ud_mux_hdr_t hdr;
-        ud_status_t pst = ud_prio_queue_pop_dynamic(&st->queue,
-                                                    &hdr,
-                                                    &frame_buf,
-                                                    &frame_cap,
-                                                    UD_MUX_HDR_SIZE);
-        if (pst == UD_ERR_EMPTY) {
-            break;
-        }
-        if (pst != UD_OK) {
-            rc = pst;
-            break;
-        }
-        rc = ud_mux_encode_hdr(&hdr, frame_buf);
-        if (rc != UD_OK) {
-            break;
-        }
-        size_t total_len = UD_MUX_HDR_SIZE + (size_t)hdr.payload_len;
-        rc = send_raw_all(fd, frame_buf, total_len);
-        crypto_wipe(frame_buf, total_len);
-        if (rc != UD_OK) {
-            break;
-        }
-    }
-    if (frame_buf != NULL) {
-        crypto_wipe(frame_buf, frame_cap);
-        free(frame_buf);
-    }
-    return rc;
-}
-
-static ud_status_t flush_queue_noise_fd(ud_transport_state_t *st, int fd, ud_noise_session_t *sess)
-{
-    uint8_t *frame_buf = NULL;
-    size_t frame_cap = 0u;
-    uint8_t *ct = (uint8_t *)malloc(UD_NOISE_MAX_WIRE_LEN);
-    if (ct == NULL) {
-        return UD_ERR_IO;
-    }
-    ud_status_t rc = UD_OK;
-    for (;;) {
-        ud_mux_hdr_t hdr;
-        ud_status_t pst = ud_prio_queue_pop_dynamic(&st->queue,
-                                                    &hdr,
-                                                    &frame_buf,
-                                                    &frame_cap,
-                                                    UD_MUX_HDR_SIZE);
-        if (pst == UD_ERR_EMPTY) {
-            break;
-        }
-        if (pst != UD_OK) {
-            rc = pst;
-            break;
-        }
-        rc = ud_mux_encode_hdr(&hdr, frame_buf);
-        if (rc != UD_OK) {
-            break;
-        }
-        /* Split [16B hdr || payload] (up to 4 MiB) into <= UD_NOISE_CHUNK_PT_MAX packets */
-        size_t total_pt = UD_MUX_HDR_SIZE + (size_t)hdr.payload_len;
-        size_t off = 0u;
-        while (off < total_pt) {
-            size_t chunk = total_pt - off;
-            if (chunk > UD_NOISE_CHUNK_PT_MAX) {
-                chunk = UD_NOISE_CHUNK_PT_MAX;
-            }
-            size_t ct_len = 0u;
-            rc = ud_noise_session_encrypt(sess,
-                                          frame_buf + off,
-                                          chunk,
-                                          ct,
-                                          UD_NOISE_MAX_WIRE_LEN,
-                                          &ct_len);
-            if (rc != UD_OK) {
-                break;
-            }
-            rc = ud_noise_send_framed(fd, ct, ct_len);
-            if (rc != UD_OK) {
-                break;
-            }
-            off += chunk;
-        }
-        crypto_wipe(frame_buf, total_pt);
-        if (rc != UD_OK) {
-            break;
-        }
-    }
-    if (frame_buf != NULL) {
-        crypto_wipe(frame_buf, frame_cap);
-        free(frame_buf);
-    }
-    crypto_wipe(ct, UD_NOISE_MAX_WIRE_LEN);
-    free(ct);
-    return rc;
 }
 
 static ud_status_t dispatch_inbound_mux_frame(ud_transport_state_t *st,
@@ -1671,7 +2232,8 @@ typedef enum poll_slot_kind {
     POLL_KIND_WIFI_PENDING = 5,
     POLL_KIND_WAKE_PIPE = 6,
     POLL_KIND_DEV_TAP_LISTEN = 7,
-    POLL_KIND_DEV_TAP_CLIENT = 8
+    POLL_KIND_DEV_TAP_CLIENT = 8,
+    POLL_KIND_AUDIO_TAP_CLIENT = 9
 } poll_slot_kind_t;
 
 typedef enum last_tx_transport {
@@ -1680,31 +2242,126 @@ typedef enum last_tx_transport {
     LAST_TX_WIFI = 2
 } last_tx_transport_t;
 
-static ud_status_t flush_outbound_plaintext(ud_transport_state_t *st, int fd)
+/* The connection owns both the unfinished mux frame and its encrypted record.
+ * Never encrypt the same plaintext twice on short writes. */
+typedef struct {
+    uint8_t *frame, *wire;
+    size_t cap, len, off, wire_len, wire_off;
+    uint64_t progress_us;
+} tx_cursor_t;
+
+static void discard_tx(tx_cursor_t *tx)
 {
-    ud_status_t rc = flush_queue_plaintext_fd(st, fd);
-    while (rc == UD_OK && st->pending_ui_json != NULL) {
-        (void)pump_pending_ui_tree(st);
-        rc = flush_queue_plaintext_fd(st, fd);
-    }
-    if (rc != UD_OK) {
-        clear_pending_ui_tree(st);
-    }
-    return rc;
+    if (tx->frame) { crypto_wipe(tx->frame, tx->cap); free(tx->frame); }
+    if (tx->wire) { crypto_wipe(tx->wire, UD_NOISE_MAX_WIRE_LEN + 2u); free(tx->wire); }
+    memset(tx, 0, sizeof(*tx));
 }
 
-static ud_status_t flush_outbound_noise(ud_transport_state_t *st, int fd, ud_noise_session_t *sess)
+static ud_status_t flush_outbound(ud_transport_state_t *st, int fd, ud_noise_session_t *sess,
+                                  tx_cursor_t *tx, bool take_new,
+                                  ud_tx_transport_t transport, uint64_t active_conn_gen)
 {
-    ud_status_t rc = flush_queue_noise_fd(st, fd, sess);
-    while (rc == UD_OK && st->pending_ui_json != NULL) {
-        (void)pump_pending_ui_tree(st);
-        rc = flush_queue_noise_fd(st, fd, sess);
+    size_t budget = 256u * 1024u;
+    uint64_t deadline = ud_monotonic_us() + 2000u;
+    while (budget && ud_monotonic_us() < deadline) {
+        if (!tx->len) {
+            prune_stale_bound_outbound(st);
+            bool popped = false;
+            ud_mux_hdr_t hdr;
+            if (transport != UD_TX_TRANSPORT_NONE && active_conn_gen != 0u) {
+                if (st->pending_ui_json != NULL &&
+                    st->pending_ui_transport == transport &&
+                    st->pending_ui_conn_gen == active_conn_gen &&
+                    !has_bound_ctrl_item_for(st, transport, active_conn_gen)) {
+                    if (pump_pending_ui_tree(st) != UD_OK) {
+                        return UD_ERR_IO;
+                    }
+                }
+                ud_status_t brc = pop_bound_control_for(st, transport, active_conn_gen,
+                                                        &hdr, &tx->frame, &tx->cap,
+                                                        UD_MUX_HDR_SIZE);
+                if (brc == UD_OK) {
+                    popped = true;
+                } else if (brc != UD_ERR_EMPTY) {
+                    return UD_ERR_IO;
+                }
+            }
+            if (!popped) {
+                if (!take_new) break;
+                ud_status_t rc = ud_prio_queue_pop_dynamic(&st->queue, &hdr, &tx->frame,
+                                                           &tx->cap, UD_MUX_HDR_SIZE);
+                if (rc == UD_ERR_EMPTY) break;
+                if (rc != UD_OK) return UD_ERR_IO;
+            }
+            if (ud_mux_encode_hdr(&hdr, tx->frame) != UD_OK) return UD_ERR_IO;
+            tx->len = UD_MUX_HDR_SIZE + (size_t)hdr.payload_len;
+            tx->progress_us = ud_monotonic_us();
+        }
+        if (sess && !tx->wire_len) {
+            if (!tx->wire) tx->wire = malloc(UD_NOISE_MAX_WIRE_LEN + 2u);
+            if (!tx->wire) return UD_ERR_IO;
+            size_t chunk = tx->len - tx->off;
+            if (chunk > UD_NOISE_CHUNK_PT_MAX) chunk = UD_NOISE_CHUNK_PT_MAX;
+            size_t encrypted = 0;
+            if (ud_noise_session_encrypt(sess, tx->frame + tx->off, chunk, tx->wire + 2,
+                                         UD_NOISE_MAX_WIRE_LEN, &encrypted) != UD_OK) return UD_ERR_IO;
+            ud_store16_be(tx->wire, (uint16_t)encrypted);
+            tx->wire_len = encrypted + 2;
+            tx->off += chunk;
+        }
+        size_t left = sess ? tx->wire_len - tx->wire_off : tx->len - tx->off;
+        uint8_t *ptr = sess ? tx->wire + tx->wire_off : tx->frame + tx->off;
+        ssize_t n = send(fd, ptr, left < budget ? left : budget, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return ud_monotonic_us() - tx->progress_us >= 2000000u ? UD_ERR_TIMEOUT : UD_OK;
+        }
+        if (n <= 0) return UD_ERR_IO;
+        tx->progress_us = ud_monotonic_us();
+        budget -= (size_t)n;
+        if (sess) {
+            tx->wire_off += (size_t)n;
+            if (tx->wire_off == tx->wire_len) tx->wire_off = tx->wire_len = 0;
+        } else {
+            tx->off += (size_t)n;
+        }
+        if (tx->off == tx->len && !tx->wire_len) {
+            crypto_wipe(tx->frame, tx->len);
+            tx->len = tx->off = 0;
+        }
     }
-    if (rc != UD_OK) {
-        clear_pending_ui_tree(st);
-    }
-    return rc;
+    return UD_OK;
 }
+
+static size_t kmsg_share(size_t budget, bool *prefer_kmsg)
+{
+    size_t share = (budget + (*prefer_kmsg ? 1u : 0u)) / 2u;
+    if (budget % 2u) *prefer_kmsg = !*prefer_kmsg;
+    return share;
+}
+
+#ifdef UNIODECK_TESTING
+bool ud_test_slow_writer(ud_transport_state_t *st, int fd, int peer)
+{
+    tx_cursor_t tx = {0};
+    bool prefer = true;
+    size_t k = 0;
+    for (int i = 0; i < 100; ++i) k += kmsg_share(1, &prefer);
+    uint64_t start = ud_monotonic_us();
+    bool ok = k == 50 &&
+              flush_outbound(st, fd, NULL, &tx, true, UD_TX_TRANSPORT_NONE, 0u) == UD_OK &&
+              tx.len && tx.off && tx.off < tx.len && ud_monotonic_us() - start < 100000u;
+    size_t expected = tx.len, received = 0;
+    uint8_t buf[8192];
+    for (size_t i = 0; i < 2048 && received < expected; ++i) {
+        ssize_t n = recv(peer, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) received += (size_t)n;
+        if (flush_outbound(st, fd, NULL, &tx, true, UD_TX_TRANSPORT_NONE, 0u) != UD_OK) break;
+    }
+    discard_tx(&tx);
+    return ok && received == expected;
+}
+#endif
 
 static void set_live_active_client(ud_transport_state_t *st, bool active)
 {
@@ -1724,7 +2381,9 @@ static void set_live_active_client(ud_transport_state_t *st, bool active)
     pthread_mutex_unlock(&st->live_mu);
 }
 
-static void on_client_disconnected(ud_transport_state_t *st, bool any_client_remains)
+static void on_client_disconnected(ud_transport_state_t *st,
+                                   ud_tx_transport_t disconnected_transport,
+                                   bool any_client_remains)
 {
     if (st == NULL) {
         return;
@@ -1741,12 +2400,25 @@ static void on_client_disconnected(ud_transport_state_t *st, bool any_client_rem
         pthread_mutex_lock(&st->live_mu);
         st->allow_human_lockscreen_preview = false;
         st->live_has_active_client = any_client_remains;
+        if (!any_client_remains) {
+            st->audio_enabled = false;
+        }
         pthread_cond_signal(&st->video_cv);
         pthread_cond_signal(&st->aux_cv);
         pthread_mutex_unlock(&st->live_mu);
     } else {
         st->allow_human_lockscreen_preview = false;
         st->live_has_active_client = any_client_remains;
+        if (!any_client_remains) {
+            st->audio_enabled = false;
+        }
+    }
+    /* Always invalidate per-transport connection generation, cancel in-flight worker job
+     * belonging to the disconnected/replaced transport, and discard bound/pending residue. */
+    (void)update_transport_conn_gen(st, disconnected_transport, false, !any_client_remains);
+    if (!any_client_remains) {
+        ud_prio_queue_clear_channel(&st->queue, UD_CH_CONTROL);
+        ud_prio_queue_clear_channel(&st->queue, UD_CH_AUDIO);
     }
 }
 
@@ -2010,123 +2682,6 @@ static void wake_main_poll(const ud_transport_state_t *st)
     }
 }
 
-typedef struct ud_log_dedup_ring {
-    uint64_t hashes[UD_LOG_DEDUP_SLOTS];
-    size_t write_idx;
-    size_t count;
-} ud_log_dedup_ring_t;
-
-static uint64_t fnv1a_64_tagged(uint8_t tag, const char *data, size_t len)
-{
-    uint64_t h = 14695981039346656037ULL;
-    h ^= (uint64_t)tag;
-    h *= 1099511628211ULL;
-    for (size_t i = 0u; i < len; ++i) {
-        h ^= (uint64_t)(uint8_t)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-static bool log_dedup_is_new(ud_log_dedup_ring_t *ring,
-                             uint8_t source_id,
-                             const char *line,
-                             size_t len)
-{
-    if (ring == NULL) {
-        return true;
-    }
-    uint64_t h = fnv1a_64_tagged(source_id, line, len);
-    for (size_t i = 0u; i < ring->count; ++i) {
-        if (ring->hashes[i] == h) {
-            return false;
-        }
-    }
-    ring->hashes[ring->write_idx] = h;
-    ring->write_idx = (ring->write_idx + 1u) % UD_LOG_DEDUP_SLOTS;
-    if (ring->count < UD_LOG_DEDUP_SLOTS) {
-        ring->count++;
-    }
-    return true;
-}
-
-static bool line_contains_icase(const char *line, size_t len, const char *needle)
-{
-    size_t nlen = strlen(needle);
-    if (nlen == 0u || len < nlen) {
-        return false;
-    }
-    for (size_t i = 0u; i + nlen <= len; ++i) {
-        size_t j = 0u;
-        while (j < nlen &&
-               tolower((unsigned char)line[i + j]) == tolower((unsigned char)needle[j])) {
-            j++;
-        }
-        if (j == nlen) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool is_benign_hilog_init_succ(const char *line, size_t len)
-{
-    return line_contains_icase(line, len, "ffrt_hcs_init") &&
-           line_contains_icase(line, len, "init succ");
-}
-
-static uint8_t classify_hilog_level(const char *line, size_t len)
-{
-    if (is_benign_hilog_init_succ(line, len)) {
-        return UD_LOG_LEVEL_INFO;
-    }
-    size_t tok_idx = 0u;
-    size_t i = 0u;
-    while (i < len) {
-        while (i < len && isspace((unsigned char)line[i])) {
-            i++;
-        }
-        if (i >= len) {
-            break;
-        }
-        size_t start = i;
-        while (i < len && !isspace((unsigned char)line[i])) {
-            i++;
-        }
-        if (tok_idx == 4u && (i - start) == 1u) {
-            switch (line[start]) {
-            case 'F': return UD_LOG_LEVEL_FATAL;
-            case 'E': return UD_LOG_LEVEL_ERROR;
-            case 'W': return UD_LOG_LEVEL_WARN;
-            case 'D': return UD_LOG_LEVEL_DEBUG;
-            default:  return UD_LOG_LEVEL_INFO;
-            }
-        }
-        tok_idx++;
-    }
-    return UD_LOG_LEVEL_INFO;
-}
-
-static uint8_t classify_kmsg_level(const char *line, size_t len)
-{
-    if (line_contains_icase(line, len, "<0>") ||
-        line_contains_icase(line, len, "<1>") ||
-        line_contains_icase(line, len, "<2>")) {
-        return UD_LOG_LEVEL_FATAL;
-    }
-    if (line_contains_icase(line, len, "<3>")) {
-        return UD_LOG_LEVEL_ERROR;
-    }
-    if (line_contains_icase(line, len, "<4>") ||
-        line_contains_icase(line, len, "<5>")) {
-        return UD_LOG_LEVEL_WARN;
-    }
-    if (line_contains_icase(line, len, "<7>")) {
-        return UD_LOG_LEVEL_DEBUG;
-    }
-    return UD_LOG_LEVEL_INFO;
-}
-
 static uint64_t next_monotonic_pts(uint64_t *last_pts, uint64_t now_us)
 {
     uint64_t pts = (now_us > *last_pts) ? now_us : (*last_pts + 1ULL);
@@ -2134,113 +2689,38 @@ static uint64_t next_monotonic_pts(uint64_t *last_pts, uint64_t now_us)
     return pts;
 }
 
-static bool poll_ohos_hilog_source(ud_transport_state_t *st,
-                                   bool is_kmsg,
-                                   ud_log_dedup_ring_t *dedup,
-                                   char *buf,
-                                   size_t buf_cap,
-                                   uint64_t *io_last_pts)
+typedef struct ud_live_log_emit_ctx {
+    ud_transport_state_t *st;
+    uint64_t *last_pts;
+    uint64_t now_us;
+    uint64_t wall_ms;
+    bool emitted_any;
+} ud_live_log_emit_ctx_t;
+
+static void on_live_log_stream_line(uint8_t source_id,
+                                    uint8_t level,
+                                    const char *line,
+                                    size_t line_len,
+                                    void *user_ctx)
 {
-    char bin[] = "/system/bin/hilog";
-    char flag_t[] = "-t";
-    char arg_kmsg[] = "kmsg";
-    char flag_z[] = "-z";
-    char arg_hilog_z[] = "64";
-    char arg_kmsg_z[] = "48";
-    /* Note: OHOS hilog rejects combining -x with -z (CODE -31); -z already exits after tailing */
-    char *argv_hilog[] = {bin, flag_z, arg_hilog_z, NULL};
-    char *argv_kmsg[] = {bin, flag_t, arg_kmsg, flag_z, arg_kmsg_z, NULL};
-
-    size_t out_len = 0u;
-    ud_status_t rc = ud_input_2a_exec_capture(bin,
-                                              is_kmsg ? argv_kmsg : argv_hilog,
-                                              1200,
-                                              true,
-                                              buf,
-                                              buf_cap,
-                                              &out_len);
-    if (rc != UD_OK || out_len == 0u) {
-        return false;
+    ud_live_log_emit_ctx_t *ctx = (ud_live_log_emit_ctx_t *)user_ctx;
+    if (ctx == NULL || ctx->st == NULL || line == NULL || line_len == 0u) {
+        return;
     }
-
-    size_t start_off = 0u;
-    if (out_len == buf_cap - 1u) {
-        /* Rolling tail wrapped: discard truncated leading partial line */
-        while (start_off < out_len && buf[start_off] != '\n') {
-            start_off++;
-        }
-        if (start_off < out_len) {
-            start_off++;
-        }
+    uint64_t pts = next_monotonic_pts(ctx->last_pts, ctx->now_us);
+    ud_status_t est = ud_log_collector_emit(&ctx->st->logs,
+                                            source_id,
+                                            level,
+                                            pts,
+                                            ctx->wall_ms,
+                                            line,
+                                            line_len,
+                                            &ctx->st->privacy,
+                                            &ctx->st->ring,
+                                            &ctx->st->queue);
+    if (est == UD_OK) {
+        ctx->emitted_any = true;
     }
-
-    /* Collect up to last UD_LIVE_LOG_TAIL_LINES non-empty lines in circular order */
-    size_t line_starts[UD_LIVE_LOG_TAIL_LINES];
-    size_t line_lens[UD_LIVE_LOG_TAIL_LINES];
-    size_t tail_head = 0u;
-    size_t tail_count = 0u;
-
-    size_t pos = start_off;
-    while (pos < out_len) {
-        size_t end = pos;
-        while (end < out_len && buf[end] != '\n' && buf[end] != '\r') {
-            end++;
-        }
-        size_t llen = end - pos;
-        if (llen > 0u) {
-            size_t slot = (tail_head + tail_count) % UD_LIVE_LOG_TAIL_LINES;
-            if (tail_count == UD_LIVE_LOG_TAIL_LINES) {
-                tail_head = (tail_head + 1u) % UD_LIVE_LOG_TAIL_LINES;
-            } else {
-                tail_count++;
-            }
-            line_starts[slot] = pos;
-            line_lens[slot] = llen;
-        }
-        pos = end + 1u;
-    }
-
-    bool emitted_any = false;
-    uint64_t wall_ms = ud_wall_ms();
-    uint64_t now_us = ud_monotonic_us();
-
-    for (size_t i = 0u; i < tail_count; ++i) {
-        size_t slot = (tail_head + i) % UD_LIVE_LOG_TAIL_LINES;
-        const char *lptr = buf + line_starts[slot];
-        size_t llen = line_lens[slot];
-
-        uint8_t src_id = is_kmsg ? UD_LOG_SRC_KMSG : UD_LOG_SRC_HILOG;
-        uint8_t lvl = is_benign_hilog_init_succ(lptr, llen)
-                          ? UD_LOG_LEVEL_INFO
-                          : (is_kmsg ? classify_kmsg_level(lptr, llen)
-                                     : classify_hilog_level(lptr, llen));
-        if (is_kmsg && line_contains_icase(lptr, llen, "avc:")) {
-            src_id = UD_LOG_SRC_AVC;
-            lvl = UD_LOG_LEVEL_WARN;
-        }
-
-        if (!log_dedup_is_new(dedup, src_id, lptr, llen)) {
-            continue;
-        }
-
-        uint64_t pts = next_monotonic_pts(io_last_pts, now_us);
-        ud_status_t est = ud_log_collector_emit(&st->logs,
-                                                src_id,
-                                                lvl,
-                                                pts,
-                                                wall_ms,
-                                                lptr,
-                                                llen,
-                                                &st->privacy,
-                                                &st->ring,
-                                                &st->queue);
-        if (est == UD_OK) {
-            emitted_any = true;
-        }
-    }
-
-    crypto_wipe(buf, out_len);
-    return emitted_any;
 }
 
 static void record_live_fps_sample(ud_transport_state_t *st, size_t disp_idx, uint64_t now_us)
@@ -2417,7 +2897,7 @@ static void *video_capture_thread(void *arg)
         bool active = st->live_has_active_client;
         bool vid_pri = st->video_primary_enabled;
         bool vid_sec = st->video_secondary_enabled;
-        bool tap_ready = st->dev_tap_ready;
+        bool tap_video_ready = st->dev_tap_video_ready;
         bool allow_preview = st->allow_human_lockscreen_preview;
         uint32_t target_fps_pri = st->target_fps_primary;
         uint32_t max_br_kbps_pri = st->max_bitrate_kbps_primary;
@@ -2435,8 +2915,8 @@ static void *video_capture_thread(void *arg)
             continue;
         }
 
-        /* Manage uitest extension streaming lifecycle (0% CPU when idle or dev_tap active) */
-        if (!vid_pri || tap_ready) {
+        /* Manage uitest extension streaming lifecycle (only stops for video dev_tap, NEVER audio tap) */
+        if (!vid_pri || tap_video_ready) {
             if (ud_uitest_bridge_is_streaming(&st->uitest_bridge)) {
                 (void)ud_uitest_bridge_stop_stream(&st->uitest_bridge);
             }
@@ -2525,7 +3005,7 @@ static void *video_capture_thread(void *arg)
                     woke_main = true;
                 }
             }
-        } else if (!tap_ready) {
+        } else if (!tap_video_ready) {
             /* Primary: when uitest_bridge is streaming, frames arrive via on_uitest_frame_cb (no snapshot_display fork!) */
             if (vid_pri && !ub_streaming && ud_capture_2a_should_capture(&st->cap2a, now_us)) {
                 if (capture_and_enqueue_display(st, &st->cap2a, 0u,
@@ -2563,7 +3043,7 @@ static void *video_capture_thread(void *arg)
         }
 
         uint32_t sleep_ms = 150u;
-        if (!tap_ready && (!blanked || allow_preview)) {
+        if (!tap_video_ready && (!blanked || allow_preview)) {
             now_us = ud_monotonic_us();
             sleep_ms = 250u;
             if (vid_pri && !ub_streaming) {
@@ -2602,12 +3082,13 @@ static void *video_capture_thread(void *arg)
 static void *aux_collector_thread(void *arg)
 {
     ud_transport_state_t *st = (ud_transport_state_t *)arg;
-    ud_log_dedup_ring_t *log_dedup =
-        (ud_log_dedup_ring_t *)calloc(1u, sizeof(ud_log_dedup_ring_t));
-    char *hilog_buf = (char *)malloc(UD_LIVE_HILOG_BUF_CAP);
+    bool prefer_kmsg = true;
+    ud_log_stream_t hilog_stream;
+    ud_log_stream_t kmsg_stream;
+    bool hilog_ready = (ud_log_stream_init(&hilog_stream, false) == UD_OK);
+    bool kmsg_ready = (ud_log_stream_init(&kmsg_stream, true) == UD_OK);
 
     uint64_t last_privacy_probe_us = 0u;
-    uint64_t last_log_poll_us = 0u;
     uint64_t last_ring_pts = 0u;
     bool had_active_client = false;
 
@@ -2615,6 +3096,18 @@ static void *aux_collector_thread(void *arg)
         pthread_mutex_lock(&st->live_mu);
         while (!st->live_stop && !ud_daemon_should_stop() && !st->live_has_active_client) {
             had_active_client = false;
+            if ((hilog_ready && ud_log_stream_is_running(&hilog_stream)) ||
+                (kmsg_ready && ud_log_stream_is_running(&kmsg_stream))) {
+                pthread_mutex_unlock(&st->live_mu);
+                if (hilog_ready) {
+                    ud_log_stream_stop(&hilog_stream);
+                }
+                if (kmsg_ready) {
+                    ud_log_stream_stop(&kmsg_stream);
+                }
+                pthread_mutex_lock(&st->live_mu);
+                continue;
+            }
             (void)pthread_cond_wait(&st->aux_cv, &st->live_mu);
         }
         if (st->live_stop || ud_daemon_should_stop()) {
@@ -2710,20 +3203,69 @@ static void *aux_collector_thread(void *arg)
             }
         }
 
-        /* 3. Incremental multi-source OHOS logs (every 1500ms, 1024-slot FNV-1a dedup) */
+        /* 3. Persistent non-blocking streaming OHOS logs (zero polling drops, bounded batch) */
+        bool log_burst_active = false;
+        bool log_queue_congested = false;
         now_us = ud_monotonic_us();
-        if (hilog_buf != NULL && !live_should_stop(st) &&
-            (last_log_poll_us == 0u ||
-             (now_us >= last_log_poll_us && (now_us - last_log_poll_us) >= UD_LIVE_LOG_INTERVAL))) {
-            last_log_poll_us = now_us;
-            if (poll_ohos_hilog_source(st, false, log_dedup, hilog_buf,
-                                       UD_LIVE_HILOG_BUF_CAP, &last_ring_pts)) {
-                woke_main = true;
+        if (!live_should_stop(st)) {
+            if (hilog_ready) {
+                (void)ud_log_stream_ensure_started(&hilog_stream, now_us);
             }
-            if (!live_should_stop(st) &&
-                poll_ohos_hilog_source(st, true, log_dedup, hilog_buf,
-                                       UD_LIVE_HILOG_BUF_CAP, &last_ring_pts)) {
-                woke_main = true;
+            if (kmsg_ready) {
+                (void)ud_log_stream_ensure_started(&kmsg_stream, now_us);
+            }
+
+            size_t queued_logs = ud_prio_queue_channel_count(&st->queue, UD_CH_LOGS);
+            size_t free_slots = (queued_logs < UD_PRIO_Q_SLOTS_PER_CH)
+                                    ? (UD_PRIO_Q_SLOTS_PER_CH - queued_logs)
+                                    : 0u;
+            size_t budget = (free_slots < UD_LOG_STREAM_BATCH_CAP)
+                                ? free_slots
+                                : UD_LOG_STREAM_BATCH_CAP;
+            if (budget > 0u) {
+                ud_live_log_emit_ctx_t lctx;
+                lctx.st = st;
+                lctx.last_pts = &last_ring_pts;
+                lctx.now_us = now_us;
+                lctx.wall_ms = ud_wall_ms();
+                lctx.emitted_any = false;
+
+                size_t kmsg_cap = kmsg_share(budget, &prefer_kmsg);
+                size_t kmsg_emitted = 0u;
+                if (kmsg_cap && kmsg_ready && ud_log_stream_is_running(&kmsg_stream)) {
+                    (void)ud_log_stream_drain(&kmsg_stream, now_us, kmsg_cap,
+                                              on_live_log_stream_line, &lctx, &kmsg_emitted);
+                }
+
+                size_t hilog_cap = budget - kmsg_emitted;
+                size_t hilog_emitted = 0u;
+                if (hilog_cap > 0u && hilog_ready && ud_log_stream_is_running(&hilog_stream)) {
+                    (void)ud_log_stream_drain(&hilog_stream, now_us, hilog_cap,
+                                              on_live_log_stream_line, &lctx, &hilog_emitted);
+                }
+
+                size_t rem_cap = budget - (kmsg_emitted + hilog_emitted);
+                size_t kmsg_extra = 0u;
+                if (rem_cap > 0u && kmsg_ready && ud_log_stream_is_running(&kmsg_stream)) {
+                    (void)ud_log_stream_drain(&kmsg_stream, now_us, rem_cap,
+                                              on_live_log_stream_line, &lctx, &kmsg_extra);
+                }
+
+                if (lctx.emitted_any) {
+                    woke_main = true;
+                }
+                if ((kmsg_emitted + hilog_emitted + kmsg_extra) >= budget ||
+                    (hilog_ready && ud_log_stream_has_pending(&hilog_stream)) ||
+                    (kmsg_ready && ud_log_stream_has_pending(&kmsg_stream))) {
+                    log_burst_active = true;
+                    if (free_slots < UD_LOG_STREAM_BATCH_CAP) {
+                        log_queue_congested = true;
+                    }
+                }
+            } else if ((hilog_ready && ud_log_stream_is_running(&hilog_stream)) ||
+                       (kmsg_ready && ud_log_stream_is_running(&kmsg_stream))) {
+                log_burst_active = true;
+                log_queue_congested = true;
             }
         }
 
@@ -2731,24 +3273,30 @@ static void *aux_collector_thread(void *arg)
             wake_main_poll(st);
         }
 
+        uint32_t wait_ms = 200u;
+        if (log_burst_active) {
+            wait_ms = log_queue_congested ? 5u : 2u;
+        } else if ((hilog_ready && ud_log_stream_is_running(&hilog_stream)) ||
+                   (kmsg_ready && ud_log_stream_is_running(&kmsg_stream))) {
+            wait_ms = 50u;
+        }
+
         pthread_mutex_lock(&st->live_mu);
         if (!st->live_stop && !ud_daemon_should_stop() && st->live_has_active_client) {
             struct timespec ts;
             if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-                add_ms_to_timespec(&ts, 200u);
+                add_ms_to_timespec(&ts, wait_ms);
                 (void)pthread_cond_timedwait(&st->aux_cv, &st->live_mu, &ts);
             }
         }
         pthread_mutex_unlock(&st->live_mu);
     }
 
-    if (hilog_buf != NULL) {
-        crypto_wipe(hilog_buf, UD_LIVE_HILOG_BUF_CAP);
-        free(hilog_buf);
+    if (hilog_ready) {
+        ud_log_stream_destroy(&hilog_stream);
     }
-    if (log_dedup != NULL) {
-        crypto_wipe(log_dedup, sizeof(*log_dedup));
-        free(log_dedup);
+    if (kmsg_ready) {
+        ud_log_stream_destroy(&kmsg_stream);
     }
     return NULL;
 }
@@ -2825,6 +3373,44 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
         }
     }
 
+    pthread_t ui_tree_thread;
+    bool ui_tree_thread_started = false;
+    if (st->cfg.enable_live_collectors && st->ui_tree_sync_initialized) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+        st->ui_tree_stop = false;
+        st->ui_tree_job_pending = false;
+        clear_async_ui_tree_result_locked(st);
+        st->ui_tree_thread_running = true;
+        pthread_mutex_unlock(&st->ui_tree_mu);
+
+        pthread_attr_t uattr;
+        bool has_uattr = (pthread_attr_init(&uattr) == 0);
+        if (has_uattr) {
+            (void)pthread_attr_setstacksize(&uattr, 512u * 1024u);
+        }
+        bool force_fail_ui_tree_thread = false;
+#ifdef UNIODECK_TESTING
+        {
+            const char *fail_ui_env = getenv("UNIODECK_TEST_FAIL_UI_TREE_THREAD");
+            if (fail_ui_env != NULL && strcmp(fail_ui_env, "1") == 0) {
+                force_fail_ui_tree_thread = true;
+            }
+        }
+#endif
+        if (!force_fail_ui_tree_thread &&
+            pthread_create(&ui_tree_thread, has_uattr ? &uattr : NULL,
+                           ui_tree_worker_thread, st) == 0) {
+            ui_tree_thread_started = true;
+        } else {
+            pthread_mutex_lock(&st->ui_tree_mu);
+            st->ui_tree_thread_running = false;
+            pthread_mutex_unlock(&st->ui_tree_mu);
+        }
+        if (has_uattr) {
+            pthread_attr_destroy(&uattr);
+        }
+    }
+
     pthread_t video_thread;
     pthread_t aux_thread;
     bool video_thread_started = false;
@@ -2882,15 +3468,18 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
     }
 
     int uds_client_fd = -1;
+    uint64_t uds_conn_gen = 0u;
     size_t uds_rx_used = 0u;
 
     int wifi_active_fd = -1;
+    uint64_t wifi_conn_gen = 0u;
     size_t wifi_rx_used = 0u;
     uint8_t wifi_len_buf[2] = {0, 0};
     size_t wifi_len_got = 0u;
     uint16_t wifi_frame_len = 0u;
     size_t wifi_wire_got = 0u;
 
+    tx_cursor_t wifi_tx = {0}, uds_tx = {0};
     last_tx_transport_t last_tx = LAST_TX_NONE;
     int served = 0;
     ud_status_t rc = UD_OK;
@@ -2904,13 +3493,37 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
         uint64_t now_us = ud_monotonic_us();
         prune_expired_pending_conns(st, pending, now_us);
 
-        /* Flush any asynchronously enqueued outbound frames (video/telemetry/logs/ui_tree) */
-        if (ud_prio_queue_total_count(&st->queue) > 0u || st->pending_ui_json != NULL) {
-            if ((last_tx == LAST_TX_WIFI && wifi_active_fd >= 0) ||
-                (uds_client_fd < 0 && wifi_active_fd >= 0)) {
-                if (flush_outbound_noise(st, wifi_active_fd, &st->active_noise) != UD_OK) {
+        /* Throttled non-blocking connect to reverse read-only audio tap server (0 CPU when disabled) */
+        if (st->audio_tap.enabled && st->audio_tap.fd < 0) {
+            if (ud_audio_tap_try_connect(&st->audio_tap, now_us) == UD_OK) {
+                bool has_host = (uds_client_fd >= 0 || wifi_active_fd >= 0);
+                sync_tap_readiness_and_push_caps(st,
+                                                 get_tap_video_ready_flag(st),
+                                                 true,
+                                                 has_host,
+                                                 now_us);
+            }
+        }
+
+        /* Drain any asynchronously completed UI tree capture before flushing outbound frames */
+        drain_completed_ui_tree(st);
+        prune_stale_bound_outbound(st);
+
+        /* Flush any asynchronously enqueued outbound frames (video/telemetry/logs/bound ui_tree) */
+        bool has_bound_wifi = (wifi_active_fd >= 0) &&
+                              has_bound_outbound_for(st, UD_TX_TRANSPORT_WIFI, wifi_conn_gen);
+        bool has_bound_uds = (uds_client_fd >= 0) &&
+                             has_bound_outbound_for(st, UD_TX_TRANSPORT_UDS, uds_conn_gen);
+        bool queued = ud_prio_queue_total_count(&st->queue) > 0u;
+        bool to_wifi = wifi_active_fd >= 0 && (last_tx == LAST_TX_WIFI || uds_client_fd < 0);
+        if (queued || has_bound_wifi || has_bound_uds || wifi_tx.len || uds_tx.len) {
+            if (wifi_active_fd >= 0 && (to_wifi || has_bound_wifi || wifi_tx.len)) {
+                if (flush_outbound(st, wifi_active_fd, &st->active_noise, &wifi_tx, to_wifi,
+                                   UD_TX_TRANSPORT_WIFI, wifi_conn_gen) != UD_OK) {
+                    discard_tx(&wifi_tx);
                     close(wifi_active_fd);
                     wifi_active_fd = -1;
+                    wifi_conn_gen = 0u;
                     served++;
                     ud_noise_session_wipe(&st->active_noise);
                     crypto_wipe(wifi_rx_stream, wifi_rx_cap);
@@ -2920,16 +3533,22 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     wifi_len_got = 0u;
                     wifi_frame_len = 0u;
                     wifi_wire_got = 0u;
-                    on_client_disconnected(st, uds_client_fd >= 0 || wifi_active_fd >= 0);
+                    on_client_disconnected(st, UD_TX_TRANSPORT_WIFI,
+                                           uds_client_fd >= 0 || wifi_active_fd >= 0);
                 }
-            } else if (uds_client_fd >= 0) {
-                if (flush_outbound_plaintext(st, uds_client_fd) != UD_OK) {
+            }
+            if (uds_client_fd >= 0 && (!to_wifi || has_bound_uds || uds_tx.len)) {
+                if (flush_outbound(st, uds_client_fd, NULL, &uds_tx, !to_wifi,
+                                   UD_TX_TRANSPORT_UDS, uds_conn_gen) != UD_OK) {
+                    discard_tx(&uds_tx);
                     close(uds_client_fd);
                     uds_client_fd = -1;
+                    uds_conn_gen = 0u;
                     served++;
                     crypto_wipe(uds_rx_stream, uds_rx_cap);
                     uds_rx_used = 0u;
-                    on_client_disconnected(st, uds_client_fd >= 0 || wifi_active_fd >= 0);
+                    on_client_disconnected(st, UD_TX_TRANSPORT_UDS,
+                                           uds_client_fd >= 0 || wifi_active_fd >= 0);
                 }
             }
         }
@@ -2963,7 +3582,7 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
         }
         if (uds_client_fd >= 0) {
             pfds[nfds].fd = uds_client_fd;
-            pfds[nfds].events = POLLIN;
+            pfds[nfds].events = POLLIN | (uds_tx.len ? POLLOUT : 0);
             pfds[nfds].revents = 0;
             kinds[nfds] = POLL_KIND_UDS_CLIENT;
             kind_idx[nfds] = 0u;
@@ -2980,7 +3599,7 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
         }
         if (wifi_active_fd >= 0) {
             pfds[nfds].fd = wifi_active_fd;
-            pfds[nfds].events = POLLIN;
+            pfds[nfds].events = POLLIN | (wifi_tx.len ? POLLOUT : 0);
             pfds[nfds].revents = 0;
             kinds[nfds] = POLL_KIND_WIFI_ACTIVE;
             kind_idx[nfds] = 0u;
@@ -3004,6 +3623,14 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
             nfds++;
             any_active = true;
         }
+        if (st->audio_tap.fd >= 0) {
+            pfds[nfds].fd = st->audio_tap.fd;
+            pfds[nfds].events = st->audio_tap.connecting ? POLLOUT : POLLIN;
+            pfds[nfds].revents = 0;
+            kinds[nfds] = POLL_KIND_AUDIO_TAP_CLIENT;
+            kind_idx[nfds] = 0u;
+            nfds++;
+        }
 
         int poll_timeout_ms = any_active ? 25 : 100;
         for (size_t i = 0; i < UD_NOISE_MAX_PENDING; ++i) {
@@ -3024,6 +3651,16 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
             }
         }
 
+        bool next_to_wifi = wifi_active_fd >= 0 && (last_tx == LAST_TX_WIFI || uds_client_fd < 0);
+        bool more_wifi = wifi_active_fd >= 0 && !wifi_tx.len &&
+                         (has_bound_outbound_for(st, UD_TX_TRANSPORT_WIFI, wifi_conn_gen) ||
+                          (next_to_wifi && ud_prio_queue_total_count(&st->queue) > 0u));
+        bool more_uds = uds_client_fd >= 0 && !uds_tx.len &&
+                        (has_bound_outbound_for(st, UD_TX_TRANSPORT_UDS, uds_conn_gen) ||
+                         (!next_to_wifi && ud_prio_queue_total_count(&st->queue) > 0u));
+        if (more_wifi || more_uds) {
+            poll_timeout_ms = 0;
+        }
         int prc = poll(pfds, nfds, poll_timeout_ms);
         if (prc < 0) {
             if (errno == EINTR) {
@@ -3054,13 +3691,8 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     if (ud_dev_tap_accept_once(&st->dev_tap) == UD_OK &&
                         st->dev_tap.client_fd >= 0) {
                         set_fd_nonblock(st->dev_tap.client_fd);
-                        if (st->live_sync_initialized) {
-                            pthread_mutex_lock(&st->live_mu);
-                            st->dev_tap_ready = true;
-                            pthread_mutex_unlock(&st->live_mu);
-                        } else {
-                            st->dev_tap_ready = true;
-                        }
+                        ud_tap_stream_reader_reset(&st->dev_tap.reader);
+                        st->dev_tap_seen_audio = false;
                     }
                 }
                 break;
@@ -3069,33 +3701,91 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                 if (st->dev_tap.client_fd < 0) {
                     break;
                 }
+                bool has_host = (uds_client_fd >= 0 || wifi_active_fd >= 0);
                 bool close_tap = false;
                 if ((rev & (POLLERR | POLLNVAL)) != 0) {
                     close_tap = true;
                 } else {
                     bool allow_preview = ud_transport_get_allow_lockscreen_preview(st);
+                    bool audio_en = has_host && get_audio_enabled_flag(st);
+                    bool saw_video = false;
+                    bool saw_audio = false;
                     int video_disp = -1;
-                    ud_status_t ist = ud_dev_tap_ingest_one_ex(&st->dev_tap,
-                                                               &st->privacy,
-                                                               allow_preview,
-                                                               &st->queue,
-                                                               &video_disp);
-                    if (ist == UD_OK && (video_disp == 0 || video_disp == 1)) {
-                        record_live_fps_sample(st, (size_t)video_disp, ud_monotonic_us());
+                    ud_status_t ist = ud_dev_tap_drain_nonblock(&st->dev_tap,
+                                                                &st->privacy,
+                                                                allow_preview,
+                                                                audio_en,
+                                                                &st->queue,
+                                                                UD_TAP_MAX_BATCH_PACKETS,
+                                                                &saw_video,
+                                                                &saw_audio,
+                                                                &video_disp);
+                    uint64_t tap_now = ud_monotonic_us();
+                    if (video_disp == 0 || video_disp == 1) {
+                        record_live_fps_sample(st, (size_t)video_disp, tap_now);
                     }
-                    if (ist == UD_ERR_IO || ist == UD_ERR_PROTOCOL) {
+                    if (saw_video || saw_audio) {
+                        if (saw_audio) {
+                            st->dev_tap_seen_audio = true;
+                        }
+                        bool next_vid = get_tap_video_ready_flag(st) || saw_video;
+                        bool next_aud = ud_audio_tap_is_connected(&st->audio_tap) || st->dev_tap_seen_audio;
+                        sync_tap_readiness_and_push_caps(st, next_vid, next_aud, has_host, tap_now);
+                    }
+                    if (ist == UD_ERR_IO || ist == UD_ERR_PROTOCOL ||
+                        ((rev & POLLHUP) != 0 && ist == UD_ERR_EMPTY)) {
                         close_tap = true;
                     }
                 }
                 if (close_tap) {
-                    close(st->dev_tap.client_fd);
-                    st->dev_tap.client_fd = -1;
-                    if (st->live_sync_initialized) {
-                        pthread_mutex_lock(&st->live_mu);
-                        st->dev_tap_ready = false;
-                        pthread_mutex_unlock(&st->live_mu);
+                    ud_dev_tap_disconnect_client(&st->dev_tap);
+                    st->dev_tap_seen_audio = false;
+                    bool next_aud = ud_audio_tap_is_connected(&st->audio_tap);
+                    sync_tap_readiness_and_push_caps(st, false, next_aud, has_host, ud_monotonic_us());
+                }
+                break;
+            }
+            case POLL_KIND_AUDIO_TAP_CLIENT: {
+                if (st->audio_tap.fd < 0) {
+                    break;
+                }
+                bool has_host = (uds_client_fd >= 0 || wifi_active_fd >= 0);
+                if (st->audio_tap.connecting) {
+                    if ((rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
+                        ud_audio_tap_finish_connect(&st->audio_tap) != UD_OK) {
+                        ud_audio_tap_disconnect(&st->audio_tap);
                     } else {
-                        st->dev_tap_ready = false;
+                        sync_tap_readiness_and_push_caps(st,
+                                                         get_tap_video_ready_flag(st),
+                                                         true,
+                                                         has_host,
+                                                         ud_monotonic_us());
+                    }
+                } else {
+                    bool close_audio_tap = false;
+                    if ((rev & (POLLERR | POLLNVAL)) != 0) {
+                        close_audio_tap = true;
+                    } else {
+                        bool audio_en = has_host && get_audio_enabled_flag(st);
+                        size_t processed = 0u;
+                        ud_status_t ast = ud_audio_tap_drain_nonblock(&st->audio_tap,
+                                                                      audio_en,
+                                                                      &st->queue,
+                                                                      UD_TAP_MAX_BATCH_PACKETS,
+                                                                      &processed);
+                        if (ast == UD_ERR_IO || ast == UD_ERR_PROTOCOL ||
+                            ((rev & POLLHUP) != 0 && ast == UD_ERR_EMPTY)) {
+                            close_audio_tap = true;
+                        }
+                    }
+                    if (close_audio_tap) {
+                        ud_audio_tap_disconnect(&st->audio_tap);
+                        bool next_aud = st->dev_tap_seen_audio;
+                        sync_tap_readiness_and_push_caps(st,
+                                                         get_tap_video_ready_flag(st),
+                                                         next_aud,
+                                                         has_host,
+                                                         ud_monotonic_us());
                     }
                 }
                 break;
@@ -3121,13 +3811,20 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     }
                     set_fd_nonblock(cfd);
                     if (uds_client_fd >= 0) {
+                        discard_tx(&uds_tx);
                         close(uds_client_fd);
+                        uds_client_fd = -1;
+                        uds_conn_gen = 0u;
                         served++;
                         crypto_wipe(uds_rx_stream, uds_rx_cap);
                         uds_rx_used = 0u;
-                        on_client_disconnected(st, true);
+                        on_client_disconnected(st, UD_TX_TRANSPORT_UDS, true);
+                        if (wifi_active_fd < 0) {
+                            ud_prio_queue_clear_channel(&st->queue, UD_CH_CONTROL);
+                        }
                     }
                     uds_client_fd = cfd;
+                    uds_conn_gen = update_transport_conn_gen(st, UD_TX_TRANSPORT_UDS, true, false);
                     last_tx = LAST_TX_UDS;
                     set_live_active_client(st, true);
                 }
@@ -3172,8 +3869,9 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                             break;
                         }
                         if (ud_prio_queue_total_count(&st->queue) > 0u ||
-                            st->pending_ui_json != NULL) {
-                            if (flush_outbound_plaintext(st, uds_client_fd) != UD_OK) {
+                            has_bound_outbound_for(st, UD_TX_TRANSPORT_UDS, uds_conn_gen)) {
+                            if (flush_outbound(st, uds_client_fd, NULL, &uds_tx, true,
+                                               UD_TX_TRANSPORT_UDS, uds_conn_gen) != UD_OK) {
                                 close_uds = true;
                                 break;
                             }
@@ -3184,15 +3882,15 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     }
                 }
                 if (close_uds) {
+                    discard_tx(&uds_tx);
                     close(uds_client_fd);
                     uds_client_fd = -1;
+                    uds_conn_gen = 0u;
                     served++;
                     crypto_wipe(uds_rx_stream, uds_rx_cap);
                     uds_rx_used = 0u;
-                    if (wifi_active_fd < 0) {
-                        clear_pending_ui_tree(st);
-                    }
-                    on_client_disconnected(st, uds_client_fd >= 0 || wifi_active_fd >= 0);
+                    on_client_disconnected(st, UD_TX_TRANSPORT_UDS,
+                                           uds_client_fd >= 0 || wifi_active_fd >= 0);
                 }
                 break;
             }
@@ -3402,10 +4100,15 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
 
                     /* Takeover committed: replace any stale/half-open active Wi-Fi socket */
                     if (wifi_active_fd >= 0) {
+                        discard_tx(&wifi_tx);
                         close(wifi_active_fd);
                         wifi_active_fd = -1;
+                        wifi_conn_gen = 0u;
                         served++;
-                        on_client_disconnected(st, true);
+                        on_client_disconnected(st, UD_TX_TRANSPORT_WIFI, true);
+                        if (uds_client_fd < 0) {
+                            ud_prio_queue_clear_channel(&st->queue, UD_CH_CONTROL);
+                        }
                     }
                     crypto_wipe(wifi_rx_stream, wifi_rx_cap);
                     wifi_rx_used = 0u;
@@ -3417,6 +4120,7 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     wifi_active_fd = pc->fd;
                     pc->fd = -1;
                     pending_conn_close(st, pc);
+                    wifi_conn_gen = update_transport_conn_gen(st, UD_TX_TRANSPORT_WIFI, true, false);
                     last_tx = LAST_TX_WIFI;
                     set_live_active_client(st, true);
 
@@ -3440,31 +4144,35 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
 
                     if (!first_ok) {
                         /* Invalid mux header on first packet -> immediately disconnect */
+                        discard_tx(&wifi_tx);
                         close(wifi_active_fd);
                         wifi_active_fd = -1;
+                        wifi_conn_gen = 0u;
                         served++;
                         ud_noise_session_wipe(&st->active_noise);
                         crypto_wipe(wifi_rx_stream, wifi_rx_cap);
                         crypto_wipe(wire_buf, UD_NOISE_MAX_WIRE_LEN);
                         wifi_rx_used = 0u;
-                        if (uds_client_fd < 0) {
-                            clear_pending_ui_tree(st);
-                        }
-                        on_client_disconnected(st, uds_client_fd >= 0 || wifi_active_fd >= 0);
+                        on_client_disconnected(st, UD_TX_TRANSPORT_WIFI,
+                                               uds_client_fd >= 0 || wifi_active_fd >= 0);
                         break;
                     }
 
                     if (ud_prio_queue_total_count(&st->queue) > 0u ||
-                        st->pending_ui_json != NULL) {
-                        if (flush_outbound_noise(st, wifi_active_fd, &st->active_noise) != UD_OK) {
+                        has_bound_outbound_for(st, UD_TX_TRANSPORT_WIFI, wifi_conn_gen)) {
+                        if (flush_outbound(st, wifi_active_fd, &st->active_noise, &wifi_tx, true,
+                                           UD_TX_TRANSPORT_WIFI, wifi_conn_gen) != UD_OK) {
+                            discard_tx(&wifi_tx);
                             close(wifi_active_fd);
                             wifi_active_fd = -1;
+                            wifi_conn_gen = 0u;
                             served++;
                             ud_noise_session_wipe(&st->active_noise);
                             crypto_wipe(wifi_rx_stream, wifi_rx_cap);
                             crypto_wipe(wire_buf, UD_NOISE_MAX_WIRE_LEN);
                             wifi_rx_used = 0u;
-                            on_client_disconnected(st, uds_client_fd >= 0 || wifi_active_fd >= 0);
+                            on_client_disconnected(st, UD_TX_TRANSPORT_WIFI,
+                                                   uds_client_fd >= 0 || wifi_active_fd >= 0);
                         }
                     }
                 }
@@ -3530,8 +4238,9 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                             break;
                         }
                         if (ud_prio_queue_total_count(&st->queue) > 0u ||
-                            st->pending_ui_json != NULL) {
-                            if (flush_outbound_noise(st, wifi_active_fd, &st->active_noise) != UD_OK) {
+                            has_bound_outbound_for(st, UD_TX_TRANSPORT_WIFI, wifi_conn_gen)) {
+                            if (flush_outbound(st, wifi_active_fd, &st->active_noise, &wifi_tx, true,
+                                               UD_TX_TRANSPORT_WIFI, wifi_conn_gen) != UD_OK) {
                                 close_wifi = true;
                                 break;
                             }
@@ -3542,8 +4251,10 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     }
                 }
                 if (close_wifi) {
+                    discard_tx(&wifi_tx);
                     close(wifi_active_fd);
                     wifi_active_fd = -1;
+                    wifi_conn_gen = 0u;
                     served++;
                     ud_noise_session_wipe(&st->active_noise);
                     crypto_wipe(wifi_rx_stream, wifi_rx_cap);
@@ -3553,15 +4264,28 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
                     wifi_len_got = 0u;
                     wifi_frame_len = 0u;
                     wifi_wire_got = 0u;
-                    if (uds_client_fd < 0) {
-                        clear_pending_ui_tree(st);
-                    }
-                    on_client_disconnected(st, uds_client_fd >= 0 || wifi_active_fd >= 0);
+                    on_client_disconnected(st, UD_TX_TRANSPORT_WIFI,
+                                           uds_client_fd >= 0 || wifi_active_fd >= 0);
                 }
                 break;
             }
             }
         }
+    }
+
+    if (ui_tree_thread_started) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+        st->ui_tree_stop = true;
+        st->ui_tree_cancel_gen++;
+        st->ui_tree_job_pending = false;
+        clear_async_ui_tree_result_locked(st);
+        pthread_cond_signal(&st->ui_tree_cv);
+        pthread_mutex_unlock(&st->ui_tree_mu);
+        (void)pthread_join(ui_tree_thread, NULL);
+        pthread_mutex_lock(&st->ui_tree_mu);
+        st->ui_tree_thread_running = false;
+        clear_async_ui_tree_result_locked(st);
+        pthread_mutex_unlock(&st->ui_tree_mu);
     }
 
     if (input_thread_started) {
@@ -3596,8 +4320,17 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
 
     /* Guarantee zero orphan uitest daemons on SIGINT/SIGTERM/shutdown */
     ud_uitest_bridge_stop(&st->uitest_bridge);
+    ud_audio_tap_disconnect(&st->audio_tap);
+    ud_dev_tap_disconnect_client(&st->dev_tap);
 
+    clear_bound_ctrl_for_transport(st, UD_TX_TRANSPORT_NONE);
     clear_pending_ui_tree(st);
+    if (st->ui_tree_sync_initialized) {
+        pthread_mutex_lock(&st->ui_tree_mu);
+        st->uds_active_conn_gen = 0u;
+        st->wifi_active_conn_gen = 0u;
+        pthread_mutex_unlock(&st->ui_tree_mu);
+    }
 
     for (size_t i = 0; i < UD_NOISE_MAX_PENDING; ++i) {
         pending_conn_close(st, &pending[i]);
@@ -3605,10 +4338,12 @@ ud_status_t ud_transport_serve_fds(ud_transport_state_t *st,
     ud_noise_pending_wipe_all(&st->pending_noise);
 
     if (wifi_active_fd >= 0) {
+        discard_tx(&wifi_tx);
         close(wifi_active_fd);
         wifi_active_fd = -1;
     }
     if (uds_client_fd >= 0) {
+        discard_tx(&uds_tx);
         close(uds_client_fd);
         uds_client_fd = -1;
     }

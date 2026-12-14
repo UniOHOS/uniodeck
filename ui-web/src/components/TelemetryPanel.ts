@@ -1,13 +1,16 @@
-// Real-time hardware telemetry readout (Battery, USB-PD, Thermal, FPS, Display/Backlight, Dropped)
-// with full reactive i18n and dark/light theme-aware sparkline rendering.
+// UnioDeck 2.0 Refined Inspector Telemetry View:
+// Top 2.5:1 HiDPI real-time FPS waveform + Apple Inset Grouped metric rows (Power/Thermal + Display/Stream)
+// Prioritizes server compressed stream_stats bitrate over client rate estimates.
 
 import type {
   PhysicalDisplayHealthSnapshot,
   TelemetrySnapshot,
   VideoStreamStats,
 } from '../api/client';
-import { onLocaleChange, t, type TranslationKey } from '../i18n';
+import { missing, streamMetrics } from './streamMetrics';
+import { formatLocalTime, onLocaleChange, t, type TranslationKey } from '../i18n';
 import { getTheme, onThemeChange } from '../theme';
+import { createIcon, setButtonIconLabel } from './icons';
 
 const SPARKLINE_POINTS = 60;
 
@@ -15,7 +18,7 @@ export interface TelemetryPanelOptions {
   onFilterPhysicalHealthLogs?: () => void;
 }
 
-interface MetricCardRefs {
+interface MetricRowRefs {
   labelEl: HTMLDivElement;
   valueEl: HTMLDivElement;
   subEl: HTMLDivElement;
@@ -27,27 +30,39 @@ export class TelemetryPanel {
   private readonly titleEl: HTMLHeadingElement;
   private readonly physicalHealthBtn: HTMLButtonElement;
   private readonly physicalHealthPopoverEl: HTMLDivElement;
-  private readonly batteryCard: MetricCardRefs;
-  private readonly pdCard: MetricCardRefs;
-  private readonly thermalCard: MetricCardRefs;
-  private readonly fpsCard: MetricCardRefs;
-  private readonly displayCard: MetricCardRefs;
-  private readonly droppedCard: MetricCardRefs;
-  private readonly streamBarEl: HTMLDivElement;
   private readonly sparkLabelEl: HTMLDivElement;
+  private readonly sparkPeakEl: HTMLSpanElement;
+  private readonly sparkNowEl: HTMLSpanElement;
   private readonly sparkCanvas: HTMLCanvasElement;
+  private readonly powerGroupTitleEl: HTMLDivElement;
+  private readonly displayGroupTitleEl: HTMLDivElement;
+  private readonly batteryCard: MetricRowRefs;
+  private readonly pdCard: MetricRowRefs;
+  private readonly thermalCard: MetricRowRefs;
+  private readonly fpsCard: MetricRowRefs;
+  private readonly displayCard: MetricRowRefs;
+  private readonly droppedCard: MetricRowRefs;
+  private readonly streamBarEl: HTMLDivElement;
+  private readonly streamBitrateK: HTMLSpanElement;
+  private readonly streamBitrateV: HTMLSpanElement;
+  private readonly streamIntervalK: HTMLSpanElement;
+  private readonly streamIntervalV: HTMLSpanElement;
+  private readonly streamDecodeK: HTMLSpanElement;
+  private readonly streamDecodeV: HTMLSpanElement;
   private readonly options: TelemetryPanelOptions;
   private readonly unsubscribeLocale: () => void;
   private readonly unsubscribeTheme: () => void;
 
   private fpsHistory: number[] = [];
+  private sampleTimes: number[] = [];
+  private readonly sparkAxis = document.createElement('div');
   private latest: TelemetrySnapshot | null = null;
-  private clientPrimaryFps = 0;
-  private clientSecondaryFps = 0;
+  private clientPrimaryFps = NaN;
+  private clientSecondaryFps = NaN;
   private clientDroppedFrames = 0;
-  private clientBitrateKbps = 0;
-  private clientFrameIntervalMs = 0;
-  private clientDecodeRenderMs = 0;
+  private clientBitrateKbps = NaN;
+  private clientFrameIntervalMs = NaN;
+  private clientDecodeRenderMs = NaN;
   private serverStreamStats: VideoStreamStats | null = null;
   private physicalHealth: PhysicalDisplayHealthSnapshot | null = null;
   private physicalPopoverOpen = false;
@@ -58,8 +73,9 @@ export class TelemetryPanel {
     this.element = document.createElement('section');
     this.element.className = 'telemetry-panel';
 
+    // Compact header (hidden duplicate title/L1 pill inside 2.0 shell; preserved for standalone unit tests)
     const header = document.createElement('div');
-    header.className = 'panel-header';
+    header.className = 'panel-header telemetry-standalone-header';
     this.titleEl = document.createElement('h2');
     this.titleEl.className = 'panel-title';
 
@@ -79,31 +95,107 @@ export class TelemetryPanel {
     this.physicalHealthPopoverEl.className = 'physical-health-popover';
     this.physicalHealthPopoverEl.hidden = true;
 
-    const grid = document.createElement('div');
-    grid.className = 'telemetry-grid';
+    // Hero 2.5:1 HiDPI Real-time FPS Waveform Card
+    const sparkWrap = document.createElement('div');
+    sparkWrap.className = 'telemetry-spark-wrap';
 
-    this.batteryCard = this.createCard(grid, '--%', '-- mV | -- mA');
-    this.pdCard = this.createCard(grid, '-- W', '-- V / -- A');
-    this.thermalCard = this.createCard(grid, '--.- °C', '');
-    this.fpsCard = this.createCard(grid, '--.- fps', '');
-    this.displayCard = this.createCard(grid, '', '');
-    this.droppedCard = this.createCard(grid, '0', '');
+    const sparkHead = document.createElement('div');
+    sparkHead.className = 'spark-header-row';
+
+    this.sparkLabelEl = document.createElement('div');
+    this.sparkLabelEl.className = 'spark-label';
+
+    const sparkMeta = document.createElement('div');
+    sparkMeta.className = 'spark-meta-nums';
+    this.sparkNowEl = document.createElement('span');
+    this.sparkNowEl.className = 'spark-now-val';
+    this.sparkNowEl.textContent = '-- fps';
+    this.sparkPeakEl = document.createElement('span');
+    this.sparkPeakEl.className = 'spark-peak-val';
+    sparkMeta.append(this.sparkNowEl);
+
+    sparkHead.append(this.sparkLabelEl, sparkMeta);
+
+    this.sparkCanvas = document.createElement('canvas');
+    this.sparkCanvas.className = 'telemetry-sparkline';
+    this.sparkCanvas.width = 600;
+    this.sparkCanvas.height = 240;
+    this.sparkAxis.className = 'spark-axis';
+    sparkWrap.append(sparkHead, this.sparkCanvas, this.sparkAxis, this.sparkPeakEl);
+
+    // Apple Inset Grouped Section 1: Power & Thermal
+    const powerSection = document.createElement('div');
+    powerSection.className = 'inset-group-section';
+    this.powerGroupTitleEl = document.createElement('div');
+    this.powerGroupTitleEl.className = 'inset-group-title';
+    const powerList = document.createElement('div');
+    powerList.className = 'inset-group-list';
+
+    this.batteryCard = this.createGroupedRow(powerList, '--%', '-- mV | -- mA');
+    this.pdCard = this.createGroupedRow(powerList, '-- W', '-- V / -- A');
+    this.thermalCard = this.createGroupedRow(powerList, '--.- °C', '');
+    powerSection.append(this.powerGroupTitleEl, powerList);
+
+    // Apple Inset Grouped Section 2: Display & Stream
+    const displaySection = document.createElement('div');
+    displaySection.className = 'inset-group-section';
+    this.displayGroupTitleEl = document.createElement('div');
+    this.displayGroupTitleEl.className = 'inset-group-title';
+    const displayList = document.createElement('div');
+    displayList.className = 'inset-group-list';
+
+    this.fpsCard = this.createGroupedRow(displayList, '--.- fps', '');
+    this.fpsCard.labelEl.closest('.telemetry-card')?.classList.add('fps-card');
+    this.displayCard = this.createGroupedRow(displayList, '', '');
+    this.droppedCard = this.createGroupedRow(displayList, '0', '');
+    displaySection.append(this.displayGroupTitleEl, displayList);
 
     this.streamBarEl = document.createElement('div');
     this.streamBarEl.className = 'telemetry-stream-bar';
 
-    const sparkWrap = document.createElement('div');
-    sparkWrap.className = 'telemetry-spark-wrap';
-    this.sparkLabelEl = document.createElement('div');
-    this.sparkLabelEl.className = 'spark-label';
+    const makeStreamItem = (metricKey: string) => {
+      const item = document.createElement('span');
+      item.className = 'telemetry-stream-item';
+      item.tabIndex = 0;
+      item.dataset['streamMetric'] = metricKey;
+      const k = document.createElement('span');
+      k.className = 'telemetry-stream-k';
+      const v = document.createElement('span');
+      v.className = 'telemetry-stream-v';
+      item.append(k, document.createTextNode(' '), v);
+      return { item, k, v };
+    };
+    const makeSep = () => {
+      const sep = document.createElement('span');
+      sep.className = 'telemetry-stream-sep';
+      sep.setAttribute('aria-hidden', 'true');
+      return sep;
+    };
+    const bitrateItem = makeStreamItem('bitrate');
+    const intervalItem = makeStreamItem('interval');
+    const decodeItem = makeStreamItem('decode');
+    this.streamBitrateK = bitrateItem.k;
+    this.streamBitrateV = bitrateItem.v;
+    this.streamIntervalK = intervalItem.k;
+    this.streamIntervalV = intervalItem.v;
+    this.streamDecodeK = decodeItem.k;
+    this.streamDecodeV = decodeItem.v;
+    this.streamBarEl.append(
+      bitrateItem.item,
+      makeSep(),
+      intervalItem.item,
+      makeSep(),
+      decodeItem.item,
+    );
 
-    this.sparkCanvas = document.createElement('canvas');
-    this.sparkCanvas.className = 'telemetry-sparkline';
-    this.sparkCanvas.width = 280;
-    this.sparkCanvas.height = 44;
-    sparkWrap.append(this.sparkLabelEl, this.sparkCanvas);
-
-    this.element.append(header, this.physicalHealthPopoverEl, grid, this.streamBarEl, sparkWrap);
+    this.element.append(
+      header,
+      this.physicalHealthPopoverEl,
+      sparkWrap,
+      powerSection,
+      displaySection,
+      this.streamBarEl,
+    );
 
     this.applyLocale();
     this.drawSparkline();
@@ -137,9 +229,8 @@ export class TelemetryPanel {
     this.latest = snapshot;
     this.renderSnapshot(snapshot);
 
-    const serverFps1 = snapshot.fps_x10_primary / 10;
-    const effectiveFps1 = serverFps1 > 0 ? serverFps1 : this.clientPrimaryFps;
-    this.pushFpsSample(effectiveFps1);
+    const fps = snapshot.fps_x10_primary / 10;
+    if (Number.isFinite(fps) && fps >= 0) this.pushFpsSample(fps);
   }
 
   updateClientFps(displayId: 0 | 1, fps: number): void {
@@ -154,11 +245,6 @@ export class TelemetryPanel {
     }
 
     this.renderFpsCard();
-
-    const serverFps1 = this.latest ? this.latest.fps_x10_primary / 10 : 0;
-    if (displayId === 0 && serverFps1 === 0) {
-      this.pushFpsSample(this.clientPrimaryFps);
-    }
   }
 
   setClientRenderStats(stats: {
@@ -174,23 +260,12 @@ export class TelemetryPanel {
         : 0;
     const dropsChanged = nextDrops !== this.clientDroppedFrames;
     this.clientDroppedFrames = nextDrops;
-    if (typeof stats.bitrateKbps === 'number' && Number.isFinite(stats.bitrateKbps) && stats.bitrateKbps >= 0) {
+    if (stats.bitrateKbps !== undefined) {
       this.clientBitrateKbps = stats.bitrateKbps;
     }
-    if (
-      typeof stats.frameIntervalMs === 'number' &&
-      Number.isFinite(stats.frameIntervalMs) &&
-      stats.frameIntervalMs >= 0
-    ) {
-      this.clientFrameIntervalMs = stats.frameIntervalMs;
-    }
-    if (
-      typeof stats.decodeRenderMs === 'number' &&
-      Number.isFinite(stats.decodeRenderMs) &&
-      stats.decodeRenderMs >= 0
-    ) {
-      this.clientDecodeRenderMs = stats.decodeRenderMs;
-    }
+    // Undefined leaves a partial update untouched. NaN explicitly clears a missing sample.
+    if (stats.frameIntervalMs !== undefined) this.clientFrameIntervalMs = stats.frameIntervalMs;
+    if (stats.decodeRenderMs !== undefined) this.clientDecodeRenderMs = stats.decodeRenderMs;
     if (
       typeof stats.renderFps === 'number' &&
       Number.isFinite(stats.renderFps) &&
@@ -221,25 +296,26 @@ export class TelemetryPanel {
     this.pdCard.valueEl.textContent = '-- W';
     this.thermalCard.valueEl.textContent = '--.- °C';
     this.clientDroppedFrames = 0;
-    this.clientBitrateKbps = 0;
-    this.clientFrameIntervalMs = 0;
-    this.clientDecodeRenderMs = 0;
+    this.clientBitrateKbps = NaN;
+    this.clientFrameIntervalMs = NaN;
+    this.clientDecodeRenderMs = NaN;
     this.serverStreamStats = null;
     this.physicalHealth = null;
     this.physicalPopoverOpen = false;
-    this.droppedCard.valueEl.textContent = '0';
+    this.droppedCard.valueEl.textContent = t('telemetry.droppedVal', { count: 0 });
     this.resetClientFps();
     this.applyLocale();
   }
 
   resetClientFps(): void {
-    this.clientPrimaryFps = 0;
-    this.clientSecondaryFps = 0;
+    this.clientPrimaryFps = NaN;
+    this.clientSecondaryFps = NaN;
     this.clientDroppedFrames = 0;
-    this.clientBitrateKbps = 0;
-    this.clientFrameIntervalMs = 0;
-    this.clientDecodeRenderMs = 0;
+    this.clientBitrateKbps = NaN;
+    this.clientFrameIntervalMs = NaN;
+    this.clientDecodeRenderMs = NaN;
     this.fpsHistory = [];
+    this.sampleTimes = [];
     if (this.latest) {
       this.renderSnapshot(this.latest);
     } else {
@@ -247,11 +323,16 @@ export class TelemetryPanel {
       this.renderDroppedCard();
       this.renderStreamStatsBar();
     }
+    this.syncSparkHeader();
     this.drawSparkline();
   }
 
   getFpsHistory(): readonly number[] {
     return this.fpsHistory;
+  }
+
+  getLatestPrimaryFps(): number {
+    return this.latest ? this.latest.fps_x10_primary / 10 : 0;
   }
 
   dispose(): void {
@@ -262,6 +343,8 @@ export class TelemetryPanel {
   private applyLocale(): void {
     this.element.setAttribute('aria-label', t('telemetry.ariaLabel'));
     this.titleEl.textContent = t('telemetry.title');
+    this.powerGroupTitleEl.textContent = t('nav.powerThermalGroup');
+    this.displayGroupTitleEl.textContent = t('nav.displayStreamGroup');
     this.batteryCard.labelEl.textContent = t('telemetry.battery');
     this.pdCard.labelEl.textContent = t('telemetry.usbPd');
     this.thermalCard.labelEl.textContent = t('telemetry.thermal');
@@ -283,45 +366,47 @@ export class TelemetryPanel {
       this.displayCard.subEl.textContent = t('telemetry.displayInitSub');
       this.renderDroppedCard();
     }
+    this.syncSparkHeader();
     this.renderStreamStatsBar();
     this.renderPhysicalHealth();
+  }
+
+  private syncSparkHeader(): void {
+    const fps = this.fpsHistory.at(-1);
+    this.sparkNowEl.textContent = fps === undefined ? missing : fps.toFixed(1) + ' fps';
+    this.sparkPeakEl.textContent = fps === undefined ? '' : t('telemetry.range', {
+      min: Math.min(...this.fpsHistory).toFixed(1), max: Math.max(...this.fpsHistory).toFixed(1),
+      count: this.fpsHistory.length,
+    });
+    this.sparkAxis.textContent = fps === undefined ? '' :
+      formatLocalTime(this.sampleTimes[0]!) + ' – ' + formatLocalTime(this.sampleTimes.at(-1)!);
   }
 
   private renderDroppedCard(): void {
     const serverDrops = this.latest?.dropped_frames_total ?? 0;
     const totalDrops = serverDrops + this.clientDroppedFrames;
-    this.droppedCard.valueEl.textContent = String(totalDrops);
+    this.droppedCard.valueEl.textContent = !this.latest && !totalDrops ? missing : t(totalDrops === 1 ? 'telemetry.oneDropped' : 'telemetry.droppedVal', { count: totalDrops });
     this.droppedCard.valueEl.dataset['hot'] = totalDrops > 0 ? 'true' : 'false';
     if (!this.latest && totalDrops === 0) {
       this.droppedCard.subEl.textContent = t('telemetry.droppedInitSub');
     } else {
       this.droppedCard.subEl.textContent = t('telemetry.droppedSplit', {
-        device: serverDrops,
+        device: this.latest ? serverDrops : missing,
         desktop: this.clientDroppedFrames,
       });
     }
   }
 
   private renderStreamStatsBar(): void {
-    const kbps =
-      this.clientBitrateKbps > 0
-        ? this.clientBitrateKbps
-        : (this.serverStreamStats?.inbound_bitrate_kbps ?? 0);
-    const bitrateText =
-      kbps >= 1000
-        ? `${(kbps / 1000).toFixed(2)} Mbps`
-        : kbps > 0
-          ? `${kbps} kbps`
-          : '--';
-    const intervalMs =
-      this.clientFrameIntervalMs > 0
-        ? this.clientFrameIntervalMs
-        : this.serverStreamStats && this.serverStreamStats.frame_interval_ms_x10 > 0
-          ? this.serverStreamStats.frame_interval_ms_x10 / 10
-          : 0;
-    const intervalText = intervalMs > 0 ? `${intervalMs.toFixed(1)} ms` : '--';
-    const decodeText = this.clientDecodeRenderMs > 0 ? `${this.clientDecodeRenderMs.toFixed(2)} ms` : '--';
-    this.streamBarEl.textContent = `${t('telemetry.streamBitrate')}: ${bitrateText} | ${t('telemetry.streamInterval')}: ${intervalText} | ${t('telemetry.streamDecode')}: ${decodeText}`;
+    const { rate, interval, decode, source } = streamMetrics(this.serverStreamStats, {
+      bitrateKbps: this.clientBitrateKbps, frameIntervalMs: this.clientFrameIntervalMs,
+      decodeRenderMs: this.clientDecodeRenderMs,
+    });
+    [this.streamBitrateK.textContent, this.streamBitrateV.textContent] = rate;
+    [this.streamIntervalK.textContent, this.streamIntervalV.textContent] = interval;
+    [this.streamDecodeK.textContent, this.streamDecodeV.textContent] = decode;
+    this.streamBarEl.title = source + ' / ' + t('telemetry.frameHint');
+    this.streamBarEl.setAttribute('aria-label', this.streamBarEl.title);
   }
 
   private renderPhysicalHealth(): void {
@@ -358,8 +443,9 @@ export class TelemetryPanel {
     title.textContent = t('physicalHealth.popoverTitle');
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'btn btn-ghost btn-xs';
-    closeBtn.textContent = 'x';
+    closeBtn.className = 'btn btn-ghost btn-xs popover-close-btn';
+    closeBtn.setAttribute('aria-label', t('physicalHealth.closeAria'));
+    closeBtn.appendChild(createIcon('x', 13));
     closeBtn.addEventListener('click', () => {
       this.physicalPopoverOpen = false;
       this.renderPhysicalHealth();
@@ -393,9 +479,9 @@ export class TelemetryPanel {
 
     const filterBtn = document.createElement('button');
     filterBtn.type = 'button';
-    filterBtn.className = 'btn btn-ghost btn-xs';
+    filterBtn.className = 'btn btn-secondary btn-xs';
     filterBtn.dataset['action'] = 'filter-physical-health-logs';
-    filterBtn.textContent = t('physicalHealth.filterLogsBtn');
+    setButtonIconLabel(filterBtn, 'filter', t('physicalHealth.filterLogsBtn'), { size: 12 });
     filterBtn.addEventListener('click', () => {
       this.options.onFilterPhysicalHealthLogs?.();
     });
@@ -404,34 +490,17 @@ export class TelemetryPanel {
   }
 
   private renderFpsCard(): void {
-    const serverFps1 = this.latest ? this.latest.fps_x10_primary / 10 : 0;
-    const serverFps2 = this.latest ? this.latest.fps_x10_secondary / 10 : 0;
-    const effectiveFps1 = serverFps1 > 0 ? serverFps1 : this.clientPrimaryFps;
-    const fps2 = serverFps2 > 0 ? serverFps2 : this.clientSecondaryFps;
-    const isSingleScreen = !this.secondarySupported && fps2 === 0;
-
-    if (isSingleScreen) {
-      if (!this.latest && this.clientPrimaryFps === 0) {
-        this.fpsCard.valueEl.textContent = '--.- fps';
-        this.fpsCard.subEl.textContent = t('telemetry.fpsDesktopInitSub');
-      } else {
-        this.fpsCard.valueEl.textContent = t('telemetry.fpsDeviceVal', {
-          fps: effectiveFps1.toFixed(1),
-        });
-        this.fpsCard.subEl.textContent = t('telemetry.fpsDesktopSub', {
-          fps: this.clientPrimaryFps.toFixed(1),
-        });
-      }
-      return;
+    const decimal = (n: number) => Number.isFinite(n) && n >= 0 ? n.toFixed(1) : missing;
+    const primary = decimal((this.latest?.fps_x10_primary ?? NaN) / 10);
+    const secondary = decimal((this.latest?.fps_x10_secondary ?? NaN) / 10);
+    const desktop = t('telemetry.fpsDesktopSub', { fps: decimal(this.clientPrimaryFps) });
+    this.fpsCard.valueEl.textContent = t('telemetry.fpsDeviceVal', { fps: primary });
+    this.fpsCard.subEl.textContent = desktop;
+    this.fpsCard.subEl.title = t('telemetry.frameHint');
+    if (this.secondarySupported) {
+      this.fpsCard.valueEl.textContent += ' / ' + t('telemetry.fpsSub', { fps: secondary });
+      this.fpsCard.subEl.textContent += ' / ' + t('telemetry.fpsSub', { fps: decimal(this.clientSecondaryFps) });
     }
-
-    if (!this.latest && this.clientPrimaryFps === 0 && this.clientSecondaryFps === 0) {
-      this.fpsCard.valueEl.textContent = '--.- fps';
-      this.fpsCard.subEl.textContent = t('telemetry.fpsInitSub');
-      return;
-    }
-    this.fpsCard.valueEl.textContent = `${effectiveFps1.toFixed(1)} fps`;
-    this.fpsCard.subEl.textContent = t('telemetry.fpsSub', { fps: fps2.toFixed(1) });
   }
 
   private renderSnapshot(snapshot: TelemetrySnapshot): void {
@@ -479,34 +548,42 @@ export class TelemetryPanel {
   }
 
   private pushFpsSample(fps: number): void {
+    this.sampleTimes.push(Date.now());
     this.fpsHistory.push(fps);
     if (this.fpsHistory.length > SPARKLINE_POINTS) {
+      this.sampleTimes.shift();
       this.fpsHistory.shift();
     }
+    this.syncSparkHeader();
     this.drawSparkline();
   }
 
-  private createCard(
+  private createGroupedRow(
     parent: HTMLElement,
     initialValue: string,
     initialSub: string,
-  ): MetricCardRefs {
-    const card = document.createElement('div');
-    card.className = 'telemetry-card';
+  ): MetricRowRefs {
+    const row = document.createElement('div');
+    row.className = 'telemetry-card inset-group-row';
+
+    const left = document.createElement('div');
+    left.className = 'inset-row-left';
 
     const labelEl = document.createElement('div');
     labelEl.className = 'telemetry-label';
-
-    const valueEl = document.createElement('div');
-    valueEl.className = 'telemetry-value';
-    valueEl.textContent = initialValue;
 
     const subEl = document.createElement('div');
     subEl.className = 'telemetry-sub';
     subEl.textContent = initialSub;
 
-    card.append(labelEl, valueEl, subEl);
-    parent.appendChild(card);
+    left.append(labelEl, subEl);
+
+    const valueEl = document.createElement('div');
+    valueEl.className = 'telemetry-value';
+    valueEl.textContent = initialValue;
+
+    row.append(left, valueEl);
+    parent.appendChild(row);
     return { labelEl, valueEl, subEl };
   }
 
@@ -520,29 +597,34 @@ export class TelemetryPanel {
     const isLight = getTheme() === 'light';
 
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = isLight ? '#f5f5f7' : '#161618';
+    ctx.fillStyle = isLight ? '#ffffff' : '#161618';
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle horizontal reference guides at 50% height.
-    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)';
+    // Subtle horizontal hairline grid at 25%, 50%, 75%
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.055)' : 'rgba(255, 255, 255, 0.055)';
     ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, Math.round(h * 0.5) + 0.5);
-    ctx.lineTo(w, Math.round(h * 0.5) + 0.5);
-    ctx.stroke();
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const y = Math.round(h * frac) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
 
     if (this.fpsHistory.length < 2) {
       return;
     }
 
-    const maxVal = Math.max(60, ...this.fpsHistory);
-    const padTop = 6;
-    const padBottom = 5;
-    const usableH = Math.max(4, h - padTop - padBottom);
-    const stepX = w / (SPARKLINE_POINTS - 1);
+    const maxVal = Math.max(...this.fpsHistory) + 2;
+    const minVal = Math.max(0, Math.min(...this.fpsHistory) - 2);
+    const padTop = 20;
+    const padBottom = 16;
+    const usableH = Math.max(12, h - padTop - padBottom);
+    const start = this.sampleTimes[0]!;
+    const span = Math.max(1, this.sampleTimes.at(-1)! - start);
     const points = this.fpsHistory.map((val, idx) => ({
-      x: idx * stepX,
-      y: padTop + (1 - Math.min(val, maxVal) / maxVal) * usableH,
+      x: 8 + (w - 16) * (this.sampleTimes[idx]! - start) / span,
+      y: padTop + (maxVal - val) / (maxVal - minVal) * usableH,
     }));
 
     const strokeSmoothPath = () => {
@@ -566,7 +648,6 @@ export class TelemetryPanel {
       ctx.lineTo(last.x, last.y);
     };
 
-    // Soft Apple Blue vertical area gradient fill beneath the curve.
     if (
       typeof ctx.createLinearGradient === 'function' &&
       typeof ctx.closePath === 'function' &&
@@ -574,7 +655,7 @@ export class TelemetryPanel {
     ) {
       const grad = ctx.createLinearGradient(0, padTop, 0, h);
       if (isLight) {
-        grad.addColorStop(0, 'rgba(0, 122, 255, 0.26)');
+        grad.addColorStop(0, 'rgba(0, 122, 255, 0.24)');
         grad.addColorStop(1, 'rgba(0, 122, 255, 0.0)');
       } else {
         grad.addColorStop(0, 'rgba(10, 132, 255, 0.34)');
@@ -591,18 +672,16 @@ export class TelemetryPanel {
       ctx.fill();
     }
 
-    // Crisp Apple System Blue trend stroke.
     ctx.strokeStyle = isLight ? '#007aff' : '#0a84ff';
-    ctx.lineWidth = 1.8;
+    ctx.lineWidth = 3;
     ctx.beginPath();
     strokeSmoothPath();
     ctx.stroke();
 
-    // Subtle glowing anchor dot on the latest FPS sample.
     if (typeof ctx.arc === 'function' && typeof ctx.fill === 'function') {
       const latest = points[points.length - 1]!;
       ctx.beginPath();
-      ctx.arc(latest.x, latest.y, 2.4, 0, Math.PI * 2);
+      ctx.arc(latest.x, latest.y, 4.5, 0, Math.PI * 2);
       ctx.fillStyle = isLight ? '#007aff' : '#5ac8fa';
       ctx.fill();
     }

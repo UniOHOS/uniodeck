@@ -872,8 +872,8 @@ describe('Phase 8: WebGL YUV420P decoder, scrcpy controls, single-screen telemet
     const displayCard = cards[4]!;
 
     // Single-screen zh-CN: crystal clear Device stream vs Desktop render FPS, and 亮屏 instead of 主:亮 副:灭!
-    expect(fpsCard.querySelector('.telemetry-value')?.textContent).toBe('设备流 60.0 fps');
-    expect(fpsCard.querySelector('.telemetry-sub')?.textContent).toBe('桌面渲染 48.5 fps');
+    expect(fpsCard.querySelector('.telemetry-value')?.textContent).toBe('设备采集 60.0 fps');
+    expect(fpsCard.querySelector('.telemetry-sub')?.textContent).toBe('桌面呈现 48.5 fps');
     expect(fpsCard.textContent).not.toContain('副屏');
     expect(displayCard.querySelector('.telemetry-value')?.textContent).toBe('亮屏');
     expect(displayCard.textContent).not.toContain('副:');
@@ -885,15 +885,15 @@ describe('Phase 8: WebGL YUV420P decoder, scrcpy controls, single-screen telemet
     // English locale single-screen labels
     setLocale('en');
     panel.update(SAMPLE_TELEMETRY);
-    expect(fpsCard.querySelector('.telemetry-value')?.textContent).toBe('Device 60.0 fps');
-    expect(fpsCard.querySelector('.telemetry-sub')?.textContent).toBe('Desktop 48.5 fps');
+    expect(fpsCard.querySelector('.telemetry-value')?.textContent).toBe('Device capture 60.0 fps');
+    expect(fpsCard.querySelector('.telemetry-sub')?.textContent).toBe('Desktop presentation 48.5 fps');
     expect(displayCard.querySelector('.telemetry-value')?.textContent).toBe('Screen On');
     setLocale('zh-CN');
 
     // Dual-screen device restores secondary FPS & P/S DPMS readout!
     panel.setSecondarySupported(true);
-    expect(fpsCard.querySelector('.telemetry-value')?.textContent).toBe('60.0 fps');
-    expect(fpsCard.querySelector('.telemetry-sub')?.textContent).toBe('副屏: 0.0 fps');
+    expect(fpsCard.querySelector('.telemetry-value')?.textContent).toBe('设备采集 60.0 fps / 副屏: 0.0 fps');
+    expect(fpsCard.querySelector('.telemetry-sub')?.textContent).toBe('桌面呈现 48.5 fps / 副屏: — fps');
     expect(displayCard.querySelector('.telemetry-value')?.textContent).toBe('主:亮 副:灭');
 
     panel.dispose();

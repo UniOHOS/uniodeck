@@ -142,6 +142,7 @@ describe('VideoSurface polymorphic negotiation and Source Privacy Blanker', () =
     expect(decodedChunks.length).toBe(1);
     expect(mockCtx.drawImage).toHaveBeenCalledTimes(1);
     expect(surface.getStats().decodedFrames).toBe(1);
+    expect(surface.getStats().decodeRenderMs).toBeNaN();
 
     surface.dispose();
   });
@@ -360,12 +361,15 @@ describe('VideoSurface polymorphic negotiation and Source Privacy Blanker', () =
     expect(surface.element.querySelector('.video-hud-metrics')?.textContent).toContain('1440x3200');
     expect(mockCtx.drawImage).toHaveBeenCalledTimes(1);
 
+    expect(surface.getStats().decodeRenderMs).toBeGreaterThanOrEqual(0);
+
     // 3) Also verify fmp4-lowlatency auto-switches to mjpeg-delta on JPEG payload.
     g['MediaSource'] = class extends EventTarget {
       static isTypeSupported = vi.fn(() => true);
       addSourceBuffer = vi.fn();
     };
     surface.activateMode('fmp4-lowlatency');
+    expect(surface.getStats().decodeRenderMs).toBeNaN();
     expect(surface.mode).toBe('fmp4-lowlatency');
 
     surface.handleMuxFrame({

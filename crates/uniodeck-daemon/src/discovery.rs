@@ -15,8 +15,9 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use uniodeck_adapters::DeviceIdentity;
 use uniodeck_proto::DeviceSubstate;
+use uniodeck_transport::{StateMachineError, is_valid_transition};
 
-use crate::device_manager::DeviceManager;
+use crate::device_manager::{DeviceManager, ManagedDevice};
 use crate::live_collector::{
     FastbootTarget, Stage1SerialNode, probe_fastboot_targets, probe_hdc_targets,
     probe_stage1_serial_nodes_readonly,
@@ -93,6 +94,35 @@ impl DiscoveryBackend for SystemDiscoveryBackend {
     }
 }
 
+/// Advances `dev`'s lifecycle FSM to `target` strictly over legal edges, routing through
+/// `SubstateRebootingWait` when direct edges are disallowed (e.g. `FastbootBootloader -> HmosOnline`
+/// or `HmosOnline -> Fastbootd`). Never swallows invalid transitions silently.
+fn transition_device_substate(
+    dev: &ManagedDevice,
+    target: DeviceSubstate,
+    reason: &str,
+) -> Result<bool, StateMachineError> {
+    let prev = dev.lifecycle.state();
+    if prev == target {
+        return Ok(false);
+    }
+    if is_valid_transition(prev, target) {
+        dev.lifecycle.transition(target, reason)?;
+        return Ok(true);
+    }
+    if is_valid_transition(prev, DeviceSubstate::SubstateRebootingWait)
+        && is_valid_transition(DeviceSubstate::SubstateRebootingWait, target)
+    {
+        dev.lifecycle.transition(
+            DeviceSubstate::SubstateRebootingWait,
+            format!("{reason} (intermediate rebooting_wait)"),
+        )?;
+        dev.lifecycle.transition(target, reason)?;
+        return Ok(true);
+    }
+    dev.lifecycle.transition(target, reason).map(|_| true)
+}
+
 /// Reconciles one [`DiscoveryPollSnapshot`] against [`DeviceManager`], handling new device
 /// registration, adapter matching, Fastboot transitions, hotplug disconnects/reconnects, and
 /// periodic real telemetry refresh.
@@ -113,10 +143,28 @@ pub async fn reconcile_discovery_snapshot(
                 }
                 let prev = existing.lifecycle.state();
                 if prev != DeviceSubstate::SubstateHmosOnline {
-                    let _ = existing
-                        .lifecycle
-                        .transition(DeviceSubstate::SubstateHmosOnline, "hdc target online");
+                    match transition_device_substate(
+                        &existing,
+                        DeviceSubstate::SubstateHmosOnline,
+                        "hdc target online",
+                    ) {
+                        Ok(_) => {
+                            existing.invalidate_boot();
+                        }
+                        Err(err) => {
+                            warn!(
+                                device_id = %existing.identity.device_id,
+                                from = ?prev,
+                                error = %err,
+                                "failed to transition physical device to HMOS_ONLINE on HDC discovery"
+                            );
+                            continue;
+                        }
+                    }
                 }
+                // Idempotently ensure live streaming worker & agent session exist even when the
+                // device was first seen in Fastboot/Recovery before booting back to HDC.
+                devices.ensure_physical_live_runtime(&existing);
                 let agent_online = existing.is_agent_connected();
                 {
                     let mut tr = existing.transport_state.write();
@@ -129,6 +177,10 @@ pub async fn reconcile_discovery_snapshot(
                     || prev != DeviceSubstate::SubstateHmosOnline
                 {
                     let _ = devices.refresh_live_telemetry(serial, true).await;
+                }
+                if prev != DeviceSubstate::SubstateHmosOnline {
+                    devices.schedule_live_pstore(serial);
+                    existing.stream_hub.notify_state_changed();
                 }
             }
             Err(_) => {
@@ -180,9 +232,25 @@ pub async fn reconcile_discovery_snapshot(
                     continue;
                 }
                 if existing.lifecycle.state() != target_state {
-                    let _ = existing
-                        .lifecycle
-                        .transition(target_state, "fastboot target detected");
+                    match transition_device_substate(
+                        &existing,
+                        target_state,
+                        "fastboot target detected",
+                    ) {
+                        Ok(_) => {
+                            existing.invalidate_boot();
+                            existing.stream_hub.notify_state_changed();
+                        }
+                        Err(err) => {
+                            warn!(
+                                device_id = %existing.identity.device_id,
+                                target = ?target_state,
+                                error = %err,
+                                "failed to transition physical device to Fastboot substate"
+                            );
+                            continue;
+                        }
+                    }
                 }
                 {
                     let mut tr = existing.transport_state.write();
@@ -198,9 +266,18 @@ pub async fn reconcile_discovery_snapshot(
                     ..DeviceIdentity::default()
                 };
                 if let Ok(dev) = devices.register_device(identity).await {
-                    let _ = dev
-                        .lifecycle
-                        .transition(target_state, "auto-discovered fastboot device");
+                    if let Err(err) = transition_device_substate(
+                        &dev,
+                        target_state,
+                        "auto-discovered fastboot device",
+                    ) {
+                        warn!(
+                            device_id = %dev.identity.device_id,
+                            target = ?target_state,
+                            error = %err,
+                            "failed initial transition for auto-discovered fastboot device"
+                        );
+                    }
                     let mut tr = dev.transport_state.write();
                     tr.usb_connected = true;
                     tr.active_link = "fastboot".to_owned();
@@ -235,16 +312,31 @@ pub async fn reconcile_discovery_snapshot(
             continue;
         }
         if cur != DeviceSubstate::SubstateOffline {
-            let _ = dev
-                .lifecycle
-                .transition(DeviceSubstate::SubstateOffline, "usb device detached");
-            dev.reset_all_video_bridges();
-            let mut tr = dev.transport_state.write();
-            tr.usb_connected = false;
-            if !tr.wifi_connected {
-                tr.active_link = "none".to_owned();
+            match transition_device_substate(
+                &dev,
+                DeviceSubstate::SubstateOffline,
+                "usb device detached",
+            ) {
+                Ok(_) => {
+                    dev.invalidate_boot();
+                    dev.stream_hub.notify_state_changed();
+                    dev.reset_all_video_bridges();
+                    let mut tr = dev.transport_state.write();
+                    tr.usb_connected = false;
+                    if !tr.wifi_connected {
+                        tr.active_link = "none".to_owned();
+                    }
+                    debug!(device_id = %id, "physical device detached (history preserved)");
+                }
+                Err(err) => {
+                    warn!(
+                        device_id = %id,
+                        from = ?cur,
+                        error = %err,
+                        "failed to transition detached physical device to OFFLINE"
+                    );
+                }
             }
-            debug!(device_id = %id, "physical device detached (history preserved)");
         }
     }
 }
@@ -415,5 +507,205 @@ mod tests {
             seen,
             "expected mock discovery loop to register live physical device"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_reconnect_to_online_refreshes_pstore_without_false_display_stall() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = test_state_dir("disc_pstore_reonline");
+        let flag_file = dir.path().join("emit_pstore.flag");
+        let fake_hdc = dir.path().join("fake_hdc_pstore.sh");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&fake_hdc)
+                .expect("create fake hdc");
+            // Emulate `hdc -t <serial> shell <wrapped_cmd>` (command is passed as `$4`).
+            // When `emit_pstore.flag` exists and a pstore command arrives, echo a valid nonced
+            // pstore frame with a kernel panic + DPU error line, followed by the SentinelShell
+            // exit sentinel `__UNIODECK_EXIT_<token>_0__`.
+            writeln!(
+                f,
+                "#!/bin/sh\n\
+                 cmd=\"$4\"\n\
+                 case \"$cmd\" in\n\
+                   *\"/sys/fs/pstore/console-ramoops\"*)\n\
+                     if [ -f '{}' ]; then\n\
+                       tag=$(printf '%s' \"$cmd\" | sed -n 's/.*\\(__UD_PSTORE_[0-9a-fA-F]*_FILE__\\).*/\\1/p')\n\
+                       end=$(printf '%s' \"$cmd\" | sed -n 's/.*\\(__UD_PSTORE_[0-9a-fA-F]*_END__\\).*/\\1/p')\n\
+                       if [ -n \"$tag\" ] && [ -n \"$end\" ]; then\n\
+                         printf '%s console-ramoops-0 120\\n' \"$tag\"\n\
+                         printf '[ 99.1] Kernel panic - not syncing: watchdog timeout\\n'\n\
+                         printf '[ 99.2] [DPU-E] need_restart_dpu_display during prior crash\\n'\n\
+                         printf '\\n%s\\n' \"$end\"\n\
+                       fi\n\
+                     fi\n\
+                     ;;\n\
+                 esac\n\
+                 tok=$(printf '%s' \"$cmd\" | sed -n \"s/.*__UNIODECK_EXIT_%s_%d__.*' '\\([0-9a-fA-F]*\\)'.*/\\1/p\")\n\
+                 if [ -n \"$tok\" ]; then\n\
+                   printf '\\n__UNIODECK_EXIT_%s_0__\\n' \"$tok\"\n\
+                 fi",
+                flag_file.display()
+            )
+            .expect("write fake hdc");
+        }
+
+        let tokens = TokenConfig::new("a".repeat(64), "b".repeat(64));
+        let mut mgr = DeviceManager::new_live_dev(
+            dir.path().join("state"),
+            tokens,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+            None,
+        )
+        .expect("live_dev manager");
+        mgr.set_tool_bins_for_test(
+            fake_hdc.to_str().expect("fake hdc str"),
+            "/nonexistent-fastboot-for-test",
+        );
+
+        let online_snap = DiscoveryPollSnapshot {
+            hdc_serials: vec!["MOCKREBOOT01".to_owned()],
+            fastboot_targets: vec![],
+            stage1_serial_nodes: vec![],
+        };
+
+        // Boot 1: device comes online with empty pstore -> no pstore snippets.
+        reconcile_discovery_snapshot(&mgr, &online_snap, false).await;
+        let dev = mgr.get_device("MOCKREBOOT01").expect("registered device");
+        assert!(dev.pstore.lock().snippets.is_empty());
+
+        // Device crashes and detaches -> OFFLINE.
+        reconcile_discovery_snapshot(&mgr, &DiscoveryPollSnapshot::default(), false).await;
+        assert_eq!(dev.lifecycle.state(), DeviceSubstate::SubstateOffline);
+
+        // Boot 2: pstore ramoops now exists; device comes back online -> MUST refresh Pstore!
+        std::fs::write(&flag_file, b"1").expect("set flag");
+        reconcile_discovery_snapshot(&mgr, &online_snap, false).await;
+        assert_eq!(dev.lifecycle.state(), DeviceSubstate::SubstateHmosOnline);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while dev.pstore.lock().snippets.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("asynchronous boot evidence");
+        assert!(!dev.live_capabilities.read().kmsg_pstore);
+        let snippets = dev.pstore.lock().snippets.clone();
+        assert!(
+            snippets.iter().any(|s| s.contains("Kernel panic")),
+            "expected post-reboot Pstore snippets on online transition, got: {snippets:?}"
+        );
+        let pstore_logs = dev
+            .logs
+            .query(&uniodeck_core::LogQuery {
+                sources: Some(vec![uniodeck_proto::LogSource::Pstore]),
+                ..uniodeck_core::LogQuery::default()
+            })
+            .expect("query pstore logs");
+        assert!(pstore_logs.total_matched >= 1);
+        // Historical Pstore containing [DPU-E] need_restart_dpu_display MUST NOT cause a live stall!
+        let health = dev.physical_display_health_snapshot();
+        assert!(!health.stall_detected);
+        assert_eq!(
+            health.status,
+            uniodeck_core::PhysicalDisplayHealthStatus::Unverified
+        );
+    }
+
+    #[tokio::test]
+    async fn fastboot_first_discovery_transitions_legally_to_hdc_and_idempotently_initializes_runtime()
+     {
+        let dir = test_state_dir("disc_fb_to_hdc");
+        let tokens = TokenConfig::new("a".repeat(64), "b".repeat(64));
+        let mut mgr = DeviceManager::new_live_dev(
+            dir.path().to_path_buf(),
+            tokens,
+            Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+            LeaseGateConfig::default(),
+            None,
+        )
+        .expect("live_dev manager");
+        mgr.set_tool_bins_for_test(
+            "/nonexistent-hdc-for-test",
+            "/nonexistent-fastboot-for-test",
+        );
+        let mgr = Arc::new(mgr);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        mgr.try_enable_live_agent_runtime(Arc::clone(&mgr), shut_rx)
+            .expect("enable live runtime");
+
+        // 1. Device first appears in Fastboot Bootloader (and verify Fastbootd too).
+        let fb_snap = DiscoveryPollSnapshot {
+            hdc_serials: vec![],
+            fastboot_targets: vec![
+                FastbootTarget {
+                    serial: "MOCK-FB2HDC-BL".to_owned(),
+                    is_fastbootd: false,
+                },
+                FastbootTarget {
+                    serial: "MOCK-FB2HDC-D".to_owned(),
+                    is_fastbootd: true,
+                },
+            ],
+            stage1_serial_nodes: vec![],
+        };
+        reconcile_discovery_snapshot(&mgr, &fb_snap, false).await;
+
+        let dev_bl = mgr.get_device("MOCK-FB2HDC-BL").expect("bl registered");
+        let dev_d = mgr
+            .get_device("MOCK-FB2HDC-D")
+            .expect("fastbootd registered");
+        assert_eq!(
+            dev_bl.lifecycle.state(),
+            DeviceSubstate::SubstateFastbootBootloader
+        );
+        assert_eq!(dev_d.lifecycle.state(), DeviceSubstate::SubstateFastbootd);
+        assert!(dev_bl.agent_session().is_none());
+        assert!(!dev_bl.is_live_worker_started());
+
+        // 2. Both devices boot back into HarmonyOS HDC without ever detaching in between.
+        let hdc_snap = DiscoveryPollSnapshot {
+            hdc_serials: vec!["MOCK-FB2HDC-BL".to_owned(), "MOCK-FB2HDC-D".to_owned()],
+            fastboot_targets: vec![],
+            stage1_serial_nodes: vec![],
+        };
+        reconcile_discovery_snapshot(&mgr, &hdc_snap, false).await;
+
+        assert_eq!(dev_bl.lifecycle.state(), DeviceSubstate::SubstateHmosOnline);
+        assert_eq!(dev_d.lifecycle.state(), DeviceSubstate::SubstateHmosOnline);
+        let tl = dev_bl.lifecycle.timeline();
+        assert!(
+            tl.windows(2).any(|w| {
+                w[0].from == DeviceSubstate::SubstateFastbootBootloader
+                    && w[0].to == DeviceSubstate::SubstateRebootingWait
+                    && w[1].from == DeviceSubstate::SubstateRebootingWait
+                    && w[1].to == DeviceSubstate::SubstateHmosOnline
+            }),
+            "expected legal intermediate REBOOTING_WAIT hop in timeline: {tl:?}"
+        );
+        let first_agent = dev_bl
+            .agent_session()
+            .expect("agent session lazily created");
+        assert!(
+            dev_bl.is_live_worker_started(),
+            "live worker must be started"
+        );
+        assert!(dev_d.agent_session().is_some());
+        assert!(dev_d.is_live_worker_started());
+
+        // 3. Repeated HDC re-enumeration must be strictly idempotent (same agent handle, no duplicates).
+        reconcile_discovery_snapshot(&mgr, &hdc_snap, false).await;
+        let second_agent = dev_bl.agent_session().expect("agent session still present");
+        assert!(Arc::ptr_eq(&first_agent, &second_agent));
+
+        let _ = shut_tx.send(true);
+        mgr.shutdown_all_agents_and_wait().await;
     }
 }

@@ -147,12 +147,15 @@ typedef struct ud_mux_frame_slot {
     ud_mux_hdr_t hdr;
     uint8_t *payload;
     uint32_t payload_cap;
+    uint64_t queued_us;
 } ud_mux_frame_slot_t;
 
 typedef struct ud_ch_queue {
     ud_mux_frame_slot_t slots[UD_PRIO_Q_SLOTS_PER_CH];
     size_t head;
     size_t count;
+    size_t peak_count;
+    uint64_t peak_wait_us, drops;
 } ud_ch_queue_t;
 
 typedef struct ud_prio_queue {
@@ -162,12 +165,14 @@ typedef struct ud_prio_queue {
     bool drop_until_idr[2];
     bool backpressure;
     uint64_t dropped_video_frames;
+    uint64_t dropped_audio_frames;
     uint64_t dropped_log_entries;
 } ud_prio_queue_t;
 
 ud_status_t ud_prio_queue_init(ud_prio_queue_t *q);
 void ud_prio_queue_destroy(ud_prio_queue_t *q);
 void ud_prio_queue_set_backpressure(ud_prio_queue_t *q, bool active);
+void ud_prio_queue_clear_channel(ud_prio_queue_t *q, uint8_t channel_id);
 ud_status_t ud_prio_queue_push(ud_prio_queue_t *q,
                                const ud_mux_hdr_t *hdr,
                                const uint8_t *payload);
@@ -181,7 +186,9 @@ ud_status_t ud_prio_queue_pop_dynamic(ud_prio_queue_t *q,
                                       size_t *io_cap,
                                       size_t header_prefix);
 size_t ud_prio_queue_total_count(ud_prio_queue_t *q);
+size_t ud_prio_queue_channel_count(ud_prio_queue_t *q, uint8_t channel_id);
 uint64_t ud_prio_queue_dropped_video(ud_prio_queue_t *q);
+uint64_t ud_prio_queue_dropped_audio(ud_prio_queue_t *q);
 uint64_t ud_prio_queue_dropped_logs(ud_prio_queue_t *q);
 
 /* proto_control.c: nanopb static <= 16 KiB encode/decode helpers */

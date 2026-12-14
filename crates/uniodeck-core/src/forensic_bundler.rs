@@ -103,12 +103,42 @@ pub struct TimelineClipEntry {
     pub sha256_hex: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureWindow {
+    pub start_mono_us: u64,
+    pub end_mono_us: u64,
+    pub end_wall_ms: u64,
+}
+impl CaptureWindow {
+    pub fn new(seconds: u32, end_mono_us: u64, end_wall_ms: u64) -> Self {
+        Self {
+            start_mono_us: end_mono_us.saturating_sub(u64::from(seconds) * 1_000_000),
+            end_mono_us,
+            end_wall_ms,
+        }
+    }
+    pub fn contains(&self, stamp: u64) -> bool {
+        (self.start_mono_us..=self.end_mono_us).contains(&stamp)
+    }
+    fn estimate_wall(&self, stamp: u64) -> u64 {
+        self.end_wall_ms
+            .saturating_sub(self.end_mono_us.saturating_sub(stamp) / 1000)
+    }
+}
+
 /// Structured `redaction_timeline.json` emitted inside `redacted_shareable/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RedactionTimelineDoc {
     pub bundle_id: String,
     pub device_id: String,
     pub window_sec: u32,
+    #[serde(default)]
+    pub capture_window: CaptureWindow,
+    #[serde(default)]
+    pub media_status: String,
+    #[serde(default)]
+    pub pstore_status: String,
+    pub media_error: Option<String>,
     pub actual_coverage_sec: f64,
     pub atomic_privacy_blank: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +193,10 @@ pub struct ForensicBundleRequest {
     pub device_serial: Option<String>,
     pub reason: String,
     pub window_sec: u32,
+    pub capture_window: CaptureWindow,
+    pub media_status: String,
+    pub pstore_status: String,
+    pub media_error: Option<String>,
     pub actual_coverage_sec: f64,
     pub atomic_privacy_blank: bool,
     pub substate_timeline: Vec<SubstateTimelineEvent>,
@@ -177,6 +211,9 @@ pub struct ForensicBundleRequest {
     pub avc_delta: AvcDeltaReport,
     pub physical_display_health: Option<PhysicalDisplayHealthSnapshot>,
     pub physical_optical_summary: Option<PhysicalOpticalForensicSummary>,
+    /// Key last-boot Pstore (`ramoops`) diagnostic snippets archived in `SUMMARY.md` and
+    /// `pstore_boot_redacted.log` even when boot happened earlier than the 60s log window.
+    pub pstore_snippets: Vec<String>,
     pub extra_text_artifacts: Vec<ExtraTextArtifact>,
 }
 
@@ -189,6 +226,10 @@ impl ForensicBundleRequest {
             device_serial: None,
             reason: reason.into(),
             window_sec: 60,
+            capture_window: Default::default(),
+            media_status: "unknown".into(),
+            pstore_status: "unknown".into(),
+            media_error: None,
             actual_coverage_sec: 0.0,
             atomic_privacy_blank: false,
             substate_timeline: Vec::new(),
@@ -203,8 +244,28 @@ impl ForensicBundleRequest {
             avc_delta: AvcDeltaReport::default(),
             physical_display_health: None,
             physical_optical_summary: None,
+            pstore_snippets: Vec::new(),
             extra_text_artifacts: Vec::new(),
         }
+    }
+
+    pub fn finish_media(&mut self, attached: Result<(), &'static str>, enabled: bool) {
+        self.media_status = if let Err(code) = attached {
+            self.media_clips.clear();
+            self.actual_coverage_sec = 0.0;
+            self.media_error = Some(code.into());
+            self.ring_empty_reason = Some(code.into());
+            "failed"
+        } else if !self.media_clips.is_empty() {
+            "complete"
+        } else if !self.privacy_intervals.is_empty() {
+            "redacted"
+        } else if !enabled {
+            "disabled"
+        } else {
+            "empty"
+        }
+        .into();
     }
 
     /// Attaches privacy-split MP4 clips and redaction intervals produced by
@@ -214,12 +275,12 @@ impl ForensicBundleRequest {
         export: &PrivacySplitExportResult,
     ) -> Result<(), ForensicError> {
         self.atomic_privacy_blank = export.timeline.atomic_privacy_blank;
-        if let (Some(start), Some(end)) = (
-            export.timeline.window_start_pts_us,
-            export.timeline.window_end_pts_us,
-        ) {
-            self.actual_coverage_sec = end.saturating_sub(start) as f64 / 1_000_000.0;
-        }
+        self.actual_coverage_sec = export
+            .timeline
+            .clips
+            .iter()
+            .map(|c| c.end_pts_us.saturating_sub(c.start_pts_us) as f64 / 1_000_000.0)
+            .sum();
         for (meta, path) in export.timeline.clips.iter().zip(export.clip_paths.iter()) {
             validate_safe_single_filename(&meta.filename)?;
             let bytes = fs::read(path).map_err(|source| ForensicError::Io {
@@ -237,8 +298,8 @@ impl ForensicBundleRequest {
             self.privacy_intervals.push(PrivacyBlankInterval {
                 start_pts_us: iv.start_pts_us,
                 end_pts_us: iv.end_pts_us,
-                start_wall_ms: iv.start_pts_us / 1000,
-                end_wall_ms: iv.end_pts_us / 1000,
+                start_wall_ms: self.capture_window.estimate_wall(iv.start_pts_us),
+                end_wall_ms: self.capture_window.estimate_wall(iv.end_pts_us),
                 reason: iv.reason.clone(),
             });
         }
@@ -499,6 +560,10 @@ impl ForensicBundler {
             bundle_id: bundle_id.clone(),
             device_id: shareable_device_id.clone(),
             window_sec: req.window_sec,
+            capture_window: req.capture_window,
+            media_status: req.media_status.clone(),
+            pstore_status: req.pstore_status.clone(),
+            media_error: req.media_error.clone(),
             actual_coverage_sec: req.actual_coverage_sec,
             atomic_privacy_blank: req.atomic_privacy_blank,
             ring_empty_reason: ring_empty_reason.clone(),
@@ -557,6 +622,40 @@ impl ForensicBundler {
             )?;
         }
 
+        // 5c. Optional Pstore last-boot diagnostic snippets (from `req.pstore_snippets`)
+        let mut raw_pstore_lines: Vec<String> = Vec::new();
+        for line in &req.pstore_snippets {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !raw_pstore_lines.iter().any(|existing| existing == trimmed) {
+                raw_pstore_lines.push(trimmed.to_owned());
+            }
+        }
+        let mut redacted_pstore_lines: Vec<String> = Vec::new();
+        if !raw_pstore_lines.is_empty() {
+            let raw_pstore_blob = format!("{}\n", raw_pstore_lines.join("\n"));
+            write_raw_and_hash(
+                &raw_private_dir,
+                "pstore_boot.log",
+                raw_pstore_blob.as_bytes(),
+                &mut raw_hashes,
+            )?;
+            let (clean_pstore, pstore_stats) = self.redactor.redact_str(&raw_pstore_blob);
+            total_stats.merge(&pstore_stats);
+            let clean_pstore = scrub_known_serial(&clean_pstore, known_serial, &mut total_stats);
+            write_shareable_and_hash(
+                &bundle_dir,
+                "redacted_shareable/pstore_boot_redacted.log",
+                clean_pstore.as_bytes(),
+                &mut outer_hashes,
+            )?;
+            redacted_pstore_lines = clean_pstore
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+
         // 6. Optional extra text artifacts
         for extra in &req.extra_text_artifacts {
             validate_safe_single_filename(&extra.filename)?;
@@ -595,6 +694,7 @@ impl ForensicBundler {
             &clean_reason,
             req,
             ring_empty_reason.as_deref(),
+            &redacted_pstore_lines,
             &total_stats,
         );
         let summary_md = scrub_known_serial(&summary_md, known_serial, &mut total_stats);
@@ -1032,6 +1132,7 @@ fn scrub_known_serial_json(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_summary_markdown(
     bundle_id: &str,
     shareable_device_id: &str,
@@ -1039,10 +1140,19 @@ fn render_summary_markdown(
     clean_reason: &str,
     req: &ForensicBundleRequest,
     ring_empty_reason: Option<&str>,
+    redacted_pstore_lines: &[String],
     stats: &RedactionStats,
 ) -> String {
     let mut md = String::new();
     md.push_str("# UnioDeck 故障取证摘要 (SUMMARY)\n\n");
+    md.push_str(&format!(
+        "- 媒体状态 {} {} / Pstore {} / 日志 {} / 遥测 {}\n",
+        req.media_status,
+        req.media_error.as_deref().unwrap_or(""),
+        req.pstore_status,
+        req.logs.len(),
+        req.telemetry.len()
+    ));
     md.push_str(&format!("- 取证包编号: `{bundle_id}`\n"));
     md.push_str(&format!("- 设备标识: `{shareable_device_id}`\n"));
     md.push_str(&format!("- 生成时间戳 (ms): `{created_at_ms}`\n"));
@@ -1197,6 +1307,18 @@ fn render_summary_markdown(
             optical.temporal_mad,
         ));
         md.push_str(&format!("- 结论说明: {}\n", optical.reason));
+    }
+
+    if !redacted_pstore_lines.is_empty() {
+        md.push_str("\n## 7. Pstore 启动遗言摘要 (Last-Boot Ramoops)\n\n");
+        md.push_str(&format!(
+            "- 采集关键片段行数: **{}**（完整脱敏副本见 `redacted_shareable/pstore_boot_redacted.log`）\n",
+            redacted_pstore_lines.len()
+        ));
+        for line in redacted_pstore_lines.iter().take(24) {
+            let safe = line.replace('`', "'");
+            md.push_str(&format!("  - `{safe}`\n"));
+        }
     }
     md
 }
@@ -1461,6 +1583,7 @@ mod tests {
             reason: Some("agent online".to_owned()),
         });
         req.logs.push(AggregatedLogEntry {
+            timing: Default::default(),
             seq: 1,
             pts_us: 1_000_000,
             wall_ts_ms: 1_765_317_000_100,
@@ -1473,6 +1596,10 @@ mod tests {
                 "/tester/work"
             )
             .to_owned(),
+            pid: None,
+            tid: None,
+            domain: None,
+            tag: None,
         });
         req.telemetry.push(TelemetryRecord {
             pts_us: 1_000_000,
@@ -1782,12 +1909,17 @@ mod tests {
         );
         req.device_serial = Some(secret_serial.to_owned());
         req.logs.push(AggregatedLogEntry {
+            timing: Default::default(),
             seq: 1,
             pts_us: 1_000,
             wall_ts_ms: 1_000,
             source: LogSource::Agent,
             level: LogLevel::Info,
             line: format!("device '{secret_serial}' registered"),
+            pid: None,
+            tid: None,
+            domain: None,
+            tag: None,
         });
         req.ui_tree_json = Some(serde_json::json!({
             "bundle": "com.example.settings",
@@ -1835,5 +1967,36 @@ mod tests {
             );
             assert!(text.contains(RedactionCategory::SerialSn.tag()));
         }
+    }
+}
+
+#[test]
+fn inclusive_capture_windows_share_one_anchor() {
+    for seconds in [15, 30, 60] {
+        let window = CaptureWindow::new(seconds, 90_000_000, 1_800_000_000_000);
+        assert_eq!(
+            (0..=100).filter(|s| window.contains(s * 1_000_000)).count(),
+            seconds as usize + 1
+        );
+        assert_eq!(
+            window.estimate_wall(window.start_mono_us),
+            window.end_wall_ms - u64::from(seconds) * 1000
+        );
+    }
+}
+
+#[test]
+fn failed_media_cannot_report_clean_empty() {
+    for code in [
+        "media_export_failed",
+        "media_permissions_failed",
+        "media_read_failed",
+    ] {
+        let mut req = ForensicBundleRequest::minimal("fixture", "capture");
+        req.actual_coverage_sec = 12.0;
+        req.finish_media(Err(code), true);
+        assert_eq!(req.media_status, "failed");
+        assert_eq!(req.media_error.as_deref(), Some(code));
+        assert_eq!(req.actual_coverage_sec, 0.0);
     }
 }

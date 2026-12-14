@@ -227,8 +227,16 @@ impl PrivacyAwareRingRecorder {
         frame: &MuxFrame,
         blank_reason: Option<&str>,
     ) -> Result<RecorderIngestOutcome, PrivacySplitterError> {
-        let pts_us = frame.header.pts_us;
+        self.ingest_at(codec, frame, blank_reason, frame.header.pts_us)
+    }
 
+    pub fn ingest_at(
+        &mut self,
+        codec: VideoCodec,
+        frame: &MuxFrame,
+        blank_reason: Option<&str>,
+        pts_us: u64,
+    ) -> Result<RecorderIngestOutcome, PrivacySplitterError> {
         if frame.header.flags.contains(FrameFlags::PRIVACY_BLANK) {
             if !frame.payload.is_empty() {
                 return Err(PrivacySplitterError::NonEmptyPrivacyBlankPayload {
@@ -306,6 +314,12 @@ impl PrivacyAwareRingRecorder {
                 let before_end = window_end_pts_us.is_none_or(|e| b.start_pts_us <= e);
                 after_start && before_end
             })
+            .map(|mut iv| {
+                iv.start_pts_us = iv.start_pts_us.max(window_start_pts_us.unwrap_or(0));
+                iv.end_pts_us = iv.end_pts_us.min(window_end_pts_us.unwrap_or(u64::MAX));
+                iv.duration_us = iv.end_pts_us.saturating_sub(iv.start_pts_us);
+                iv
+            })
             .collect();
 
         let candidate_gops: Vec<&GopEntry> = self
@@ -313,8 +327,8 @@ impl PrivacyAwareRingRecorder {
             .gops()
             .iter()
             .filter(|g| {
-                let after_start = window_start_pts_us.is_none_or(|s| g.end_pts_us >= s);
-                let before_end = window_end_pts_us.is_none_or(|e| g.start_pts_us <= e);
+                let after_start = window_start_pts_us.is_none_or(|s| g.start_pts_us >= s);
+                let before_end = window_end_pts_us.is_none_or(|e| g.end_pts_us <= e);
                 // Defense-in-depth: never include a GOP whose span lies wholly inside a blank interval.
                 let inside_blank = all_blanks
                     .iter()

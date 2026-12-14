@@ -236,7 +236,9 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
   private rafHandle: number | null = null;
   private fastChannel: MessageChannel | null = null;
   private fastMessagePending = false;
+  private fastMessageEpoch = 0;
   private fastDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  private scheduleEpoch = 0;
   private droppedFrames = 0;
   private renderedFrames = 0;
   private lastArrivalAtMs = 0;
@@ -384,8 +386,12 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
       return;
     }
     if (this.rafHandle === null) {
+      const epoch = this.scheduleEpoch;
       this.rafHandle = globalThis.requestAnimationFrame(() => {
         this.rafHandle = null;
+        if (this.disposed || epoch !== this.scheduleEpoch) {
+          return;
+        }
         this.renderPendingFrame(true);
       });
     }
@@ -401,6 +407,7 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
     try {
       this.gl.clearColor(0, 0, 0, 1);
       this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+      (this.gl as { flush?: () => void }).flush?.();
     } catch {
       // Ignore context-lost clear errors.
     }
@@ -445,12 +452,13 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
     if (this.rafHandle !== null || this.fastMessagePending || this.fastDelayTimer !== null) {
       return;
     }
+    const epoch = this.scheduleEpoch;
     const elapsed = this.lastRenderEndAtMs > 0 ? now - this.lastRenderEndAtMs : this.minFastIntervalMs;
     const waitMs = elapsed < this.minFastIntervalMs ? Math.ceil(this.minFastIntervalMs - elapsed) : 0;
     if (waitMs > 0) {
       this.fastDelayTimer = setTimeout(() => {
         this.fastDelayTimer = null;
-        if (!this.disposed && this.pendingQueue.length > 0) {
+        if (!this.disposed && epoch === this.scheduleEpoch && this.pendingQueue.length > 0) {
           this.renderPendingFrame(false);
         }
       }, waitMs);
@@ -463,25 +471,28 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
           if (!this.fastMessagePending) {
             return;
           }
+          const msgEpoch = this.fastMessageEpoch;
           this.fastMessagePending = false;
-          if (!this.disposed && this.pendingQueue.length > 0) {
+          if (!this.disposed && msgEpoch === this.scheduleEpoch && this.pendingQueue.length > 0) {
             this.renderPendingFrame(false);
           }
         };
       }
+      this.fastMessageEpoch = epoch;
       this.fastMessagePending = true;
       this.fastChannel.port2.postMessage(undefined);
       return;
     }
     this.fastDelayTimer = setTimeout(() => {
       this.fastDelayTimer = null;
-      if (!this.disposed && this.pendingQueue.length > 0) {
+      if (!this.disposed && epoch === this.scheduleEpoch && this.pendingQueue.length > 0) {
         this.renderPendingFrame(false);
       }
     }, 0);
   }
 
   private cancelPendingSchedule(): void {
+    this.scheduleEpoch += 1;
     if (this.rafHandle !== null) {
       if (typeof globalThis.cancelAnimationFrame === 'function') {
         globalThis.cancelAnimationFrame(this.rafHandle);
@@ -661,7 +672,7 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
       (gl as { flush?: () => void }).flush?.();
       this.renderedFrames += 1;
       this.lastRenderEndAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const renderMs = Math.max(0.01, Math.round((this.lastRenderEndAtMs - nowStart) * 100) / 100);
+      const renderMs = Math.max(0, Math.round((this.lastRenderEndAtMs - nowStart) * 100) / 100);
       this.hooks.onFrameRendered?.(h.width, h.height, frame.ptsUs);
       this.hooks.onFrameTiming?.(renderMs);
       if (
@@ -672,8 +683,12 @@ export class WebGlYuvVideoDecoder implements VideoFrameDecoder {
         if (this.useFastSchedule) {
           this.scheduleFastRender(this.lastRenderEndAtMs);
         } else if (this.rafHandle === null) {
+          const nextEpoch = this.scheduleEpoch;
           this.rafHandle = globalThis.requestAnimationFrame(() => {
             this.rafHandle = null;
+            if (this.disposed || nextEpoch !== this.scheduleEpoch) {
+              return;
+            }
             this.renderPendingFrame(true);
           });
         }

@@ -15,7 +15,9 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
-use uniodeck_core::{BaselineDiffError, CallerAuth, LeaseGateError, LeaseGateState, LogQuery};
+use uniodeck_core::{
+    BaselineDiffError, CallerAuth, LeaseGateError, LeaseGateState, LogAggregatorError, LogQuery,
+};
 use uniodeck_hil::{HilError, HilStatus};
 use uniodeck_proto::{LogLevel, LogSource};
 
@@ -49,6 +51,15 @@ pub fn build_router(state: Arc<AppState>, ui_dist_dir: Option<PathBuf>) -> Route
         .route("/api/v1/devices/{id}/ui-act", post(ui_act_handler))
         .route("/api/v1/devices/{id}/shell", post(shell_handler))
         .route("/api/v1/devices/{id}/logs", get(logs_handler))
+        .route(
+            "/api/v1/devices/{id}/faultlogs",
+            get(list_faultlogs_handler),
+        )
+        .route(
+            "/api/v1/devices/{id}/faultlogs/{filename}",
+            get(get_faultlog_content_handler),
+        )
+        .route("/api/v1/devices/{id}/pstore", get(get_pstore_handler))
         .route(
             "/api/v1/devices/{id}/forensic-bundle",
             post(forensic_bundle_handler),
@@ -201,6 +212,9 @@ fn map_manager_error(err: DeviceManagerError) -> ApiError {
         DeviceManagerError::InvalidArgument(msg) => {
             ApiError::bad_request("ERR_INVALID_ARGUMENT", msg)
         }
+        DeviceManagerError::Logs(LogAggregatorError::InvalidRegex(msg)) => {
+            ApiError::bad_request("ERR_INVALID_REGEX", msg)
+        }
         DeviceManagerError::BaselineDiff(BaselineDiffError::BaselineNotFound {
             device_id,
             build_tag,
@@ -233,6 +247,7 @@ fn map_manager_error(err: DeviceManagerError) -> ApiError {
         DeviceManagerError::OpticalUnavailable(msg) => {
             ApiError::not_found("ERR_OPTICAL_CAMERA_UNAVAILABLE", msg)
         }
+        DeviceManagerError::NotFound(msg) => ApiError::not_found("ERR_NOT_FOUND", msg),
         other => ApiError::internal(other.to_string()),
     }
 }
@@ -574,16 +589,25 @@ async fn shell_handler(
 
 #[derive(Debug, Default, Deserialize)]
 struct LogsQueryParams {
+    before_seq: Option<u64>,
     sources: Option<String>,
     since_ms: Option<u64>,
     until_ms: Option<u64>,
     min_level: Option<String>,
     keyword: Option<String>,
+    regex: Option<bool>,
+    exclude: Option<String>,
+    exclude_tag: Option<String>,
+    tag: Option<String>,
+    pid: Option<u32>,
+    domain: Option<String>,
     limit: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
-struct WireLogEntryDto {
+pub(crate) struct WireLogEntryDto {
+    #[serde(flatten)]
+    timing: uniodeck_core::log_aggregator::LogTiming,
     seq: u64,
     pts_us: u64,
     wall_ts_ms: u64,
@@ -592,9 +616,37 @@ struct WireLogEntryDto {
     level_id: u8,
     level: &'static str,
     line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
 }
 
-/// `GET /api/v1/devices/{id}/logs`
+impl From<uniodeck_core::AggregatedLogEntry> for WireLogEntryDto {
+    fn from(e: uniodeck_core::AggregatedLogEntry) -> Self {
+        Self {
+            timing: e.timing,
+            seq: e.seq,
+            pts_us: e.pts_us,
+            wall_ts_ms: e.wall_ts_ms,
+            source_id: e.source.as_u8(),
+            source: log_source_upper(e.source),
+            level_id: e.level.as_u8(),
+            level: e.level.as_str(),
+            line: e.line,
+            pid: e.pid,
+            tid: e.tid,
+            domain: e.domain,
+            tag: e.tag,
+        }
+    }
+}
+
+/// Logs query
 async fn logs_handler(
     State(state): State<Arc<AppState>>,
     Path(device_id): Path<String>,
@@ -632,12 +684,21 @@ async fn logs_handler(
     };
 
     let query = LogQuery {
+        browse: true,
+        before_seq: q.before_seq,
+        max_inline_bytes: Some(512 * 1024),
         sources,
         since_ms: q.since_ms,
         until_ms: q.until_ms,
         min_level,
         keyword: q.keyword,
-        limit: q.limit,
+        regex: q.regex,
+        exclude: q.exclude,
+        exclude_tag: q.exclude_tag,
+        tag: q.tag,
+        pid: q.pid,
+        domain: q.domain,
+        limit: Some(q.limit.unwrap_or(250).clamp(1, 1000)),
         ..LogQuery::default()
     };
     let res = state
@@ -646,28 +707,72 @@ async fn logs_handler(
         .await
         .map_err(map_manager_error)?;
 
-    let wire_entries: Vec<WireLogEntryDto> = res
-        .entries
-        .into_iter()
-        .map(|e| WireLogEntryDto {
-            seq: e.seq,
-            pts_us: e.pts_us,
-            wall_ts_ms: e.wall_ts_ms,
-            source_id: e.source.as_u8(),
-            source: log_source_upper(e.source),
-            level_id: e.level.as_u8(),
-            level: e.level.as_str(),
-            line: e.line,
-        })
-        .collect();
+    let wire_entries: Vec<WireLogEntryDto> =
+        res.entries.into_iter().map(WireLogEntryDto::from).collect();
 
     Ok(Json(serde_json::json!({
         "total_matched": res.total_matched,
+        "limited_count": res.limited_count,
+        "next_before_seq": res.next_before_seq,
         "count": res.count,
         "entries": wire_entries,
         "truncated": res.truncated,
         "spill_path": res.spill_path.map(|p| p.display().to_string()),
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FaultLogsQueryParams {
+    limit: Option<usize>,
+}
+
+/// `GET /api/v1/devices/{id}/faultlogs?limit=50`
+async fn list_faultlogs_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(q): Query<FaultLogsQueryParams>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let dto = state
+        .devices
+        .list_faultlogs(&device_id, q.limit)
+        .await
+        .map_err(map_manager_error)?;
+    let val = serde_json::to_value(dto).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(val))
+}
+
+/// `GET /api/v1/devices/{id}/faultlogs/{filename}`
+async fn get_faultlog_content_handler(
+    State(state): State<Arc<AppState>>,
+    Path((device_id, filename)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let dto = state
+        .devices
+        .read_faultlog_content(&device_id, &filename)
+        .await
+        .map_err(map_manager_error)?;
+    let val = serde_json::to_value(dto).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(val))
+}
+
+/// `GET /api/v1/devices/{id}/pstore`
+async fn get_pstore_handler(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _caller = authenticate_headers(&headers, &state.tokens, &state.origin_allowlist)?;
+    let dto = state
+        .devices
+        .read_pstore(&device_id)
+        .await
+        .map_err(map_manager_error)?;
+    let val = serde_json::to_value(dto).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(val))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -31,8 +31,7 @@ use uniodeck_transport::hdc_tunnel::{
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::device_manager::{
-    CapabilityManifestDto, DeviceManager, ManagedDevice, PrivacyStateDto, ensure_dir_0700,
-    now_epoch_ms, write_file_0600,
+    DeviceManager, ManagedDevice, PrivacyStateDto, ensure_dir_0700, now_epoch_ms, write_file_0600,
 };
 use crate::live_collector::{parse_image_dimensions, run_host_cmd_timeout};
 use crate::live_streamer::ingest_live_video_frame;
@@ -50,6 +49,13 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 const DEAD_LINK_TIMEOUT: Duration = Duration::from_millis(2_000);
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_RX_STREAM_BYTES: usize = 5 * 1024 * 1024;
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const UI_TREE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_CONTROL_RPCS: usize = 64;
+const MAX_PENDING_UI_TREES: usize = 8;
+const MAX_UI_TREE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_UI_TREE_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UI_TREE_CHUNKS: u32 = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPeerTofu {
@@ -208,14 +214,21 @@ impl HostTofuStore {
 /// Outbound command queued for the active device-agent transport task.
 pub enum AgentOutboundCmd {
     MuxFrame(MuxFrame),
+    Input {
+        epoch: u64,
+        queued: Instant,
+        frame: MuxFrame,
+    },
     TriggerIdrWarmup(u8),
     ControlRpc {
         request_id: u32,
+        deadline: Instant,
         envelope: ControlEnvelope,
         reply_tx: oneshot::Sender<Result<ControlEnvelope, String>>,
     },
     UiTreeRpc {
         request_id: u32,
+        deadline: Instant,
         envelope: ControlEnvelope,
         reply_tx: oneshot::Sender<Result<Vec<u8>, String>>,
     },
@@ -246,6 +259,8 @@ pub struct AgentSessionHandle {
     tx: mpsc::Sender<AgentOutboundCmd>,
     link_kind: Mutex<AgentLinkKind>,
     connected: AtomicBool,
+    connection_epoch: AtomicU64,
+    input_epoch: AtomicU64,
     bridge_2b_ready: AtomicBool,
     dev_tap_ready: AtomicBool,
     h264_stream_active: AtomicBool,
@@ -283,14 +298,18 @@ fn build_stream_control_envelope(
 }
 
 impl AgentSessionHandle {
-    #[cfg(test)]
-    pub(crate) fn new_for_test() -> (Arc<Self>, mpsc::Receiver<AgentOutboundCmd>) {
+    /// Creates an in-memory mock session handle + outbound command receiver for offline tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_for_test() -> (Arc<Self>, mpsc::Receiver<AgentOutboundCmd>) {
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let handle = Arc::new(Self {
             tx,
             link_kind: Mutex::new(AgentLinkKind::UsbUds),
             connected: AtomicBool::new(true),
+            connection_epoch: AtomicU64::new(1),
+            input_epoch: AtomicU64::new(1),
             bridge_2b_ready: AtomicBool::new(false),
             dev_tap_ready: AtomicBool::new(false),
             h264_stream_active: AtomicBool::new(false),
@@ -302,9 +321,76 @@ impl AgentSessionHandle {
         (handle, rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_channel_cap(
+        cap: usize,
+    ) -> (Arc<Self>, mpsc::Receiver<AgentOutboundCmd>) {
+        let (tx, rx) = mpsc::channel(cap.max(1));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let handle = Arc::new(Self {
+            tx,
+            link_kind: Mutex::new(AgentLinkKind::UsbUds),
+            connected: AtomicBool::new(true),
+            connection_epoch: AtomicU64::new(1),
+            input_epoch: AtomicU64::new(1),
+            bridge_2b_ready: AtomicBool::new(false),
+            dev_tap_ready: AtomicBool::new(false),
+            h264_stream_active: AtomicBool::new(false),
+            next_req_id: AtomicU32::new(100),
+            last_pts_us: AtomicU64::new(0),
+            shutdown_tx,
+            task_handle: Mutex::new(None),
+        });
+        (handle, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_connected_for_test(&self, connected: bool) {
+        if connected {
+            let next = self
+                .connection_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            self.input_epoch.store(next.max(1), Ordering::Release);
+            self.connected.store(true, Ordering::Release);
+        } else {
+            self.connected.store(false, Ordering::Release);
+            self.input_epoch.store(0, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_task(
+        join_handle: tokio::task::JoinHandle<()>,
+    ) -> (Arc<Self>, watch::Receiver<bool>) {
+        let (tx, _rx) = mpsc::channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = Arc::new(Self {
+            tx,
+            link_kind: Mutex::new(AgentLinkKind::UsbUds),
+            connected: AtomicBool::new(true),
+            connection_epoch: AtomicU64::new(1),
+            input_epoch: AtomicU64::new(1),
+            bridge_2b_ready: AtomicBool::new(false),
+            dev_tap_ready: AtomicBool::new(false),
+            h264_stream_active: AtomicBool::new(false),
+            next_req_id: AtomicU32::new(100),
+            last_pts_us: AtomicU64::new(0),
+            shutdown_tx,
+            task_handle: Mutex::new(Some(join_handle)),
+        });
+        (handle, shutdown_rx)
+    }
+
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Monotonic connection generation incremented every time an agent link becomes connected.
+    #[must_use]
+    pub fn connection_epoch(&self) -> u64 {
+        self.connection_epoch.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -333,6 +419,10 @@ impl AgentSessionHandle {
 
     /// Sends a 24-byte `CH_INPUT` event immediately over USB UDS or Wi-Fi `Noise_IK`.
     pub fn send_input(&self, event: &InputEvent) -> bool {
+        let epoch = self.input_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return false;
+        }
         if !self.is_connected() {
             return false;
         }
@@ -344,7 +434,13 @@ impl AgentSessionHandle {
         let Ok(frame) = MuxFrame::new(ChannelId::Input, FrameFlags::NONE, pts_us, payload) else {
             return false;
         };
-        self.tx.try_send(AgentOutboundCmd::MuxFrame(frame)).is_ok()
+        self.tx
+            .try_send(AgentOutboundCmd::Input {
+                epoch,
+                queued: Instant::now(),
+                frame,
+            })
+            .is_ok()
     }
 
     /// Updates device-side on-demand video/audio stream toggles (`0` viewers => all `false`).
@@ -403,6 +499,16 @@ impl AgentSessionHandle {
         text: &str,
         preserve_clipboard: bool,
     ) -> Result<(bool, String), String> {
+        self.commit_utf8_text_with_timeout(text, preserve_clipboard, CONTROL_RPC_TIMEOUT)
+            .await
+    }
+
+    async fn commit_utf8_text_with_timeout(
+        &self,
+        text: &str,
+        preserve_clipboard: bool,
+        timeout: Duration,
+    ) -> Result<(bool, String), String> {
         if !self.is_connected() {
             return Err("agent session disconnected".to_owned());
         }
@@ -417,15 +523,21 @@ impl AgentSessionHandle {
             },
         );
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(AgentOutboundCmd::ControlRpc {
+        let deadline = Instant::now() + timeout;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        tokio::time::timeout_at(
+            tokio_deadline,
+            self.tx.send(AgentOutboundCmd::ControlRpc {
                 request_id: req_id,
+                deadline,
                 envelope: env,
                 reply_tx,
-            })
-            .await
-            .map_err(|_| "agent channel closed".to_owned())?;
-        let resp = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            }),
+        )
+        .await
+        .map_err(|_| "utf8_text_commit RPC timed out".to_owned())?
+        .map_err(|_| "agent channel closed".to_owned())?;
+        let resp = tokio::time::timeout_at(tokio_deadline, reply_rx)
             .await
             .map_err(|_| "utf8_text_commit RPC timed out".to_owned())?
             .map_err(|_| "utf8_text_commit RPC cancelled".to_owned())??;
@@ -442,6 +554,16 @@ impl AgentSessionHandle {
         is_set: bool,
         text: Option<&str>,
     ) -> Result<(bool, String), String> {
+        self.clipboard_sync_with_timeout(is_set, text, CONTROL_RPC_TIMEOUT)
+            .await
+    }
+
+    async fn clipboard_sync_with_timeout(
+        &self,
+        is_set: bool,
+        text: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(bool, String), String> {
         if !self.is_connected() {
             return Err("agent session disconnected".to_owned());
         }
@@ -455,15 +577,21 @@ impl AgentSessionHandle {
             },
         );
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(AgentOutboundCmd::ControlRpc {
+        let deadline = Instant::now() + timeout;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        tokio::time::timeout_at(
+            tokio_deadline,
+            self.tx.send(AgentOutboundCmd::ControlRpc {
                 request_id: req_id,
+                deadline,
                 envelope: env,
                 reply_tx,
-            })
-            .await
-            .map_err(|_| "agent channel closed".to_owned())?;
-        let resp = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            }),
+        )
+        .await
+        .map_err(|_| "clipboard_sync RPC timed out".to_owned())?
+        .map_err(|_| "agent channel closed".to_owned())?;
+        let resp = tokio::time::timeout_at(tokio_deadline, reply_rx)
             .await
             .map_err(|_| "clipboard_sync RPC timed out".to_owned())?
             .map_err(|_| "clipboard_sync RPC cancelled".to_owned())??;
@@ -476,6 +604,10 @@ impl AgentSessionHandle {
 
     /// Requests a live ArkUI layout JSON dump directly over USB UDS or Wi-Fi `Noise_IK`.
     pub async fn request_ui_tree(&self) -> Result<Vec<u8>, String> {
+        self.request_ui_tree_with_timeout(UI_TREE_RPC_TIMEOUT).await
+    }
+
+    async fn request_ui_tree_with_timeout(&self, timeout: Duration) -> Result<Vec<u8>, String> {
         if !self.is_connected() {
             return Err("agent session disconnected".to_owned());
         }
@@ -490,15 +622,21 @@ impl AgentSessionHandle {
             },
         );
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(AgentOutboundCmd::UiTreeRpc {
+        let deadline = Instant::now() + timeout;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        tokio::time::timeout_at(
+            tokio_deadline,
+            self.tx.send(AgentOutboundCmd::UiTreeRpc {
                 request_id: req_id,
+                deadline,
                 envelope: env,
                 reply_tx,
-            })
-            .await
-            .map_err(|_| "agent channel closed".to_owned())?;
-        tokio::time::timeout(Duration::from_secs(10), reply_rx)
+            }),
+        )
+        .await
+        .map_err(|_| "ui_tree RPC timed out".to_owned())?
+        .map_err(|_| "agent channel closed".to_owned())?;
+        tokio::time::timeout_at(tokio_deadline, reply_rx)
             .await
             .map_err(|_| "ui_tree RPC timed out".to_owned())?
             .map_err(|_| "ui_tree RPC cancelled".to_owned())?
@@ -625,6 +763,8 @@ pub(crate) fn spawn_agent_session(
         tx,
         link_kind: Mutex::new(AgentLinkKind::Disconnected),
         connected: AtomicBool::new(false),
+        connection_epoch: AtomicU64::new(0),
+        input_epoch: AtomicU64::new(0),
         bridge_2b_ready: AtomicBool::new(false),
         dev_tap_ready: AtomicBool::new(false),
         h264_stream_active: AtomicBool::new(false),
@@ -641,6 +781,7 @@ pub(crate) fn spawn_agent_session(
                 device_id = %dev.identity.device_id,
                 "prebuilt ARM64 uniodeck-agent not found; device will use portable Tier 2A fallback"
             );
+            dev.stream_hub.notify_state_changed();
             return;
         };
 
@@ -795,6 +936,51 @@ fn short_file_blake2_hex(path: &Path) -> Option<String> {
     Some(hex::encode(&digest[..16]))
 }
 
+fn is_safe_socket_arg_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() >= 2
+        && path.len() < 108
+        && !path.split('/').any(|seg| seg == "..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+}
+
+fn resolve_remote_audio_tap_sock(dev: &ManagedDevice) -> Option<String> {
+    if let Ok(env_val) = std::env::var("UNIODECK_AUDIO_TAP_SOCK") {
+        let trimmed = env_val.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if is_safe_socket_arg_path(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+        return None;
+    }
+    dev.adapter
+        .default_audio_tap_sock()
+        .filter(|p| is_safe_socket_arg_path(p))
+        .map(str::to_owned)
+}
+
+#[derive(Default)]
+struct Deployment {
+    main_installed: bool,
+    extension_installed: bool,
+    active: bool,
+}
+impl Deployment {
+    fn confirmed(&self) -> bool {
+        self.main_installed && self.extension_installed && self.active
+    }
+    fn matches(probe: &str, desired: &str) -> bool {
+        let mut fields = probe.lines().map(str::trim);
+        fields.next() == Some("AGENT_UP")
+            && fields.next() == Some(desired)
+            && fields.next().is_none()
+    }
+}
+
 async fn ensure_remote_agent_running(
     hdc_bin: &str,
     dev: &ManagedDevice,
@@ -802,12 +988,18 @@ async fn ensure_remote_agent_running(
 ) -> Result<(), String> {
     let serial = dev.identity.serial.as_str();
     let local_ext = discover_uitest_ext_so(Some(local_bin));
-    let agent_tag = short_file_blake2_hex(local_bin).unwrap_or_else(|| "unknown".to_owned());
-    let ext_tag = local_ext
-        .as_deref()
-        .and_then(short_file_blake2_hex)
-        .unwrap_or_else(|| "none".to_owned());
-    let expected_ver = format!("VER={agent_tag}:{ext_tag}");
+    let agent_tag = short_file_blake2_hex(local_bin).ok_or("agent fingerprint unavailable")?;
+    let ext_tag = match local_ext.as_deref() {
+        None => "none".to_owned(),
+        Some(path) => short_file_blake2_hex(path).ok_or("extension fingerprint unavailable")?,
+    };
+    let mut installed = Deployment {
+        extension_installed: local_ext.is_none(),
+        ..Default::default()
+    };
+    let audio_tap_sock = resolve_remote_audio_tap_sock(dev);
+    let audio_tag = audio_tap_sock.as_deref().unwrap_or("auto");
+    let expected_ver = format!("VER=2:{agent_tag}:{ext_tag}:{audio_tag}");
     let remote_ver_file = format!("{REMOTE_AGENT_DIR}/agent.ver");
 
     // Check if matching-version uniodeck-agent is already listening on @uniodeck_agent.
@@ -823,7 +1015,9 @@ async fn ensure_remote_agent_running(
         .await
         .map_err(|e| format!("probe remote agent: {e}"))?;
     let is_up = probe.stdout.contains("AGENT_UP");
-    let version_matches = probe.stdout.contains(&expected_ver);
+    let version_matches = !probe.timed_out
+        && probe.exit_code == 0
+        && Deployment::matches(&probe.stdout, &expected_ver);
     if is_up && version_matches {
         return Ok(());
     }
@@ -845,14 +1039,12 @@ async fn ensure_remote_agent_running(
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-    // Create remote directory & push binary.
-    let _ = dev
-        .shell_executor
-        .execute(
-            &format!("mkdir -p {REMOTE_AGENT_DIR} && chmod 700 {REMOTE_AGENT_DIR}"),
-            Duration::from_secs(4),
-        )
-        .await;
+    // Invalidate any previous receipt and remove stale optional code before replacing the binary.
+    let prepared = dev.shell_executor.execute(&format!(
+        "mkdir -p {REMOTE_AGENT_DIR} && chmod 700 {REMOTE_AGENT_DIR} && rm -f {remote_ver_file} {REMOTE_UITEST_EXT_SO} && ! grep -q '@uniodeck_agent' /proc/net/unix"),Duration::from_secs(4)).await.map_err(|e|e.to_string())?;
+    if prepared.timed_out || prepared.exit_code != 0 {
+        return Err("agent preparation failed".into());
+    }
 
     let local_str = local_bin
         .to_str()
@@ -872,6 +1064,7 @@ async fn ensure_remote_agent_running(
         ));
     }
 
+    installed.main_installed = true;
     // Deploy optional sibling `libuniodeck_uitest_ext.so` for 60 FPS hardware H.264 capture.
     if let Some(ext_so) = local_ext.as_deref()
         && let Some(ext_str) = ext_so.to_str()
@@ -884,18 +1077,9 @@ async fn ensure_remote_agent_running(
         .await
         {
             Ok(out) if !out.timed_out && out.exit_code == 0 => {
-                let _ = dev
-                    .shell_executor
-                    .execute(
-                        &format!("chmod 0755 {REMOTE_UITEST_EXT_SO}"),
-                        Duration::from_secs(4),
-                    )
-                    .await;
-                tracing::info!(
-                    device_id = %dev.identity.device_id,
-                    path = %ext_so.display(),
-                    "deployed optional libuniodeck_uitest_ext.so alongside uniodeck-agent"
-                );
+                installed.extension_installed = dev.shell_executor.execute(
+                    &format!("chmod 0755 {REMOTE_UITEST_EXT_SO} && test -s {REMOTE_UITEST_EXT_SO} && test -x {REMOTE_UITEST_EXT_SO}"),
+                    Duration::from_secs(4)).await.is_ok_and(|out|!out.timed_out && out.exit_code==0);
             }
             Ok(out) => {
                 tracing::warn!(
@@ -915,14 +1099,18 @@ async fn ensure_remote_agent_running(
         }
     }
 
-    // Stamp deployed version fingerprint so future upgrades auto-restart stale agents.
-    let _ = dev
-        .shell_executor
-        .execute(
-            &format!("printf '%s\\n' '{expected_ver}' > {remote_ver_file}"),
-            Duration::from_secs(4),
-        )
-        .await;
+    if !installed.extension_installed {
+        let clean = dev
+            .shell_executor
+            .execute(
+                &format!("rm -f {REMOTE_UITEST_EXT_SO}"),
+                Duration::from_secs(4),
+            )
+            .await;
+        if !clean.is_ok_and(|out| !out.timed_out && out.exit_code == 0) {
+            return Err("extension cleanup failed".into());
+        }
+    }
 
     // Detect wlan0 IPv4 for Noise_IK Wi-Fi listener (optional if Wi-Fi is off).
     let ip_res = dev
@@ -935,17 +1123,21 @@ async fn ensure_remote_agent_running(
         .ok();
     let wlan_ip = ip_res.and_then(|r| parse_wlan_ipv4(&r.stdout));
 
+    let audio_arg = audio_tap_sock
+        .as_deref()
+        .map(|p| format!(" --audio-tap-sock {p}"))
+        .unwrap_or_default();
     let launch_cmd = if let Some(ip) = wlan_ip {
         format!(
             "chmod 755 {REMOTE_AGENT_BIN} && \
              {REMOTE_AGENT_BIN} --serve-uds @{REMOTE_AGENT_ABSTRACT_SOCK} \
-             --serve-wifi {ip}:0 --state-dir {REMOTE_AGENT_DIR} --live-collectors --daemon"
+             --serve-wifi {ip}:0 --state-dir {REMOTE_AGENT_DIR}{audio_arg} --live-collectors --daemon"
         )
     } else {
         format!(
             "chmod 755 {REMOTE_AGENT_BIN} && \
              {REMOTE_AGENT_BIN} --serve-uds @{REMOTE_AGENT_ABSTRACT_SOCK} \
-             --state-dir {REMOTE_AGENT_DIR} --live-collectors --daemon"
+             --state-dir {REMOTE_AGENT_DIR}{audio_arg} --live-collectors --daemon"
         )
     };
 
@@ -962,6 +1154,29 @@ async fn ensure_remote_agent_running(
         ));
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
+    installed.active = dev
+        .shell_executor
+        .execute(
+            "grep -q '@uniodeck_agent' /proc/net/unix",
+            Duration::from_secs(4),
+        )
+        .await
+        .is_ok_and(|out| !out.timed_out && out.exit_code == 0);
+    if !installed.active {
+        return Err("agent listener not confirmed".into());
+    }
+    if installed.confirmed() {
+        let receipt = dev
+            .shell_executor
+            .execute(
+                &format!("printf '%s\\n' '{expected_ver}' > {remote_ver_file}"),
+                Duration::from_secs(4),
+            )
+            .await;
+        if !receipt.is_ok_and(|out| !out.timed_out && out.exit_code == 0) {
+            tracing::warn!("agent receipt unavailable, retry on reconnect");
+        }
+    }
     Ok(())
 }
 
@@ -1001,11 +1216,49 @@ pub fn parse_wlan_ipv4(output: &str) -> Option<String> {
     None
 }
 
+fn fresh_input(epoch: u64, active: u64, queued: Instant) -> bool {
+    epoch != 0 && epoch == active && queued.elapsed() < Duration::from_millis(500)
+}
+
+// The connection retains consumed bytes across cancellations by heartbeat or outbound input.
+async fn read_record<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let need = if pending.len() < 2 {
+            2
+        } else {
+            let size = usize::from(u16::from_be_bytes([pending[0], pending[1]]));
+            if size == 0 || size > NOISE_TRANSPORT_MAX_LEN {
+                return Err("invalid record length".into());
+            }
+            2 + size
+        };
+        if pending.len() == need {
+            let record = pending[2..].to_vec();
+            pending.clear();
+            return Ok(record);
+        }
+        let cap = buf.len().min(need - pending.len());
+        let n = reader
+            .read(&mut buf[..cap])
+            .await
+            .map_err(|_| "record read failed")?;
+        if n == 0 {
+            return Err("record EOF".into());
+        }
+        pending.extend_from_slice(&buf[..n]);
+    }
+}
+
 enum ActiveLink {
     Plain(TcpStream),
     Noise {
         stream: TcpStream,
         transport: NoiseTransport,
+        pending: Vec<u8>,
     },
 }
 
@@ -1019,7 +1272,9 @@ impl ActiveLink {
                 .await
                 .map_err(|_| "USB write timeout".to_owned())?
                 .map_err(|e| format!("USB write failed: {e}")),
-            Self::Noise { stream, transport } => {
+            Self::Noise {
+                stream, transport, ..
+            } => {
                 // Chunk large payloads cleanly under Noise 65000B limit matching device-agent.
                 for chunk in raw.chunks(65_000) {
                     let ct = transport
@@ -1055,21 +1310,12 @@ impl ActiveLink {
                 dst.extend_from_slice(&tmp[..n]);
                 Ok(n)
             }
-            Self::Noise { stream, transport } => {
-                let mut len_buf = [0u8; 2];
-                stream
-                    .read_exact(&mut len_buf)
-                    .await
-                    .map_err(|e| format!("Wi-Fi Noise len read error: {e}"))?;
-                let ct_len = usize::from(u16::from_be_bytes(len_buf));
-                if ct_len == 0 || ct_len > NOISE_TRANSPORT_MAX_LEN {
-                    return Err(format!("invalid Noise wire len {ct_len}"));
-                }
-                let mut ct = vec![0u8; ct_len];
-                stream
-                    .read_exact(&mut ct)
-                    .await
-                    .map_err(|e| format!("Wi-Fi Noise body read error: {e}"))?;
+            Self::Noise {
+                stream,
+                transport,
+                pending,
+            } => {
+                let ct = read_record(stream, pending).await?;
                 let pt = transport
                     .decrypt_message(&ct)
                     .map_err(|e| format!("Wi-Fi Noise decrypt failed: {e}"))?;
@@ -1124,13 +1370,353 @@ async fn dial_wifi_noise_ik(
     let transport = initiator
         .read_msg2(&msg2)
         .map_err(|e| format!("Noise msg2 verify failed: {e}"))?;
-    Ok(ActiveLink::Noise { stream, transport })
+    Ok(ActiveLink::Noise {
+        stream,
+        transport,
+        pending: Vec::new(),
+    })
+}
+
+struct PendingControlRpc {
+    deadline: Instant,
+    reply_tx: oneshot::Sender<Result<ControlEnvelope, String>>,
 }
 
 struct PendingUiTree {
+    deadline: Instant,
     chunks: BTreeMap<u32, Vec<u8>>,
     total_chunks: u32,
+    buffered_bytes: usize,
     reply_tx: oneshot::Sender<Result<Vec<u8>, String>>,
+}
+
+#[derive(Default)]
+struct PendingRpcTables {
+    control: BTreeMap<u32, PendingControlRpc>,
+    ui_trees: BTreeMap<u32, PendingUiTree>,
+    ui_tree_cached_bytes: usize,
+}
+
+impl PendingRpcTables {
+    fn reap_expired(&mut self, now: Instant) -> (usize, usize) {
+        let mut reaped_control = 0usize;
+        let expired_control: Vec<u32> = self
+            .control
+            .iter()
+            .filter_map(|(&id, entry)| {
+                if entry.deadline <= now || entry.reply_tx.is_closed() {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in expired_control {
+            if let Some(entry) = self.control.remove(&id) {
+                if !entry.reply_tx.is_closed() {
+                    let _ = entry.reply_tx.send(Err("control RPC timed out".to_owned()));
+                }
+                reaped_control += 1;
+            }
+        }
+
+        let mut reaped_ui = 0usize;
+        let expired_ui: Vec<u32> = self
+            .ui_trees
+            .iter()
+            .filter_map(|(&id, entry)| {
+                if entry.deadline <= now || entry.reply_tx.is_closed() {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in expired_ui {
+            if let Some(entry) = self.ui_trees.remove(&id) {
+                self.ui_tree_cached_bytes = self
+                    .ui_tree_cached_bytes
+                    .saturating_sub(entry.buffered_bytes);
+                if !entry.reply_tx.is_closed() {
+                    let _ = entry.reply_tx.send(Err("ui_tree RPC timed out".to_owned()));
+                }
+                reaped_ui += 1;
+            }
+        }
+
+        (reaped_control, reaped_ui)
+    }
+
+    fn insert_control(
+        &mut self,
+        request_id: u32,
+        deadline: Instant,
+        reply_tx: oneshot::Sender<Result<ControlEnvelope, String>>,
+        now: Instant,
+    ) -> bool {
+        self.reap_expired(now);
+        if reply_tx.is_closed() {
+            return false;
+        }
+        if now >= deadline {
+            let _ = reply_tx.send(Err("control RPC timed out".to_owned()));
+            return false;
+        }
+        if self.control.len() >= MAX_PENDING_CONTROL_RPCS {
+            let _ = reply_tx.send(Err("pending control RPC limit reached".to_owned()));
+            return false;
+        }
+        if let Some(prev) = self
+            .control
+            .insert(request_id, PendingControlRpc { deadline, reply_tx })
+        {
+            let _ = prev
+                .reply_tx
+                .send(Err("duplicate control RPC request_id".to_owned()));
+        }
+        true
+    }
+
+    fn insert_ui_tree(
+        &mut self,
+        request_id: u32,
+        deadline: Instant,
+        reply_tx: oneshot::Sender<Result<Vec<u8>, String>>,
+        now: Instant,
+    ) -> bool {
+        self.reap_expired(now);
+        if reply_tx.is_closed() {
+            return false;
+        }
+        if now >= deadline {
+            let _ = reply_tx.send(Err("ui_tree RPC timed out".to_owned()));
+            return false;
+        }
+        if self.ui_trees.len() >= MAX_PENDING_UI_TREES {
+            let _ = reply_tx.send(Err("pending ui_tree RPC limit reached".to_owned()));
+            return false;
+        }
+        if let Some(prev) = self.ui_trees.insert(
+            request_id,
+            PendingUiTree {
+                deadline,
+                chunks: BTreeMap::new(),
+                total_chunks: 1,
+                buffered_bytes: 0,
+                reply_tx,
+            },
+        ) {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(prev.buffered_bytes);
+            let _ = prev
+                .reply_tx
+                .send(Err("duplicate ui_tree RPC request_id".to_owned()));
+        }
+        true
+    }
+
+    fn complete_control(
+        &mut self,
+        env: ControlEnvelope,
+        now: Instant,
+    ) -> Result<(), ControlEnvelope> {
+        if let Some(entry) = self.control.remove(&env.request_id) {
+            if now >= entry.deadline || entry.reply_tx.is_closed() {
+                if !entry.reply_tx.is_closed() {
+                    let _ = entry.reply_tx.send(Err("control RPC timed out".to_owned()));
+                }
+                self.reap_expired(now);
+                return Ok(());
+            }
+            let _ = entry.reply_tx.send(Ok(env));
+            self.reap_expired(now);
+            Ok(())
+        } else {
+            self.reap_expired(now);
+            Err(env)
+        }
+    }
+
+    fn ingest_ui_tree_chunk(&mut self, request_id: u32, chunk: UiTreeChunk, now: Instant) {
+        self.reap_expired(now);
+        let Some(mut entry) = self.ui_trees.remove(&request_id) else {
+            return;
+        };
+        if now >= entry.deadline || entry.reply_tx.is_closed() {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(entry.buffered_bytes);
+            if !entry.reply_tx.is_closed() {
+                let _ = entry.reply_tx.send(Err("ui_tree RPC timed out".to_owned()));
+            }
+            return;
+        }
+        let total = chunk.total_chunks;
+        if total == 0 || total > MAX_UI_TREE_CHUNKS || chunk.chunk_index >= total {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(entry.buffered_bytes);
+            let _ = entry
+                .reply_tx
+                .send(Err("invalid ui_tree chunk index or total_chunks".to_owned()));
+            return;
+        }
+        if !entry.chunks.is_empty() && entry.total_chunks != total {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(entry.buffered_bytes);
+            let _ = entry
+                .reply_tx
+                .send(Err("inconsistent ui_tree total_chunks".to_owned()));
+            return;
+        }
+        entry.total_chunks = total;
+        let replaced_len = entry.chunks.get(&chunk.chunk_index).map_or(0, Vec::len);
+        let incoming_len = chunk.json_chunk.len();
+        let next_tree_bytes = entry
+            .buffered_bytes
+            .saturating_sub(replaced_len)
+            .saturating_add(incoming_len);
+        let next_total_bytes = self
+            .ui_tree_cached_bytes
+            .saturating_sub(replaced_len)
+            .saturating_add(incoming_len);
+        if next_tree_bytes > MAX_UI_TREE_BYTES || next_total_bytes > MAX_TOTAL_UI_TREE_CACHE_BYTES {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(entry.buffered_bytes);
+            let _ = entry.reply_tx.send(Err(
+                "ui_tree response exceeded 2 MiB bounded cache limit".to_owned()
+            ));
+            return;
+        }
+        entry.buffered_bytes = next_tree_bytes;
+        self.ui_tree_cached_bytes = next_total_bytes;
+        entry.chunks.insert(chunk.chunk_index, chunk.json_chunk);
+
+        if entry.chunks.len() as u32 >= entry.total_chunks {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(entry.buffered_bytes);
+            let mut merged = Vec::with_capacity(entry.buffered_bytes);
+            for idx in 0..entry.total_chunks {
+                if let Some(part) = entry.chunks.get(&idx) {
+                    merged.extend_from_slice(part);
+                } else {
+                    let _ = entry
+                        .reply_tx
+                        .send(Err("incomplete ui_tree chunk sequence".to_owned()));
+                    return;
+                }
+            }
+            let _ = entry.reply_tx.send(Ok(merged));
+        } else {
+            self.ui_trees.insert(request_id, entry);
+        }
+    }
+
+    fn fail_ui_tree(&mut self, request_id: u32, message: String, now: Instant) {
+        self.reap_expired(now);
+        if let Some(entry) = self.ui_trees.remove(&request_id) {
+            self.ui_tree_cached_bytes = self
+                .ui_tree_cached_bytes
+                .saturating_sub(entry.buffered_bytes);
+            if !entry.reply_tx.is_closed() {
+                if now >= entry.deadline {
+                    let _ = entry.reply_tx.send(Err("ui_tree RPC timed out".to_owned()));
+                } else {
+                    let _ = entry.reply_tx.send(Err(message));
+                }
+            }
+        }
+    }
+
+    fn fail_all(&mut self, reason: &str) {
+        for (_, entry) in std::mem::take(&mut self.control) {
+            let _ = entry.reply_tx.send(Err(reason.to_owned()));
+        }
+        for (_, entry) in std::mem::take(&mut self.ui_trees) {
+            let _ = entry.reply_tx.send(Err(reason.to_owned()));
+        }
+        self.ui_tree_cached_bytes = 0;
+    }
+}
+
+async fn dispatch_control_rpc(
+    pending: &mut PendingRpcTables,
+    link: &mut ActiveLink,
+    request_id: u32,
+    deadline: Instant,
+    envelope: ControlEnvelope,
+    reply_tx: oneshot::Sender<Result<ControlEnvelope, String>>,
+    now: Instant,
+) -> Result<bool, String> {
+    if !pending.insert_control(request_id, deadline, reply_tx, now) {
+        return Ok(false);
+    }
+    let Ok(frame) = envelope.to_mux_frame(now_epoch_ms().saturating_mul(1000)) else {
+        if let Some(entry) = pending.control.remove(&request_id) {
+            let _ = entry
+                .reply_tx
+                .send(Err("failed to encode control RPC frame".to_owned()));
+        }
+        return Ok(false);
+    };
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    match tokio::time::timeout_at(tokio_deadline, link.send_mux_frame(&frame)).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(err)) => {
+            if let Some(entry) = pending.control.remove(&request_id) {
+                let _ = entry.reply_tx.send(Err(err.clone()));
+            }
+            Err(err)
+        }
+        Err(_) => {
+            if let Some(entry) = pending.control.remove(&request_id) {
+                let _ = entry.reply_tx.send(Err("control RPC timed out".to_owned()));
+            }
+            Err("control RPC send timed out".to_owned())
+        }
+    }
+}
+
+async fn dispatch_ui_tree_rpc(
+    pending: &mut PendingRpcTables,
+    link: &mut ActiveLink,
+    request_id: u32,
+    deadline: Instant,
+    envelope: ControlEnvelope,
+    reply_tx: oneshot::Sender<Result<Vec<u8>, String>>,
+    now: Instant,
+) -> Result<bool, String> {
+    if !pending.insert_ui_tree(request_id, deadline, reply_tx, now) {
+        return Ok(false);
+    }
+    let Ok(frame) = envelope.to_mux_frame(now_epoch_ms().saturating_mul(1000)) else {
+        pending.fail_ui_tree(
+            request_id,
+            "failed to encode ui_tree RPC frame".to_owned(),
+            now,
+        );
+        return Ok(false);
+    };
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    match tokio::time::timeout_at(tokio_deadline, link.send_mux_frame(&frame)).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(err)) => {
+            pending.fail_ui_tree(request_id, err.clone(), Instant::now());
+            Err(err)
+        }
+        Err(_) => {
+            pending.fail_ui_tree(
+                request_id,
+                "ui_tree RPC timed out".to_owned(),
+                Instant::now(),
+            );
+            Err("ui_tree RPC send timed out".to_owned())
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1191,7 +1777,11 @@ async fn run_connected_session(
         }
     }
 
+    dev.advance_stream_epoch();
+    handle.connection_epoch.fetch_add(1, Ordering::AcqRel);
+    handle.input_epoch.store(conn_epoch, Ordering::Release);
     handle.connected.store(true, Ordering::Release);
+    dev.stream_hub.notify_state_changed();
     *handle.link_kind.lock() = kind;
     let has_paired_wifi = tofu.get_peer(&dev.identity.serial).is_some();
     dev.set_active_transport(
@@ -1199,13 +1789,16 @@ async fn run_connected_session(
         kind == AgentLinkKind::WifiNoiseIk || has_paired_wifi,
     );
     let summary = manager.summarize_device(dev);
+    let stream_stats = dev.stream_stats_snapshot();
     dev.broadcast_json(&serde_json::json!({
         "type": "device_status",
         "device": summary,
+        "stream_stats": stream_stats,
     }));
 
     // Immediately sync stream control state if viewers are already watching!
-    let (v_pri, v_sec, v_aud) = dev.viewer_stream_requirements();
+    let (v_pri, v_sec, want_aud) = dev.viewer_stream_requirements();
+    let v_aud = want_aud && dev.live_capabilities.read().audio_loopback;
     let allow_preview = dev.stream_hub.allow_human_lockscreen_preview();
     let target_fps = dev.target_stream_fps();
     if v_pri || v_sec || v_aud {
@@ -1230,9 +1823,7 @@ async fn run_connected_session(
     let mut last_pong = Instant::now();
     let mut hb_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut pending_rpcs: BTreeMap<u32, oneshot::Sender<Result<ControlEnvelope, String>>> =
-        BTreeMap::new();
-    let mut pending_ui_trees: BTreeMap<u32, PendingUiTree> = BTreeMap::new();
+    let mut pending = PendingRpcTables::default();
     let mut graceful_shutdown = false;
 
     loop {
@@ -1268,6 +1859,7 @@ async fn run_connected_session(
                 }
             }
             _ = hb_tick.tick() => {
+                pending.reap_expired(Instant::now());
                 if last_pong.elapsed() > DEAD_LINK_TIMEOUT {
                     tracing::warn!(
                         device_id = %dev.identity.device_id,
@@ -1284,6 +1876,16 @@ async fn run_connected_session(
                     },
                 );
                 ping_seq = ping_seq.saturating_add(1);
+                if ping_seq.is_multiple_of(4) && dev.stream_hub.active_viewers() > 0 {
+                    let stream_stats = dev.stream_stats_snapshot();
+                    if stream_stats.inbound_frames_total > 0 || stream_stats.audio_inbound_frames_total > 0 {
+                        dev.broadcast_json(&serde_json::json!({
+                            "type": "stream_stats",
+                            "device_id": dev.identity.device_id,
+                            "stream_stats": stream_stats,
+                        }));
+                    }
+                }
                 if let Ok(pf) = ping.to_mux_frame(now_epoch_ms().saturating_mul(1000))
                     && link.send_mux_frame(&pf).await.is_err()
                 {
@@ -1292,6 +1894,9 @@ async fn run_connected_session(
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
+                    AgentOutboundCmd::Input { epoch, queued, frame } => {
+                        if fresh_input(epoch, conn_epoch, queued) && link.send_mux_frame(&frame).await.is_err() {break;}
+                    }
                     AgentOutboundCmd::MuxFrame(frame) => {
                         if link.send_mux_frame(&frame).await.is_err() {
                             break;
@@ -1312,24 +1917,34 @@ async fn run_connected_session(
                         warmup_remaining = 6;
                         warmup_tick.reset();
                     }
-                    AgentOutboundCmd::ControlRpc { request_id, envelope, reply_tx } => {
-                        pending_rpcs.insert(request_id, reply_tx);
-                        if let Ok(frame) =
-                            envelope.to_mux_frame(now_epoch_ms().saturating_mul(1000))
-                            && link.send_mux_frame(&frame).await.is_err()
+                    AgentOutboundCmd::ControlRpc { request_id, deadline, envelope, reply_tx } => {
+                        if dispatch_control_rpc(
+                            &mut pending,
+                            link,
+                            request_id,
+                            deadline,
+                            envelope,
+                            reply_tx,
+                            Instant::now(),
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
                     }
-                    AgentOutboundCmd::UiTreeRpc { request_id, envelope, reply_tx } => {
-                        pending_ui_trees.insert(request_id, PendingUiTree {
-                            chunks: BTreeMap::new(),
-                            total_chunks: 1,
+                    AgentOutboundCmd::UiTreeRpc { request_id, deadline, envelope, reply_tx } => {
+                        if dispatch_ui_tree_rpc(
+                            &mut pending,
+                            link,
+                            request_id,
+                            deadline,
+                            envelope,
                             reply_tx,
-                        });
-                        if let Ok(frame) =
-                            envelope.to_mux_frame(now_epoch_ms().saturating_mul(1000))
-                            && link.send_mux_frame(&frame).await.is_err()
+                            Instant::now(),
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -1366,8 +1981,7 @@ async fn run_connected_session(
                         handle,
                         tofu,
                         frame,
-                        &mut pending_rpcs,
-                        &mut pending_ui_trees,
+                        &mut pending,
                     );
                 }
             }
@@ -1375,15 +1989,12 @@ async fn run_connected_session(
     }
 
     // Fail any in-flight RPCs honestly on disconnect.
-    for (_, tx) in pending_rpcs {
-        let _ = tx.send(Err("agent link disconnected".to_owned()));
-    }
-    for (_, pending) in pending_ui_trees {
-        let _ = pending
-            .reply_tx
-            .send(Err("agent link disconnected".to_owned()));
-    }
+    pending.fail_all("agent link disconnected");
+    handle.input_epoch.store(0, Ordering::Release);
     handle.connected.store(false, Ordering::Release);
+    while cmd_rx.try_recv().is_ok() {}
+    dev.advance_stream_epoch();
+    dev.stream_hub.notify_state_changed();
     handle.h264_stream_active.store(false, Ordering::Release);
     *handle.link_kind.lock() = AgentLinkKind::Disconnected;
     dev.set_h264_stream_active(false);
@@ -1393,9 +2004,11 @@ async fn run_connected_session(
     dev.reset_live_capabilities_on_disconnect();
     dev.set_active_transport("hdc_shell", false);
     let summary = manager.summarize_device(dev);
+    let stream_stats = dev.stream_stats_snapshot();
     dev.broadcast_json(&serde_json::json!({
         "type": "device_status",
         "device": summary,
+        "stream_stats": stream_stats,
     }));
     graceful_shutdown
 }
@@ -1454,18 +2067,18 @@ fn handle_inbound_agent_frame(
     handle: &Arc<AgentSessionHandle>,
     tofu: &Arc<HostTofuStore>,
     frame: MuxFrame,
-    pending_rpcs: &mut BTreeMap<u32, oneshot::Sender<Result<ControlEnvelope, String>>>,
-    pending_ui_trees: &mut BTreeMap<u32, PendingUiTree>,
+    pending: &mut PendingRpcTables,
 ) {
     match frame.header.channel {
         ChannelId::Control => {
             let Ok(env) = ControlEnvelope::decode_bounded(&frame.payload) else {
                 return;
             };
-            if let Some(reply_tx) = pending_rpcs.remove(&env.request_id) {
-                let _ = reply_tx.send(Ok(env));
-                return;
-            }
+            let now = Instant::now();
+            let env = match pending.complete_control(env, now) {
+                Ok(()) => return,
+                Err(env) => env,
+            };
             match env.payload {
                 Some(control_envelope::Payload::Pong(_)) => {}
                 Some(control_envelope::Payload::PairUsbTofu(pair)) => {
@@ -1479,9 +2092,11 @@ fn handle_inbound_agent_frame(
                         if wifi_ready {
                             dev.set_wifi_standby_ready(true);
                             let summary = manager.summarize_device(dev);
+                            let stream_stats = dev.stream_stats_snapshot();
                             dev.broadcast_json(&serde_json::json!({
                                 "type": "device_status",
                                 "device": summary,
+                                "stream_stats": stream_stats,
                             }));
                         }
                     }
@@ -1515,26 +2130,10 @@ fn handle_inbound_agent_frame(
                         .record_privacy_state(ps.blanked);
                 }
                 Some(control_envelope::Payload::UiTreeChunk(chunk)) => {
-                    if let Some(mut entry) = pending_ui_trees.remove(&env.request_id) {
-                        entry.total_chunks = chunk.total_chunks.max(1);
-                        entry.chunks.insert(chunk.chunk_index, chunk.json_chunk);
-                        if entry.chunks.len() as u32 >= entry.total_chunks {
-                            let mut merged = Vec::new();
-                            for idx in 0..entry.total_chunks {
-                                if let Some(part) = entry.chunks.get(&idx) {
-                                    merged.extend_from_slice(part);
-                                }
-                            }
-                            let _ = entry.reply_tx.send(Ok(merged));
-                        } else {
-                            pending_ui_trees.insert(env.request_id, entry);
-                        }
-                    }
+                    pending.ingest_ui_tree_chunk(env.request_id, chunk, Instant::now());
                 }
                 Some(control_envelope::Payload::ErrorReport(err)) => {
-                    if let Some(entry) = pending_ui_trees.remove(&env.request_id) {
-                        let _ = entry.reply_tx.send(Err(err.message));
-                    }
+                    pending.fail_ui_tree(env.request_id, err.message, Instant::now());
                 }
                 _ => {}
             }
@@ -1572,9 +2171,7 @@ fn handle_inbound_agent_frame(
             ingest_live_video_frame(dev, display_id, frame, is_still_image);
         }
         ChannelId::Audio => {
-            if let Ok(encoded) = frame.encode() {
-                dev.broadcast_mux_frame(Bytes::from(encoded));
-            }
+            dev.ingest_inbound_audio_frame(frame);
         }
         ChannelId::Telemetry => {
             if let Ok(snap) = TelemetrySnapshot::decode(&frame.payload) {
@@ -1586,16 +2183,12 @@ fn handle_inbound_agent_frame(
         }
         ChannelId::Logs => {
             if let Ok(entry) = LogEntry::decode(&frame.payload) {
-                let _ = dev.push_device_log(
+                dev.ingest_log(
                     frame.header.pts_us,
-                    entry.wall_ts_ms,
-                    entry.source,
-                    entry.level,
-                    entry.line,
+                    entry,
+                    "device_mono",
+                    frame.encode().ok().map(Bytes::from),
                 );
-                if let Ok(encoded) = frame.encode() {
-                    dev.broadcast_mux_frame(Bytes::from(encoded));
-                }
             }
         }
         ChannelId::Input => {}
@@ -1615,18 +2208,7 @@ fn handle_capabilities_update(
         caps.tier == uniodeck_proto::DeviceTier::TierDevNative1 as i32,
         Ordering::Release,
     );
-    let prev_max_fps = dev.live_capabilities.read().max_fps;
-    let dto = CapabilityManifestDto::from(&caps);
-    let new_max_fps = dto.max_fps;
-    dev.update_live_capabilities(dto);
-    if new_max_fps != prev_max_fps && dev.stream_hub.active_viewers() > 0 {
-        dev.sync_agent_stream_control();
-    }
-    let summary = manager.summarize_device(dev);
-    dev.broadcast_json(&serde_json::json!({
-        "type": "device_status",
-        "device": summary,
-    }));
+    manager.apply_agent_capabilities_manifest(dev, caps);
 }
 
 #[cfg(test)]
@@ -1709,4 +2291,501 @@ mod tests {
         let found = discover_uitest_ext_so(Some(&agent_bin));
         assert_eq!(found.as_deref(), Some(ext_so.as_path()));
     }
+}
+
+#[cfg(test)]
+mod deployment_tests {
+    use super::Deployment;
+    #[test]
+    fn incomplete_installations_retry_until_confirmed() {
+        let desired = "VER=2:main:ext:auto";
+        for (sent, timed_out, chmod, started) in [
+            (false, false, true, true),
+            (true, true, true, true),
+            (true, false, false, true),
+            (true, false, true, false),
+        ] {
+            let mut receipt = "AGENT_UP\nVER=2:main:ext:auto-old".to_owned();
+            let mut attempts = 0;
+            for retry in [false, true, true] {
+                if Deployment::matches(&receipt, desired) {
+                    continue;
+                }
+                attempts += 1;
+                let deployed = Deployment {
+                    main_installed: true,
+                    extension_installed: retry || (sent && !timed_out && chmod),
+                    active: retry || started,
+                };
+                receipt = if deployed.confirmed() {
+                    format!("AGENT_UP\n{desired}")
+                } else {
+                    "AGENT_UP\nVER_NONE".into()
+                };
+                assert_eq!(Deployment::matches(&receipt, desired), retry);
+            }
+            assert_eq!(attempts, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_record_survives_selection_and_inputs_expire() {
+    let (mut tx, mut rx) = tokio::io::duplex(32);
+    let mut pending = Vec::new();
+    for part in [&[0u8][..], &[3, 7][..]] {
+        tx.write_all(part).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                read_record(&mut rx, &mut pending)
+            )
+            .await
+            .is_err()
+        );
+    }
+    tx.write_all(&[8, 9, 0, 1, 10]).await.unwrap();
+    assert_eq!(read_record(&mut rx, &mut pending).await.unwrap(), [7, 8, 9]);
+    assert_eq!(read_record(&mut rx, &mut pending).await.unwrap(), [10]);
+    assert!(fresh_input(1, 1, Instant::now()));
+    assert!(!fresh_input(1, 2, Instant::now()));
+    assert!(!fresh_input(2, 2, Instant::now() - Duration::from_secs(1)));
+}
+
+#[tokio::test]
+async fn wifi_noise_fragmented_records_survive_concurrent_select_cancellation() {
+    use uniodeck_proto::{NoiseResponder, SessionCommitTracker, TofuAllowlist};
+
+    let host_secret = StaticSecret::from([0x11u8; 32]);
+    let host_pub = PublicKey::from(&host_secret).to_bytes();
+    let dev_secret = StaticSecret::from([0x22u8; 32]);
+    let dev_pub = PublicKey::from(&dev_secret).to_bytes();
+
+    let mut initiator = NoiseInitiator::new(host_secret.as_bytes(), &dev_pub).unwrap();
+    let hs = HandshakePayload::new(7, "sess_cancel_safety").unwrap();
+    let msg1_framed = initiator.write_msg1_framed(&hs).unwrap();
+    let allowlist = TofuAllowlist::from_pubkeys([host_pub]).unwrap();
+    let mut responder = NoiseResponder::new(dev_secret.as_bytes()).unwrap();
+    let _verified = responder
+        .read_msg1_framed(&msg1_framed, &allowlist)
+        .unwrap();
+    let (msg2, pending_resp) = responder.write_msg2().unwrap();
+    let mut init_rx = initiator.read_msg2(&msg2).unwrap();
+    let first_ct = init_rx.encrypt_message(b"commit").unwrap();
+    let mut tracker = SessionCommitTracker::new();
+    let (_pt0, mut resp_tx) = pending_resp
+        .decrypt_first_and_commit(&first_ct, &mut tracker, None, None)
+        .unwrap();
+
+    let (mut writer, mut reader) = tokio::io::duplex(256);
+    let expected_messages: Vec<Vec<u8>> = (0..12)
+        .map(|i| vec![(i as u8).wrapping_mul(17).wrapping_add(3); 300 + i * 37])
+        .collect();
+    let to_send: Vec<Vec<u8>> = expected_messages
+        .iter()
+        .map(|pt| {
+            let ct = resp_tx.encrypt_message(pt).unwrap();
+            let mut framed = Vec::with_capacity(2 + ct.len());
+            framed.extend_from_slice(&u16::try_from(ct.len()).unwrap().to_be_bytes());
+            framed.extend_from_slice(&ct);
+            framed
+        })
+        .collect();
+
+    let producer = tokio::spawn(async move {
+        for framed in to_send {
+            for piece in framed.chunks(5) {
+                writer.write_all(piece).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+
+    let mut pending = Vec::new();
+    let mut decoded = Vec::new();
+    let mut cancel_ticks = tokio::time::interval(Duration::from_millis(2));
+    let mut cancellations = 0usize;
+    while decoded.len() < expected_messages.len() {
+        tokio::select! {
+            _ = cancel_ticks.tick() => {
+                cancellations += 1;
+            }
+            rec = read_record(&mut reader, &mut pending) => {
+                let ct = rec.expect("fragmented Noise record must survive cancellation");
+                let pt = init_rx.decrypt_message(&ct).expect("Noise decrypt must stay aligned");
+                decoded.push(pt);
+            }
+        }
+    }
+    producer.await.unwrap();
+    assert!(
+        cancellations > 0,
+        "expected select! cancellations during fragmented reads"
+    );
+    assert_eq!(decoded, expected_messages);
+}
+
+#[test]
+fn pending_rpc_tables_reap_expired_entries_and_enforce_2mib_ui_tree_cache_cap() {
+    let mut tables = PendingRpcTables::default();
+    let t0 = Instant::now();
+
+    // 1. Control RPC expires and is reaped on deadline.
+    let (ctrl_tx, mut ctrl_rx) = oneshot::channel();
+    assert!(tables.insert_control(10, t0 + Duration::from_secs(5), ctrl_tx, t0));
+    assert_eq!(tables.control.len(), 1);
+    let (rc, ru) = tables.reap_expired(t0 + Duration::from_secs(6));
+    assert_eq!((rc, ru), (1, 0));
+    assert!(tables.control.is_empty());
+    assert!(ctrl_rx.try_recv().unwrap().is_err());
+
+    // 2. Partial UI tree chunks are reaped on timeout and cached bytes drop back to zero.
+    let (ui_tx, mut ui_rx) = oneshot::channel();
+    assert!(tables.insert_ui_tree(20, t0 + Duration::from_secs(10), ui_tx, t0));
+    tables.ingest_ui_tree_chunk(
+        20,
+        UiTreeChunk {
+            chunk_index: 0,
+            total_chunks: 4,
+            json_chunk: vec![b'a'; 512 * 1024],
+            is_request: false,
+        },
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(tables.ui_tree_cached_bytes, 512 * 1024);
+    let (rc2, ru2) = tables.reap_expired(t0 + Duration::from_secs(11));
+    assert_eq!((rc2, ru2), (0, 1));
+    assert_eq!(tables.ui_tree_cached_bytes, 0);
+    assert!(tables.ui_trees.is_empty());
+    assert!(ui_rx.try_recv().unwrap().is_err());
+
+    // 3. Combined in-flight UI tree cache strictly enforces the 2 MiB global cap and frees memory on rejection.
+    let (u1_tx, _u1_rx) = oneshot::channel();
+    let (u2_tx, mut u2_rx) = oneshot::channel();
+    assert!(tables.insert_ui_tree(30, t0 + Duration::from_secs(30), u1_tx, t0));
+    assert!(tables.insert_ui_tree(31, t0 + Duration::from_secs(30), u2_tx, t0));
+    tables.ingest_ui_tree_chunk(
+        30,
+        UiTreeChunk {
+            chunk_index: 0,
+            total_chunks: 2,
+            json_chunk: vec![b'x'; 1500 * 1024],
+            is_request: false,
+        },
+        t0,
+    );
+    assert_eq!(tables.ui_tree_cached_bytes, 1500 * 1024);
+    tables.ingest_ui_tree_chunk(
+        31,
+        UiTreeChunk {
+            chunk_index: 0,
+            total_chunks: 2,
+            json_chunk: vec![b'y'; 700 * 1024],
+            is_request: false,
+        },
+        t0,
+    );
+    assert!(
+        u2_rx.try_recv().unwrap().unwrap_err().contains("2 MiB"),
+        "second tree pushing cache past 2 MiB must fail closed"
+    );
+    assert_eq!(tables.ui_tree_cached_bytes, 1500 * 1024);
+    assert!(!tables.ui_trees.contains_key(&31));
+}
+
+#[tokio::test]
+async fn rpc_unified_deadline_bounds_backlogged_send_and_rejects_expired_or_cancelled_requests() {
+    // 1. Unified timeout_at(deadline, ...) bounds `.send().await` when the outbound queue is full.
+    let (handle, _rx_held) = AgentSessionHandle::new_for_test_with_channel_cap(1);
+    assert!(handle.request_idr(0), "fill single outbound queue slot");
+
+    let t0 = Instant::now();
+    let err_utf8 = handle
+        .commit_utf8_text_with_timeout("hello", true, Duration::from_millis(60))
+        .await
+        .expect_err("full outbound queue must time out under unified deadline");
+    assert!(
+        err_utf8.contains("timed out"),
+        "unexpected error: {err_utf8}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "send must not stall past unified deadline: {:?}",
+        t0.elapsed()
+    );
+
+    let err_clip = handle
+        .clipboard_sync_with_timeout(true, Some("abc"), Duration::from_millis(60))
+        .await
+        .expect_err("clipboard_sync must time out under unified deadline");
+    assert!(err_clip.contains("timed out"));
+
+    let err_ui = handle
+        .request_ui_tree_with_timeout(Duration::from_millis(60))
+        .await
+        .expect_err("request_ui_tree must time out under unified deadline");
+    assert!(err_ui.contains("timed out"));
+
+    // 2. Backlogged expired / cancelled RPCs are rejected before table insertion and NEVER sent on wire.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let accept_task = tokio::spawn(async move { listener.accept().await.expect("accept").0 });
+    let client = TcpStream::connect(addr).await.expect("connect");
+    let mut server = accept_task.await.expect("join accept");
+    let mut link = ActiveLink::Plain(client);
+    let mut pending = PendingRpcTables::default();
+    let now = Instant::now();
+
+    // Expired control RPC
+    let (exp_ctrl_tx, mut exp_ctrl_rx) = oneshot::channel();
+    let sent_exp_ctrl = dispatch_control_rpc(
+        &mut pending,
+        &mut link,
+        501,
+        now - Duration::from_millis(1),
+        ControlEnvelope::clipboard_sync(
+            501,
+            ClipboardSync {
+                is_set: false,
+                text: String::new(),
+                ok: false,
+            },
+        ),
+        exp_ctrl_tx,
+        now,
+    )
+    .await
+    .expect("dispatch expired control");
+    assert!(!sent_exp_ctrl);
+    assert!(
+        exp_ctrl_rx
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("timed out")
+    );
+
+    // Cancelled control RPC (receiver dropped)
+    let (can_ctrl_tx, can_ctrl_rx) = oneshot::channel();
+    drop(can_ctrl_rx);
+    let sent_can_ctrl = dispatch_control_rpc(
+        &mut pending,
+        &mut link,
+        502,
+        now + Duration::from_secs(5),
+        ControlEnvelope::clipboard_sync(
+            502,
+            ClipboardSync {
+                is_set: false,
+                text: String::new(),
+                ok: false,
+            },
+        ),
+        can_ctrl_tx,
+        now,
+    )
+    .await
+    .expect("dispatch cancelled control");
+    assert!(!sent_can_ctrl);
+
+    // Expired UI tree RPC
+    let (exp_ui_tx, mut exp_ui_rx) = oneshot::channel();
+    let sent_exp_ui = dispatch_ui_tree_rpc(
+        &mut pending,
+        &mut link,
+        503,
+        now,
+        ControlEnvelope::ui_tree_chunk(
+            503,
+            UiTreeChunk {
+                chunk_index: 0,
+                total_chunks: 1,
+                json_chunk: Vec::new(),
+                is_request: true,
+            },
+        ),
+        exp_ui_tx,
+        now,
+    )
+    .await
+    .expect("dispatch expired ui_tree");
+    assert!(!sent_exp_ui);
+    assert!(
+        exp_ui_rx
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("timed out")
+    );
+
+    // Cancelled UI tree RPC
+    let (can_ui_tx, can_ui_rx) = oneshot::channel();
+    drop(can_ui_rx);
+    let sent_can_ui = dispatch_ui_tree_rpc(
+        &mut pending,
+        &mut link,
+        504,
+        now + Duration::from_secs(10),
+        ControlEnvelope::ui_tree_chunk(
+            504,
+            UiTreeChunk {
+                chunk_index: 0,
+                total_chunks: 1,
+                json_chunk: Vec::new(),
+                is_request: true,
+            },
+        ),
+        can_ui_tx,
+        now,
+    )
+    .await
+    .expect("dispatch cancelled ui_tree");
+    assert!(!sent_can_ui);
+    assert!(pending.control.is_empty());
+    assert!(pending.ui_trees.is_empty());
+
+    // Valid non-expired control RPC (req_id = 505) MUST be inserted and transmitted.
+    let (ok_tx, mut ok_rx) = oneshot::channel();
+    let ok_deadline = now + Duration::from_secs(2);
+    let sent_ok = dispatch_control_rpc(
+        &mut pending,
+        &mut link,
+        505,
+        ok_deadline,
+        ControlEnvelope::clipboard_sync(
+            505,
+            ClipboardSync {
+                is_set: false,
+                text: String::new(),
+                ok: false,
+            },
+        ),
+        ok_tx,
+        now,
+    )
+    .await
+    .expect("dispatch valid control");
+    assert!(sent_ok);
+    assert_eq!(pending.control.len(), 1);
+
+    // Peer socket MUST receive ONLY request 505 (zero bytes from 501..504).
+    let mut rx_buf = BytesMut::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(1), server.read(&mut chunk))
+        .await
+        .expect("read timeout")
+        .expect("read ok");
+    rx_buf.extend_from_slice(&chunk[..n]);
+    let frame = try_pop_mux_frame(&mut rx_buf).expect("must decode exactly one mux frame");
+    let env = ControlEnvelope::decode_bounded(&frame.payload).expect("decode control");
+    assert_eq!(env.request_id, 505);
+    assert!(try_pop_mux_frame(&mut rx_buf).is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), server.read(&mut chunk))
+            .await
+            .is_err(),
+        "no additional frames may be transmitted for expired/cancelled RPCs"
+    );
+
+    // 3. Response arriving after entry deadline MUST be discarded (never delivered as Ok).
+    let late_reply = ControlEnvelope::clipboard_sync(
+        505,
+        ClipboardSync {
+            is_set: false,
+            text: "late-secret".to_owned(),
+            ok: true,
+        },
+    );
+    assert!(
+        pending
+            .complete_control(late_reply, ok_deadline + Duration::from_millis(1))
+            .is_ok()
+    );
+    assert!(pending.control.is_empty());
+    assert!(
+        ok_rx.try_recv().unwrap().unwrap_err().contains("timed out"),
+        "expired response must fail with timeout instead of returning Ok"
+    );
+
+    // 4. Late UI tree chunk arriving past entry deadline MUST also be discarded with zero leak.
+    let (ui_late_tx, mut ui_late_rx) = oneshot::channel();
+    let ui_dl = now + Duration::from_secs(1);
+    assert!(pending.insert_ui_tree(506, ui_dl, ui_late_tx, now));
+    pending.ingest_ui_tree_chunk(
+        506,
+        UiTreeChunk {
+            chunk_index: 0,
+            total_chunks: 1,
+            json_chunk: b"{\"late\":true}".to_vec(),
+            is_request: false,
+        },
+        ui_dl + Duration::from_millis(1),
+    );
+    assert!(pending.ui_trees.is_empty());
+    assert_eq!(pending.ui_tree_cached_bytes, 0);
+    assert!(
+        ui_late_rx
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("timed out"),
+        "expired ui_tree chunk must fail with timeout instead of returning Ok"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_all_agents_runs_in_parallel_under_shared_deadline() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(".build_tmp")
+        .join("test-parallel-shutdown");
+    fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("par_shut_")
+        .tempdir_in(&base)
+        .unwrap();
+    let tokens = uniodeck_core::TokenConfig::new("h".repeat(64), "a".repeat(64));
+    let mgr = DeviceManager::new_live_dev(
+        dir.path().to_path_buf(),
+        tokens,
+        Arc::new(uniodeck_adapters::StaticUnlockedLeaseProvider),
+        uniodeck_core::LeaseGateConfig::default(),
+        None,
+    )
+    .unwrap();
+
+    for i in 0..3 {
+        let dev = mgr
+            .register_device(uniodeck_adapters::DeviceIdentity {
+                device_id: format!("MOCKPAR-{i}"),
+                serial: format!("MOCKPAR-{i}"),
+                product: Some("generic-ohos".to_owned()),
+                ..uniodeck_adapters::DeviceIdentity::default()
+            })
+            .await
+            .unwrap();
+        let (done_tx, mut done_rx) = watch::channel(false);
+        let jh = tokio::spawn(async move {
+            let _ = done_rx.changed().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        let (handle, mut local_rx) = AgentSessionHandle::new_for_test_with_task(jh);
+        tokio::spawn(async move {
+            let _ = local_rx.changed().await;
+            let _ = done_tx.send(true);
+        });
+        dev.try_set_agent_session(handle).unwrap();
+    }
+
+    let started = Instant::now();
+    mgr.shutdown_all_agents_and_wait_with_timeout(Duration::from_secs(2))
+        .await;
+    let elapsed = started.elapsed();
+    // Serial 3 * 250ms = 750ms+; parallel finishes in ~250ms.
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "expected parallel shutdown (<600ms), took {elapsed:?}"
+    );
 }

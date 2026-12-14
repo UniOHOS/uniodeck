@@ -299,7 +299,7 @@ export class TakeoverBanner {
 
   setSummary(summary: HumanInterventionSummary | null): void {
     this.lastSummary = summary;
-    this.renderSummary();
+    this.render();
   }
 
   dispose(): void {
@@ -363,13 +363,27 @@ export class TakeoverBanner {
     const info = this.gateState === null
       ? { tone: 'idle', badgeText: t('takeover.waiting'), description: '', inputAllowed: false }
       : describeGateState(this.gateState, this.role, undefined, this.externalLease);
-    this.element.className = `takeover-banner tone-${info.tone}`;
+    const extState = this.externalLease?.state?.trim().toUpperCase();
+    const externalAlert =
+      extState === 'HELD_BY_OTHER' ||
+      extState === 'PARSE_ERROR' ||
+      extState === 'PARSE_ERROR_FAIL_CLOSED';
+    const isQuiet =
+      this.gateState === 'STANDALONE_IDLE' &&
+      this.role === 'control' &&
+      !externalAlert &&
+      !this.lastSummary;
+
+    this.element.className = `takeover-banner tone-${info.tone}${isQuiet ? ' is-quiet' : ''}`;
     this.element.setAttribute('aria-label', t('takeover.ariaLabel'));
     this.element.dataset['gateState'] = this.gateState ?? 'UNKNOWN';
     this.element.dataset['inputAllowed'] = String(info.inputAllowed);
+    this.element.dataset['quiet'] = String(isQuiet);
 
     this.badgeEl.textContent = info.badgeText;
-    this.descEl.textContent = info.description;
+    // Zero tutorial boilerplate during quiet direct idle control
+    this.descEl.textContent = isQuiet ? '' : info.description;
+    this.descEl.hidden = isQuiet || info.description.length === 0;
 
     this.handbackModalBackdropEl.setAttribute('aria-label', t('takeover.modal.title'));
     this.modalTitleEl.textContent = t('takeover.modal.title');

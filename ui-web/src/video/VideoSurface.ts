@@ -62,6 +62,8 @@ export interface VideoSurfaceStats {
   frameWidth: number;
   frameHeight: number;
   fps: number;
+  fpsSampled?: boolean;
+  bitrateSampled?: boolean;
   bitrateKbps: number;
   frameIntervalMs: number;
   decodeRenderMs: number;
@@ -85,6 +87,7 @@ export interface VideoSurfaceOptions {
   onStatsChange?: (stats: VideoSurfaceStats) => void;
   onFpsChange?: (fps: number) => void;
   onWakeScreen?: () => void;
+  onScreenOffChange?: (visible: boolean) => void;
 }
 
 export async function probeSupportedCodecs(): Promise<{
@@ -241,6 +244,9 @@ export class VideoSurface {
   private webCodecsHwPreferred = false;
   private preferredMimeType: string | undefined = undefined;
   private preferredWebCodecsCodec: string | undefined = undefined;
+  private disposed = false;
+  private generation = 0;
+  private pendingStillGen = 0;
   private decoder: VideoFrameDecoder | null = null;
   private pendingStillDecoder: MjpegVideoDecoder | null = null;
   private hasCanvasStillFrame = false;
@@ -253,6 +259,8 @@ export class VideoSurface {
   private lastPrivacyState: PrivacyState | null = null;
   private displayDpmsOn: boolean | null = null;
   private displayBrightness: number | null = null;
+  private screenOffVisible = false;
+  private wakeButtonDemoted = false;
   private logicalWidth: number;
   private logicalHeight: number;
   private frameWidth: number;
@@ -260,10 +268,12 @@ export class VideoSurface {
   private hasExplicitLogicalResolution = false;
   private decodedFrames = 0;
   private droppedFrames = 0;
+  private fpsSampled = false;
+  private bitrateSampled = false;
   private fps = 0;
   private bitrateKbps = 0;
   private frameIntervalMs = 0;
-  private decodeRenderMs = 0;
+  private decodeRenderMs = NaN;
   private lastRenderAtMs: number | null = null;
   private readonly inboundRateSamples: Array<{ atMs: number; bytes: number }> = [];
   private loadingStage: VideoLoadingStage = 'ready';
@@ -507,10 +517,13 @@ export class VideoSurface {
     this.hasCanvasStillFrame = false;
     this.fmp4VisualReady = false;
     this.decodedFrames = 0;
+    this.fpsSampled = this.bitrateSampled = false;
+    this.fpsWindowStart = null;
+    this.fpsWindowFrames = 0;
     this.fps = 0;
     this.bitrateKbps = 0;
     this.frameIntervalMs = 0;
-    this.decodeRenderMs = 0;
+    this.decodeRenderMs = NaN;
     this.lastRenderAtMs = null;
     this.inboundRateSamples.length = 0;
     this.syncScreenOffOverlay();
@@ -532,6 +545,16 @@ export class VideoSurface {
 
   setWakeButtonEnabled(enabled: boolean): void {
     this.screenOffWakeBtn.disabled = !enabled;
+  }
+
+  setWakeButtonDemoted(demoted: boolean): void {
+    const next = Boolean(demoted);
+    if (next === this.wakeButtonDemoted) {
+      return;
+    }
+    this.wakeButtonDemoted = next;
+    this.screenOffWakeBtn.classList.toggle('btn-accent', !next);
+    this.screenOffWakeBtn.classList.toggle('btn-secondary', next);
   }
 
   setExpectedResolution(width: number, height: number): void {
@@ -570,6 +593,8 @@ export class VideoSurface {
       frameWidth: this.frameWidth,
       frameHeight: this.frameHeight,
       fps: this.fps,
+      fpsSampled: this.fpsSampled,
+      bitrateSampled: this.bitrateSampled,
       bitrateKbps: this.bitrateKbps,
       frameIntervalMs: this.frameIntervalMs,
       decodeRenderMs: this.decodeRenderMs,
@@ -596,7 +621,9 @@ export class VideoSurface {
   }
 
   async initialize(serverHint?: NegotiatedVideoMode): Promise<NegotiatedVideoMode> {
+    const generation = ++this.generation;
     const probe = await probeSupportedCodecs();
+    if (this.disposed || generation !== this.generation) return this.activeMode;
     this.offeredCodecs = probe.codecs;
     this.webCodecsHwPreferred = probe.webCodecsHardwarePreferred;
     const selected = negotiateVideoMode(this.offeredCodecs, serverHint);
@@ -666,6 +693,8 @@ export class VideoSurface {
   }
 
   activateMode(mode: NegotiatedVideoMode): void {
+    if (this.disposed) return;
+    const modeGen = ++this.generation;
     const preserveInFlightStill =
       mode === 'fmp4-lowlatency' &&
       this.canvasStillPending &&
@@ -681,6 +710,8 @@ export class VideoSurface {
       this.decoder = null;
     }
 
+    // A completed frame alone carries no decode duration (MSE and WebCodecs).
+    this.decodeRenderMs = NaN;
     this.activeMode = mode;
     this.initializedMode = true;
     this.element.dataset['decoderMode'] = mode;
@@ -700,13 +731,16 @@ export class VideoSurface {
         },
         {
           onFrameRendered: (w: number, h: number, _ptsUs: bigint) => {
+            if (this.disposed || modeGen !== this.generation) return;
             this.hasCanvasStillFrame = true;
             this.recordRenderedFrame(w, h);
           },
           onFrameDropped: (delta: number) => {
+            if (this.disposed || modeGen !== this.generation) return;
             this.recordDroppedFrames(delta);
           },
           onError: () => {
+            if (this.disposed || modeGen !== this.generation) return;
             this.fallbackToNextDecoder();
           },
         },
@@ -732,7 +766,7 @@ export class VideoSurface {
         { mimeType: this.preferredMimeType },
         {
           onFirstVisualFrame: () => {
-            if (this.activeMode !== 'fmp4-lowlatency') {
+            if (this.disposed || modeGen !== this.generation || this.activeMode !== 'fmp4-lowlatency') {
               return;
             }
             this.fmp4VisualReady = true;
@@ -746,9 +780,11 @@ export class VideoSurface {
             }
           },
           onFrameRendered: (w: number, h: number, _ptsUs: bigint) => {
+            if (this.disposed || modeGen !== this.generation) return;
             this.recordRenderedFrame(w, h);
           },
           onError: () => {
+            if (this.disposed || modeGen !== this.generation) return;
             this.fallbackToNextDecoder();
           },
         },
@@ -764,7 +800,12 @@ export class VideoSurface {
       this.hudModeEl.textContent = t('video.modeWebGl');
       this.decoder = new WebGlYuvVideoDecoder(this.webglCanvasElement, {
         onFrameRendered: (w: number, h: number, _ptsUs: bigint) => {
-          if (this.activeMode !== 'yuv420p-webgl' || this.isPrivacyBlanked) {
+          if (
+            this.disposed ||
+            modeGen !== this.generation ||
+            this.activeMode !== 'yuv420p-webgl' ||
+            this.isPrivacyBlanked
+          ) {
             return;
           }
           if (!this.yuvVisualReady) {
@@ -775,12 +816,16 @@ export class VideoSurface {
           this.recordRenderedFrame(w, h);
         },
         onFrameTiming: (decodeMs: number) => {
-          this.recordFrameTiming(decodeMs);
+          if (!this.disposed && modeGen === this.generation && this.activeMode === 'yuv420p-webgl') {
+            this.recordFrameTiming(decodeMs);
+          }
         },
         onFrameDropped: (delta: number) => {
+          if (this.disposed || modeGen !== this.generation) return;
           this.recordDroppedFrames(delta);
         },
         onError: () => {
+          if (this.disposed || modeGen !== this.generation) return;
           this.fallbackToNextDecoder();
         },
       });
@@ -791,10 +836,13 @@ export class VideoSurface {
       this.webglCanvasElement.hidden = true;
       this.videoElement.hidden = true;
       this.hudModeEl.textContent = t('video.modeMjpeg');
+      const stillGen = this.pendingStillGen;
       let mjpegRef: MjpegVideoDecoder | null = null;
       const mjpegDecoder = new MjpegVideoDecoder(this.canvasElement, {
         onFrameRendered: (w: number, h: number, _ptsUs: bigint) => {
+          if (this.disposed) return;
           if (mjpegRef && this.pendingStillDecoder === mjpegRef) {
+            if (stillGen !== this.pendingStillGen) return;
             this.canvasStillPending = false;
             this.disposePendingStillDecoder();
             if (this.isPrivacyBlanked || this.fmp4VisualReady) {
@@ -804,7 +852,7 @@ export class VideoSurface {
             this.recordRenderedFrame(w, h);
             return;
           }
-          if (this.decoder !== mjpegRef || this.isPrivacyBlanked) {
+          if (modeGen !== this.generation || this.decoder !== mjpegRef || this.isPrivacyBlanked) {
             return;
           }
           this.hasCanvasStillFrame = true;
@@ -812,17 +860,23 @@ export class VideoSurface {
           this.recordRenderedFrame(w, h);
         },
         onFrameTiming: (decodeMs: number) => {
-          this.recordFrameTiming(decodeMs);
+          if (!this.disposed && modeGen === this.generation && this.decoder === mjpegRef) {
+            this.recordFrameTiming(decodeMs);
+          }
         },
         onFrameDropped: (delta: number) => {
+          if (this.disposed || modeGen !== this.generation || this.decoder !== mjpegRef) return;
           this.recordDroppedFrames(delta);
         },
         onError: () => {
+          if (this.disposed) return;
           if (mjpegRef && this.pendingStillDecoder === mjpegRef) {
+            if (stillGen !== this.pendingStillGen) return;
             this.canvasStillPending = false;
             this.disposePendingStillDecoder();
             return;
           }
+          if (modeGen !== this.generation || this.decoder !== mjpegRef) return;
           this.fallbackToNextDecoder();
         },
       });
@@ -881,18 +935,30 @@ export class VideoSurface {
     }
 
     if (frame.payload.byteLength > 0) {
-      const sampleAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      this.inboundRateSamples.push({ atMs: sampleAt, bytes: frame.payload.byteLength });
-      const cutoff = sampleAt - 2_000;
-      while (this.inboundRateSamples.length > 0 && this.inboundRateSamples[0]!.atMs < cutoff) {
-        this.inboundRateSamples.shift();
-      }
-      if (this.inboundRateSamples.length >= 2) {
-        const firstAt = this.inboundRateSamples[0]!.atMs;
-        const spanMs = sampleAt - firstAt;
-        if (spanMs >= 150) {
-          const totalBytes = this.inboundRateSamples.reduce((acc, s) => acc + s.bytes, 0);
-          this.bitrateKbps = Math.round((totalBytes * 8) / spanMs);
+      const isRawYuv = isYuv420pFrame(frame.payload);
+      if (isRawYuv) {
+        // Uncompressed localhost I420 frames (~6.9 MB/frame) must never pollute compressed
+        // network/USB video bitrate; clear stale client rate samples and rely on server stream_stats.
+        if (this.inboundRateSamples.length > 0 || this.bitrateKbps !== 0) {
+          this.inboundRateSamples.length = 0;
+          this.bitrateSampled = false;
+          this.bitrateKbps = 0;
+        }
+      } else {
+        const sampleAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this.inboundRateSamples.push({ atMs: sampleAt, bytes: frame.payload.byteLength });
+        const cutoff = sampleAt - 2_000;
+        while (this.inboundRateSamples.length > 0 && this.inboundRateSamples[0]!.atMs < cutoff) {
+          this.inboundRateSamples.shift();
+        }
+        if (this.inboundRateSamples.length >= 2) {
+          const firstAt = this.inboundRateSamples[0]!.atMs;
+          const spanMs = sampleAt - firstAt;
+          if (spanMs >= 150) {
+            const totalBytes = this.inboundRateSamples.reduce((acc, s) => acc + s.bytes, 0);
+            this.bitrateSampled = true;
+            this.bitrateKbps = Math.round((totalBytes * 8) / spanMs);
+          }
         }
       }
       if (sniffImageMimeType(frame.payload) !== null) {
@@ -900,7 +966,7 @@ export class VideoSurface {
           this.activateMode('mjpeg-delta');
         }
         this.canvasStillPending = true;
-      } else if (isYuv420pFrame(frame.payload)) {
+      } else if (isRawYuv) {
         if (this.activeMode !== 'yuv420p-webgl') {
           if (!this.offeredCodecs.includes('webgl-yuv420p') && !probeWebGlYuv420p()) {
             return;
@@ -976,16 +1042,33 @@ export class VideoSurface {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.unsubscribeLocale();
-    this.disposePendingStillDecoder();
+    this.resetStream();
+  }
+
+  resetStream(): void {
+    ++this.generation;
+    ++this.pendingStillGen;
+    this.paintPureBlack();
     this.decoder?.dispose();
     this.decoder = null;
-    this.hasCanvasStillFrame = false;
-    this.canvasStillPending = false;
-    this.fmp4VisualReady = false;
+    try {
+      this.videoElement.removeAttribute('src');
+    } catch {
+      // Ignore headless DOM cleanup limitations.
+    }
+    this.initializedMode = false;
+    this.activeMode = 'mjpeg-delta';
+    this.hasExplicitLogicalResolution = false;
+    this.controlPrivacyBlanked = false;
+    this.framePrivacyBlanked = false;
+    this.privacyReason = '';
+    this.lastPrivacyState = null;
     this.droppedFrames = 0;
-    this.fpsWindowStart = null;
-    this.fpsWindowFrames = 0;
+    this.resetDisplayPowerState();
+    this.syncPrivacyCurtain();
   }
 
   private recordDroppedFrames(delta: number): void {
@@ -1110,7 +1193,7 @@ export class VideoSurface {
     this.webglCanvasElement.hidden = true;
     this.decoder?.clearCanvasToBlack();
     const ctx = this.canvasElement.getContext('2d');
-    if (ctx) {
+    if (ctx && typeof ctx.fillRect === 'function') {
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, this.canvasElement.width || 1, this.canvasElement.height || 1);
     }
@@ -1169,9 +1252,14 @@ export class VideoSurface {
   private syncScreenOffOverlay(): void {
     const isScreenOff = this.displayDpmsOn === false && this.displayBrightness === 0;
     const showOverlay = isScreenOff && !this.isPrivacyBlanked;
+    const changed = showOverlay !== this.screenOffVisible;
+    this.screenOffVisible = showOverlay;
     this.screenOffOverlayElement.hidden = !showOverlay;
     this.element.dataset['screenOff'] = showOverlay ? 'true' : 'false';
     this.syncLoadingOverlay();
+    if (changed) {
+      this.options.onScreenOffChange?.(showOverlay);
+    }
   }
 
   private syncLoadingOverlay(): void {
@@ -1209,7 +1297,7 @@ export class VideoSurface {
       return;
     }
     this.decodeRenderMs =
-      this.decodeRenderMs > 0
+      Number.isFinite(this.decodeRenderMs)
         ? Math.round((this.decodeRenderMs * 0.7 + decodeRenderMs * 0.3) * 100) / 100
         : Math.round(decodeRenderMs * 100) / 100;
     this.options.onStatsChange?.(this.getStats());
@@ -1286,6 +1374,7 @@ export class VideoSurface {
       this.fpsWindowFrames += 1;
       const elapsed = now - this.fpsWindowStart;
       if (elapsed >= 500) {
+        this.fpsSampled = true;
         this.fps = Math.round(((this.fpsWindowFrames * 1000) / elapsed) * 10) / 10;
         this.fpsWindowStart = now;
         this.fpsWindowFrames = 0;

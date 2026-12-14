@@ -467,11 +467,13 @@ describe('Station 2 L3 Host Optical Loopback UI & Calibration', () => {
       setLocale('zh-CN');
       const badge = stage.element.querySelector('[data-optical-verdict]') as HTMLSpanElement;
       expect(badge.dataset['opticalVerdict']).toBe(item.verdict);
-      expect(badge.textContent).toBe(item.zh);
+      expect(badge.textContent).toContain('光学核验 ' + item.zh + ' / 单帧接收 ');
+      expect(badge.textContent).toMatch(/\d{2}:\d{2}:\d{2}$/);
       expect(stage.element.textContent).not.toContain('\u00b7');
 
       setLocale('en');
-      expect(badge.textContent).toBe(item.en);
+      expect(badge.textContent).toContain('Optical check ' + item.en + ' / frame received ');
+      expect(badge.textContent).toMatch(/\d{2}:\d{2}:\d{2}$/);
       expect(stage.element.textContent).not.toContain('\u00b7');
     }
 

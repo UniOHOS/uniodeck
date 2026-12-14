@@ -63,6 +63,7 @@ COMMON_SRCS=(
   "device-agent/src/dev_tap_ingest.c"
   "device-agent/src/privacy_blanker.c"
   "device-agent/src/log_collector.c"
+  "device-agent/src/log_stream.c"
   "device-agent/src/telemetry.c"
   "protocol/generated/control.pb.c"
   "third_party/nanopb/pb_common.c"

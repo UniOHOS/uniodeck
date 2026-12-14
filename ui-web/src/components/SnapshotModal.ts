@@ -1,3 +1,4 @@
+import { isolateDialog } from './focus';
 // Zoomable single-frame snapshot preview modal with strict objectURL cleanup,
 // privacy notice, and full reactive i18n.
 
@@ -18,6 +19,7 @@ export interface SnapshotModalOpticalComparison {
 
 export interface SnapshotModalOptions {
   onFetchOpticalComparison?: (deviceId: string) => Promise<SnapshotModalOpticalComparison>;
+  onVisibilityChange?: (open: boolean) => void;
 }
 
 type ModalDisplayState =
@@ -251,8 +253,14 @@ export class SnapshotModal {
     });
   }
 
+  private releaseFocus?: () => void;
+
   get isOpen(): boolean {
     return !this.element.hidden;
+  }
+
+  get isDownloadCtaVisible(): boolean {
+    return this.isOpen && !this.downloadBtn.hidden;
   }
 
   get activeObjectUrl(): string | null {
@@ -295,6 +303,8 @@ export class SnapshotModal {
     this.setFitMode();
     this.syncDynamicText();
     this.element.hidden = false;
+    this.options.onVisibilityChange?.(true);
+    this.releaseFocus ??= isolateDialog(this.element, this.closeBtn);
   }
 
   showPrivacyNotice(message?: string): void {
@@ -316,14 +326,22 @@ export class SnapshotModal {
     this.privacyNoticeEl.hidden = false;
     this.syncDynamicText();
     this.element.hidden = false;
+    this.options.onVisibilityChange?.(true);
+    this.releaseFocus ??= isolateDialog(this.element, this.closeBtn);
   }
 
   close(): void {
+    const wasOpen = !this.element.hidden;
     this.displayState = { kind: 'closed' };
     this.element.hidden = true;
     this.imageEl.removeAttribute('src');
     this.revokeCurrentObjectUrl();
     this.resetOpticalComparisonState();
+    if (wasOpen) {
+      this.releaseFocus?.();
+      this.releaseFocus = undefined;
+      this.options.onVisibilityChange?.(false);
+    }
   }
 
   dispose(): void {

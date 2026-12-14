@@ -27,6 +27,7 @@ LIB_SRCS := \
 	$(CURDIR)/src/dev_tap_ingest.c \
 	$(CURDIR)/src/privacy_blanker.c \
 	$(CURDIR)/src/log_collector.c \
+	$(CURDIR)/src/log_stream.c \
 	$(CURDIR)/src/telemetry.c \
 	$(REPO_ROOT)/protocol/generated/control.pb.c \
 	$(REPO_ROOT)/third_party/nanopb/pb_common.c \
