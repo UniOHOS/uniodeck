@@ -115,7 +115,7 @@ jobs:
                   "host_home",
                   re.compile(
                       r"(?<![A-Za-z0-9_./-])/" + "home"
-                      + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/"
+                      + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|paeonia\b|paeoniaos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/"
                   ),
               ),
               (
@@ -358,7 +358,7 @@ jobs:
                                   continue
                               errs.append(f"secret_{rule['id']}:{rel}:{idx}")
 
-          # 3. DCO 1.1 Signed-off-by verification (100% parity with UniOHOS/.github reusable-hygiene-gate.yml)
+          # 3. DCO 1.1 Signed-off-by verification (100% parity with PaeoniaOS/.github reusable-hygiene-gate.yml)
           def git_ok(*args: str) -> bool:
               return subprocess.call(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 

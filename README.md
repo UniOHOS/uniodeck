@@ -4,10 +4,10 @@
 
 **Full-Lifecycle HarmonyOS NEXT / OpenHarmony Device Testing, Real-Time Mirroring, Streaming Log & Fault Forensics, and Lease-Gated Automation Platform**
 
-[![CI Status](https://img.shields.io/github/actions/workflow/status/UniOHOS/uniodeck/ci.yml?branch=main&label=CI&style=flat-square&color=0A59F7)](https://github.com/UniOHOS/uniodeck/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v2.0.0-0A59F7?style=flat-square)](https://github.com/UniOHOS/uniodeck/releases/tag/v2.0.0)
-[![License](https://img.shields.io/badge/License-Apache--2.0-0A59F7?style=flat-square)](./LICENSE)
-[![Docs Portal](https://img.shields.io/badge/Docs-Portal-090D16?style=flat-square)](https://uniohos.github.io/docs/tools/uniodeck)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/PaeoniaOS/uniodeck/ci.yml?branch=main&label=CI&style=flat-square&color=D62846)](https://github.com/PaeoniaOS/uniodeck/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-D62846?style=flat-square)](https://github.com/PaeoniaOS/uniodeck/releases/tag/v2.0.0)
+[![License](https://img.shields.io/badge/License-Apache--2.0-D62846?style=flat-square)](./LICENSE)
+[![Docs Portal](https://img.shields.io/badge/Docs-Portal-0D0F13?style=flat-square)](https://paeoniaos.github.io/docs/tools/uniodeck)
 
 <p align="center">
   <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck Six-Layer Unidirectional Architecture" />
@@ -16,7 +16,7 @@
   <a href="./docs/assets/uniodeck-architecture.svg">View full-size vector architecture diagram (<code>docs/assets/uniodeck-architecture.svg</code>)</a>
 </p>
 
-UnioDeck **v2.0.0** is a pure-source, cross-platform host workbench designed for HarmonyOS NEXT and OpenHarmony system bring-up, kernel/driver diagnostics, and deterministic regression verification across **Fastboot**, **Stage-1 early serial**, **Recovery**, and **running OS** stages. Governed by a single loopback daemon (`uniodeckd` bound strictly to `127.0.0.1`), v2.0.0 introduces a **next-generation native three-pane workbench** shared identically across the standalone **Tauri v2 desktop app** (`uniodeck-desktop`) and **browser workbench** (`uniodeck ui`), a refreshed **superellipse brand system with 67 optical-bound UI symbols**, a **persistent streaming `hilog`/`kmsg` 65k log engine with read-only FaultLogger and Pstore forensics**, **L1 physical display health probing**, **L3 USB optical loopback**, **HistFix-4 full-stack runtime hardening**, a **lean 13-tool MCP server** (`uniodeck-mcp`), a **13-command CLI** (`uniodeck`), and a **Python/YAML regression SDK**.
+UnioDeck **v2.0.0** is a pure-source, cross-platform host workbench built under [PaeoniaOS](https://github.com/PaeoniaOS) (*Porting HarmonyOS & OpenHarmony to non-native hardware*). It is designed for HarmonyOS NEXT and OpenHarmony system bring-up, kernel/driver diagnostics, and deterministic regression verification across **Fastboot**, **Stage-1 early serial**, **Recovery**, and **running OS** stages. Governed by a single loopback daemon (`uniodeckd` bound strictly to `127.0.0.1`), v2.0.0 introduces a **next-generation native three-pane workbench** shared identically across the standalone **Tauri v2 desktop app** (`uniodeck-desktop`) and **browser workbench** (`uniodeck ui`), a refreshed **superellipse brand system with 67 optical-bound UI symbols**, a **persistent streaming `hilog`/`kmsg` 65k log engine with read-only FaultLogger and Pstore forensics**, **L1 physical display health probing**, **L3 USB optical loopback**, **HistFix-4 full-stack runtime hardening**, a **lean 13-tool MCP server** (`uniodeck-mcp`), a **13-command CLI** (`uniodeck`), and a **Python/YAML regression SDK**.
 
 > **Frozen Specifications & Scope**: Wire multiplexing (`mux-frame-v1`), `Noise_IK` transport encryption (`noise-ik-v1`), daemon REST/WebSocket contracts (`daemon-api-v1`), and the 13-tool MCP surface (`mcp-tools-v1`) live in [`protocol/spec/`](./protocol/spec/). This public repository contains pure source code, cross-language golden test vectors, allowlisted zero-metadata brand icons, and documentation only (zero proprietary binaries or device-specific identifiers in core layers).
 
@@ -45,7 +45,7 @@ UnioDeck enforces strict unidirectional dependencies from the wire protocol and 
 | :---: | :--- | :--- |
 | **L1** | [`protocol/`](./protocol/) & `uniodeck-proto` | Protobuf v3 schema (`control.proto`), `prost` / `nanopb` bindings, 16-byte mux framing, `Noise_IK` spec & codecs, fixed-length binary input events (`CH_INPUT`, 24 B) & telemetry snapshots (`CH_TELEMETRY`, 32 B), structured log frames (`CH_LOGS`, 12-byte little-endian subheader + variable-length UTF-8 payload), and `33` binary golden test vectors (`protocol/vectors/*.bin`: 17 valid frames + 10 invalid frames + 6 `Noise_IK` vectors). |
 | **L2** | [`device-agent/`](./device-agent/) | Pure C11 OHOS `aarch64` musl PIE (`uniodeck-agent`) and host verification build (`uniodeck-agent-host`), persistent `hilog`/`kmsg` log streamer with process-group reaping (`log_stream.c/.h`), `uitest-ext/`, vendored `third_party/monocypher` and `third_party/nanopb`, flight ring, `TOFU` peer allowlist, and Privacy Blanker. |
-| **L3** | [`crates/`](./crates/) & [`tests/adversarial/`](./tests/adversarial/) | Host control plane across focused Rust crates: `uniodeck-transport` (13-variant lifecycle FSM, `hdc` tunnel, Wi-Fi failover, fair bounded writes, sentinel shell), `uniodeck-media` (Annex-B parser, 60s fMP4 ring, privacy splitter, visual anomaly detector, pure-Rust L3 optical rectification), `uniodeck-core` (`LeaseGate`, `/proc/locks`, `RegistryWatcher`, 65k `LogAggregator`, L1 `physical_display_health`, redactor, receipt-time forensic bundler, SQLite WAL & `baseline_diff`), `uniodeck-adapters`, `uniodeck-hil`, `uniodeck-daemon` (`uniodeckd` with FaultLogger/Pstore read-only collectors, L3 optical capture manager, epoch-isolated WS hub), `uniodeck-mcp` (`uniodeck-mcp`), `uniodeck-cli` (`uniodeck`), plus `tools/managed-read/` isolated host reference. |
+| **L3** | [`crates/`](./crates/) & [`tests/adversarial/`](./tests/adversarial/) | Host control plane across focused Rust crates: `uniodeck-transport` (13-variant lifecycle FSM, `hdc` tunnel, Wi-Fi failover, fair bounded writes, sentinel shell), `uniodeck-media` (Annex-B parser, 60s fMP4 ring, privacy splitter, visual anomaly detector, pure-Rust L3 optical rectification), `uniodeck-core` (`LeaseGate`, `/proc/locks`, `RegistryWatcher`, 65k `LogAggregator`, L1 `physical_display_health`, redactor, receipt-time forensic bundler, SQLite WAL & `baseline_diff`), `uniodeck-adapters`, `uniodeck-hil`, `uniodeck-daemon` (`uniodeckd` with FaultLogger/Pstore read-only collectors, L3 optical capture manager, epoch-isolated WS hub), `uniodeck-mcp` (`uniodeck-mcp`), and `uniodeck-cli` (`uniodeck`). |
 | **L4** | [`adapters/`](./adapters/) | Trait boundary (`uniodeck-adapters`) decoupling all core layers from device specifics. Ships [`adapters/generic-ohos/`](./adapters/generic-ohos/) (`uniodeck-adapter-generic`) and `helper_bridge_hap/` portable ArkUI bridge reference. |
 | **L5** | [`integrations/`](./integrations/) | [`integrations/antigravity-plugin/`](./integrations/antigravity-plugin/) (self-contained 13-tool non-eager MCP plugin, `uniodeck` operational skill, and superellipse vector brand master `assets/logo.svg` rendered via `tools/render_brand.py`) and [`integrations/python-sdk/`](./integrations/python-sdk/) (Python `>= 3.10` / YAML regression runner, action recorder, baseline assertions). |
 | **L6** | [`ui-web/`](./ui-web/) & [`desktop-tauri/`](./desktop-tauri/) | Shared TypeScript `@uniodeck/ui` native three-pane workbench (Vite + `SidebarNav`, `DualScreenStage`, `ConsoleFaultsWorkspace` with Live/Faults/Pstore tabs, `MiniPipDock`, `QuickLogView`, bounded 50k virtualized `LogConsole`, `OpticalCalibrationOverlay`, `ForensicDrawer`, `TakeoverBanner`, `BaselineDiffView`, WebGL2/WebCodecs/fMP4/MJPEG `<VideoSurface>`, and 67 optical-bound SVG icons in `icons.ts`) packaged identically for browser serving and standalone Tauri v2 `uniodeck-desktop` (excluded from root Cargo workspace so headless builds need zero desktop GUI libraries). |
@@ -73,7 +73,7 @@ All commands below operate purely from public sources with zero physical hardwar
 > **CI vs. Local Verification Scope**: GitHub Actions PR CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs the **Public Hygiene, Allowlist & DCO 1.1 Gate** and **Rust Workspace Check (Ubuntu)** (`cargo check --workspace` and `cargo test --workspace`). The C11 device-agent host tests, shared Web UI (`@uniodeck/ui`) tests, and Python SDK tests below are **local full-stack verification steps**.
 
 ```bash
-git clone https://github.com/UniOHOS/uniodeck.git
+git clone https://github.com/PaeoniaOS/uniodeck.git
 cd uniodeck
 ```
 
@@ -172,17 +172,17 @@ The active runtime mode is declared unconditionally by `GET /api/v1/health` (`pr
 
 ---
 
-## 5. UniOHOS Ecosystem Integration
+## 5. PaeoniaOS Ecosystem Integration
 
-`UniOHOS/uniodeck` serves as the host-side observability, screen mirroring, and verification companion across the UniOHOS platform:
+`PaeoniaOS/uniodeck` serves as the host-side observability, screen mirroring, and verification companion across the PaeoniaOS platform:
 
 | Repository | Ecosystem Relationship |
 | :--- | :--- |
-| [`UniOHOS/docs`](https://github.com/UniOHOS/docs) | Bilingual VitePress documentation portal ([English UnioDeck Guide](https://uniohos.github.io/docs/tools/uniodeck) \| [中文指南](https://uniohos.github.io/docs/zh/tools/uniodeck)). |
-| [`UniOHOS/core`](https://github.com/UniOHOS/core) | Target-side OpenHarmony runtime (`early-bringup`, `sidecar-runtime`, `hybris-bridge`, `device-parts`) observed via `uniodeckd` `Ch5` streaming logs (`hilog`/`kmsg`/`avc`/`pstore`), FaultLogger inspection, and `Ch6` telemetry. |
-| [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery) | Graphical recovery & `fastbootd` counterpart verified via `uniodeck flash-check`, `uniodeck recovery`, and 13-substate lifecycle transitions. |
-| [`UniOHOS/builder`](https://github.com/UniOHOS/builder) | Declarative `device.yaml` build & BYOF synthesis toolchain whose candidate images are regression-tested and compared via `uniodeck baseline regression` and `diff`. |
-| [`UniOHOS/devices`](https://github.com/UniOHOS/devices) & [`UniOHOS/.github`](https://github.com/UniOHOS/.github) | Supported target registry and community governance (`LEGAL.md`, `CONTRIBUTING.md`, `DEVICE-GUIDELINES.md`, shared CI). |
+| [`PaeoniaOS/docs`](https://github.com/PaeoniaOS/docs) | Bilingual VitePress documentation portal ([English UnioDeck Guide](https://paeoniaos.github.io/docs/tools/uniodeck) \| [中文指南](https://paeoniaos.github.io/docs/zh/tools/uniodeck)). |
+| [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core) | Target-side OpenHarmony runtime (`early-bringup`, `sidecar-runtime`, `hybris-bridge`, `device-parts`) observed via `uniodeckd` `Ch5` streaming logs (`hilog`/`kmsg`/`avc`/`pstore`), FaultLogger inspection, and `Ch6` telemetry. |
+| [`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery) | Graphical recovery & `fastbootd` counterpart verified via `uniodeck flash-check`, `uniodeck recovery`, and 13-substate lifecycle transitions. |
+| [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder) | Declarative `device.yaml` build & BYOF synthesis toolchain whose candidate images are regression-tested and compared via `uniodeck baseline regression` and `diff`. |
+| [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices) & [`PaeoniaOS/.github`](https://github.com/PaeoniaOS/.github) | Supported target registry and community governance (`LEGAL.md`, `CONTRIBUTING.md`, `DEVICE-GUIDELINES.md`, shared CI). |
 
 ---
 
@@ -193,5 +193,5 @@ The active runtime mode is declared unconditionally by `GET /api/v1/health` (`pr
   - [`third_party/monocypher/`](./third_party/monocypher/LICENCE.md) — dual-licensed under `CC0-1.0 OR BSD-2-Clause` (used inside `device-agent/` for `Noise_IK_25519_ChaChaPoly_BLAKE2b`).
   - [`third_party/nanopb/`](./third_party/nanopb/LICENSE.txt) — `zlib` License (static-allocation Protobuf v3 codec for C11 `device-agent/`).
 - **Source-Only Policy & Binary Allowlist**: Public releases distribute source code, specifications, and explicit allowlisted test vectors/zero-metadata icons only (enforced by [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)).
-- **Contributing & DCO 1.1**: All commits and pull requests require a valid Developer Certificate of Origin sign-off (`git commit -s`, adding `Signed-off-by: Name <email>`). Review [`CONTRIBUTING.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.md) and [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) before submitting PRs.
-- **Non-Affiliation**: UniOHOS is an independent open-source community project and is not affiliated with any silicon or hardware manufacturer; vendor and OS names are used solely for technical interoperability identification.
+- **Contributing & DCO 1.1**: All commits and pull requests require a valid Developer Certificate of Origin sign-off (`git commit -s`, adding `Signed-off-by: Name <email>`). Review [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md) and [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) before submitting PRs.
+- **Non-Affiliation**: PaeoniaOS is an independent open-source community project and is not affiliated with any silicon or hardware manufacturer; vendor and OS names are used solely for technical interoperability identification.

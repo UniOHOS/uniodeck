@@ -4,10 +4,10 @@
 
 **面向 HarmonyOS NEXT / OpenHarmony 系统移植、底层驱动排障、流式日志取证与跨版本回归验收的全生命周期主机侧平台**
 
-[![CI Status](https://img.shields.io/github/actions/workflow/status/UniOHOS/uniodeck/ci.yml?branch=main&label=CI&style=flat-square&color=0A59F7)](https://github.com/UniOHOS/uniodeck/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v2.0.0-0A59F7?style=flat-square)](https://github.com/UniOHOS/uniodeck/releases/tag/v2.0.0)
-[![License](https://img.shields.io/badge/License-Apache--2.0-0A59F7?style=flat-square)](./LICENSE)
-[![Docs Portal](https://img.shields.io/badge/Docs-中文文档-090D16?style=flat-square)](https://uniohos.github.io/docs/zh/tools/uniodeck)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/PaeoniaOS/uniodeck/ci.yml?branch=main&label=CI&style=flat-square&color=D62846)](https://github.com/PaeoniaOS/uniodeck/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-D62846?style=flat-square)](https://github.com/PaeoniaOS/uniodeck/releases/tag/v2.0.0)
+[![License](https://img.shields.io/badge/License-Apache--2.0-D62846?style=flat-square)](./LICENSE)
+[![Docs Portal](https://img.shields.io/badge/Docs-中文文档-0D0F13?style=flat-square)](https://paeoniaos.github.io/docs/zh/tools/uniodeck)
 
 <p align="center">
   <img src="./docs/assets/uniodeck-architecture.svg" width="100%" alt="UnioDeck 六层单向依赖架构与双模控制面" />
@@ -16,7 +16,7 @@
   <a href="./docs/assets/uniodeck-architecture.svg">查看原尺寸矢量架构图（<code>docs/assets/uniodeck-architecture.svg</code>）</a>
 </p>
 
-**UnioDeck v2.0.0** 是一款纯源码交付、跨平台的主机侧设备测试与取证工作台，统一接管设备在 **Fastboot**、**Stage-1 早期救援串口**、**Recovery** 与 **HarmonyOS / OpenHarmony 运行态**之间的全生命周期通道。系统由单一本机回环守护进程（`uniodeckd`，严格绑定 `127.0.0.1`）统筹调度，在 **v2.0.0** 中全面交付**新一代原生三段式工作台**（同等服务独立 **Tauri v2 桌面端** `uniodeck-desktop` 与 **浏览器工作台** `uniodeck ui`）、**新超椭圆品牌体系与 67 枚光学对齐 UI 图标**、**常驻流式 `hilog`/`kmsg` 65k 日志引擎与 FaultLogger/Pstore 只读取证**、**L1 物理屏探针**、**L3 USB 光学回环**、**HistFix-4 全栈运行时加固**，以及 **13 工具低 Token MCP 服务**（`uniodeck-mcp`）、**13 子命令无头 CLI**（`uniodeck`）和 **Python/YAML 自动化回归 SDK**。
+**UnioDeck v2.0.0** 是一款纯源码交付、跨平台的主机侧设备测试与取证工作台，隶属于 [PaeoniaOS](https://github.com/PaeoniaOS)（面向非原生硬件的 HarmonyOS 与 OpenHarmony 移植），统一接管设备在 **Fastboot**、**Stage-1 早期救援串口**、**Recovery** 与 **HarmonyOS / OpenHarmony 运行态**之间的全生命周期通道。系统由单一本机回环守护进程（`uniodeckd`，严格绑定 `127.0.0.1`）统筹调度，在 **v2.0.0** 中全面交付**新一代原生三段式工作台**（同等服务独立 **Tauri v2 桌面端** `uniodeck-desktop` 与 **浏览器工作台** `uniodeck ui`）、**新超椭圆品牌体系与 67 枚光学对齐 UI 图标**、**常驻流式 `hilog`/`kmsg` 65k 日志引擎与 FaultLogger/Pstore 只读取证**、**L1 物理屏探针**、**L3 USB 光学回环**、**HistFix-4 全栈运行时加固**，以及 **13 工具低 Token MCP 服务**（`uniodeck-mcp`）、**13 子命令无头 CLI**（`uniodeck`）和 **Python/YAML 自动化回归 SDK**。
 
 > **冻结协议规范与公仓边界**：16 字节帧复用（`mux-frame-v1`）、`Noise_IK` 传输加密（`noise-ik-v1`）、控制面接口（`daemon-api-v1`）与 13 工具 MCP 契约（`mcp-tools-v1`）均冻结于 [`protocol/spec/`](./protocol/spec/)。本公开仓仅包含纯源码、跨语言黄金测试向量、白名单零元数据品牌图标与文档（零闭源固件镜像，核心层零特定机型硬编码）。
 
@@ -45,7 +45,7 @@ UnioDeck 从底层线协议与 C11 设备端代理向上严格保持六层单向
 | :---: | :--- | :--- |
 | **L1** | [`protocol/`](./protocol/) 与 `uniodeck-proto` | Protobuf v3 控制信封（`control.proto`）、`prost` / `nanopb` 生成代码、16 字节流复用头、`Noise_IK` 握手与帧编解码、定长输入事件（`CH_INPUT`，24 B）与遥测快照（`CH_TELEMETRY`，32 B）、采用 12 字节小端子头加变长 UTF-8 载荷的结构化日志帧（`CH_LOGS`），以及 `33` 组跨语言黄金向量（`protocol/vectors/*.bin`：17 正常帧 + 10 非法帧 + 6 组 `Noise_IK` 向量）。 |
 | **L2** | [`device-agent/`](./device-agent/) | 纯 C11 OpenHarmony `aarch64` musl PIE（`uniodeck-agent`）与主机侧测试构建（`uniodeck-agent-host`）、常驻 `hilog`/`kmsg` 流式日志采集与进程组回收（`log_stream.c/.h`）、`uitest-ext/` 扩展、嵌入式 `third_party/monocypher` 与 `third_party/nanopb`、60 秒飞行环、TOFU 信任表及源端隐私遮蔽器。 |
-| **L3** | [`crates/`](./crates/) 与 [`tests/adversarial/`](./tests/adversarial/) | Rust 控制面工作区：`uniodeck-transport`（13 变体生命周期 FSM、`hdc` 隧道、Wi-Fi 热切、公平有界写入、哨兵 Shell）、`uniodeck-media`（Annex-B 解析、60s fMP4 环、隐私分片、视觉异常检测、纯 Rust L3 光学透视矫正）、`uniodeck-core`（`LeaseGate`、`/proc/locks`、`RegistryWatcher`、65k `LogAggregator`、L1 `physical_display_health`、脱敏器、接收时刻绑定取证打包器、SQLite WAL 与 `baseline_diff`）、`uniodeck-adapters`、`uniodeck-hil`、`uniodeck-daemon`（`uniodeckd`，含 FaultLogger/Pstore 只读采集、L3 光学采集管理与连接代次隔离 WS 枢纽）、`uniodeck-mcp`（`uniodeck-mcp`）、`uniodeck-cli`（`uniodeck`）及独立受管参考宿主 `tools/managed-read/`。 |
+| **L3** | [`crates/`](./crates/) 与 [`tests/adversarial/`](./tests/adversarial/) | Rust 控制面工作区：`uniodeck-transport`（13 变体生命周期 FSM、`hdc` 隧道、Wi-Fi 热切、公平有界写入、哨兵 Shell）、`uniodeck-media`（Annex-B 解析、60s fMP4 环、隐私分片、视觉异常检测、纯 Rust L3 光学透视矫正）、`uniodeck-core`（`LeaseGate`、`/proc/locks`、`RegistryWatcher`、65k `LogAggregator`、L1 `physical_display_health`、脱敏器、接收时刻绑定取证打包器、SQLite WAL 与 `baseline_diff`）、`uniodeck-adapters`、`uniodeck-hil`、`uniodeck-daemon`（`uniodeckd`，含 FaultLogger/Pstore 只读采集、L3 光学采集管理与连接代次隔离 WS 枢纽）、`uniodeck-mcp`（`uniodeck-mcp`）及 `uniodeck-cli`（`uniodeck`）。 |
 | **L4** | [`adapters/`](./adapters/) | 通过 `uniodeck-adapters` Trait 隔离设备专有逻辑；公开基线提供通用开源适配器 [`adapters/generic-ohos/`](./adapters/generic-ohos/)（`uniodeck-adapter-generic`）与 `helper_bridge_hap/` ArkUI 辅助桥示例。 |
 | **L5** | [`integrations/`](./integrations/) | [`integrations/antigravity-plugin/`](./integrations/antigravity-plugin/)（自包含 13 工具懒加载 MCP 插件、`uniodeck` 规程技能及超椭圆品牌矢量母版 `assets/logo.svg`，配套 `tools/render_brand.py` 确定性零元数据 PNG 渲染脚本）以及 [`integrations/python-sdk/`](./integrations/python-sdk/)（Python `>= 3.10` / YAML 回归执行器、录播回放与基线断言库）。 |
 | **L6** | [`ui-web/`](./ui-web/) 与 [`desktop-tauri/`](./desktop-tauri/) | 共享 TypeScript `@uniodeck/ui` 新一代原生三段式工作台（Vite + `SidebarNav`、`DualScreenStage`、含实时/FaultLogger/Pstore 子标签的 `ConsoleFaultsWorkspace`、`MiniPipDock`、`QuickLogView`、50k 有界虚拟滚动 `LogConsole`、`OpticalCalibrationOverlay`、`ForensicDrawer`、`TakeoverBanner`、`BaselineDiffView`、WebGL2/WebCodecs/fMP4/MJPEG `<VideoSurface>` 以及 `icons.ts` 中 67 枚光学对齐矢量图标），同等服务于浏览器与独立 Tauri v2 桌面端 `uniodeck-desktop`（根 Cargo workspace 通过 `exclude` 隔离以免无头 CI 强依赖桌面图形库）。 |
@@ -73,7 +73,7 @@ UnioDeck 从底层线协议与 C11 设备端代理向上严格保持六层单向
 > **CI 门禁与本地全栈验证分工**：GitHub Actions PR CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）覆盖 **公共卫生、白名单与 DCO 1.1 门禁** 及 **Rust 工作区检查（Ubuntu）**（`cargo check --workspace` 与 `cargo test --workspace`）；下文中的 C11 设备代理宿主测试、共享 Web 前端（`@uniodeck/ui`）测试以及 Python SDK 测试属于**本地全栈验证步骤**。
 
 ```bash
-git clone https://github.com/UniOHOS/uniodeck.git
+git clone https://github.com/PaeoniaOS/uniodeck.git
 cd uniodeck
 ```
 
@@ -172,17 +172,17 @@ uv run --directory integrations/python-sdk --group dev pytest
 
 ---
 
-## 5. UniOHOS 生态协同
+## 5. PaeoniaOS 生态协同
 
-`UniOHOS/uniodeck` 在 UniOHOS 双组织架构中承担主机侧调试、实时观测与回归门禁职责：
+`PaeoniaOS/uniodeck` 在 PaeoniaOS 双组织架构中承担主机侧调试、实时观测与回归门禁职责：
 
 | 协同仓库 | 生态协作方式 |
 | :--- | :--- |
-| [`UniOHOS/docs`](https://github.com/UniOHOS/docs) | 双语 VitePress 社区文档门户（[中文版 UnioDeck 指南](https://uniohos.github.io/docs/zh/tools/uniodeck) \| [English Guide](https://uniohos.github.io/docs/tools/uniodeck)）。 |
-| [`UniOHOS/core`](https://github.com/UniOHOS/core) | 目标端 OpenHarmony 运行时框架（`early-bringup`、`sidecar-runtime`、`hybris-bridge`、`device-parts`），由 `uniodeckd` 统一承接其 `Ch5` 流式多源日志（`hilog`/`kmsg`/`avc`/`pstore`）、FaultLogger 只读检索与 `Ch6` 遥测流。 |
-| [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery) | 图形化 Recovery 与 `fastbootd` 对应组件，配合 `uniodeck flash-check`、`uniodeck recovery` 与 13 变体生命周期状态机完成安全校验与刷机恢复观测。 |
-| [`UniOHOS/builder`](https://github.com/UniOHOS/builder) | 声明式 `device.yaml` 校验与本地 BYOF 合成工具链，构建产物通过 `uniodeck baseline regression` 与 `diff` 进行跨版本性能/崩溃回归验收。 |
-| [`UniOHOS/devices`](https://github.com/UniOHOS/devices) 与 [`UniOHOS/.github`](https://github.com/UniOHOS/.github) | 已适配设备索引仓库以及社区合规政策（`LEGAL.zh-CN.md`、`CONTRIBUTING.zh-CN.md`、`DEVICE-GUIDELINES.zh-CN.md`、公共复用 CI）。 |
+| [`PaeoniaOS/docs`](https://github.com/PaeoniaOS/docs) | 双语 VitePress 社区文档门户（[中文版 UnioDeck 指南](https://paeoniaos.github.io/docs/zh/tools/uniodeck) \| [English Guide](https://paeoniaos.github.io/docs/tools/uniodeck)）。 |
+| [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core) | 目标端 OpenHarmony 运行时框架（`early-bringup`、`sidecar-runtime`、`hybris-bridge`、`device-parts`），由 `uniodeckd` 统一承接其 `Ch5` 流式多源日志（`hilog`/`kmsg`/`avc`/`pstore`）、FaultLogger 只读检索与 `Ch6` 遥测流。 |
+| [`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery) | 图形化 Recovery 与 `fastbootd` 对应组件，配合 `uniodeck flash-check`、`uniodeck recovery` 与 13 变体生命周期状态机完成安全校验与刷机恢复观测。 |
+| [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder) | 声明式 `device.yaml` 校验与本地 BYOF 合成工具链，构建产物通过 `uniodeck baseline regression` 与 `diff` 进行跨版本性能/崩溃回归验收。 |
+| [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices) 与 [`PaeoniaOS/.github`](https://github.com/PaeoniaOS/.github) | 已适配设备索引仓库以及社区合规政策（`LEGAL.zh-CN.md`、`CONTRIBUTING.zh-CN.md`、`DEVICE-GUIDELINES.zh-CN.md`、公共复用 CI）。 |
 
 ---
 
@@ -193,5 +193,5 @@ uv run --directory integrations/python-sdk --group dev pytest
   - [`third_party/monocypher/`](./third_party/monocypher/LICENCE.md)：采用 `CC0-1.0 OR BSD-2-Clause` 双重许可（用于 `device-agent/` 的 `Noise_IK_25519_ChaChaPoly_BLAKE2b` 实现）。
   - [`third_party/nanopb/`](./third_party/nanopb/LICENSE.txt)：采用 `zlib` 许可证（用于 C11 `device-agent/` 静态内存 Protobuf v3 编解码）。
 - **纯源码发布与二进制白名单**：公开仓库严格遵循纯源码发布原则，仅允许经 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 白名单校验的协议测试向量与零元数据图标资产入库。
-- **贡献与 DCO 1.1 签名要求**：所有提交与 Pull Request 必须附带合法的 Developer Certificate of Origin 原创声明签署行（`git commit -s` 自动附加 `Signed-off-by: Name <email>`）；提交前请先阅读 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md) 与 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md)。
-- **非关联声明**：UniOHOS 为独立开源社区项目，不隶属于任何芯片厂商或设备厂商；文中品牌与系统名称仅用于标识技术兼容范围。
+- **贡献与 DCO 1.1 签名要求**：所有提交与 Pull Request 必须附带合法的 Developer Certificate of Origin 原创声明签署行（`git commit -s` 自动附加 `Signed-off-by: Name <email>`）；提交前请先阅读 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md) 与 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
+- **非关联声明**：PaeoniaOS 为独立开源社区项目，不隶属于任何芯片厂商或设备厂商；文中品牌与系统名称仅用于标识技术兼容范围。

@@ -82,7 +82,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "baseline_diff",
-        description: "Compare candidate build against baseline build in SQLite WAL and emit PASS/WARN/REGRESSION verdict.",
+        description: "Compare candidate build against baseline build in SQLite WAL and emit PASS/WARN/REGRESSION/INCONCLUSIVE verdict.",
         mutates_device: false,
     },
     ToolSpec {

@@ -1,6 +1,6 @@
 # UnioDeck Antigravity 工作区插件
 
-本目录为 **UnioDeck** 的 Antigravity 自包含工作区插件（`name: "uniodeck"`），聚焦 **12 工具极简懒加载 MCP 服务（`ctl`）** 与 **操作规程技能（`skills/uniodeck`）**，无需改动全局 `~/.gemini/config/plugins/` 目录即可在工作区按需挂载。
+本目录为 **UnioDeck** 的 Antigravity 自包含工作区插件（`name: "uniodeck"`），聚焦 **13 工具极简懒加载 MCP 服务（`ctl`）** 与 **操作规程技能（`skills/uniodeck`）**，无需改动全局 `~/.gemini/config/plugins/` 目录即可在工作区按需挂载。
 
 人类图形工作台（双屏实时投屏、UTF-8 输入、遥测与一键人工接管）已收口至独立的原生桌面应用 `uniodeck-desktop` 与浏览器入口 `uniodeck ui`，插件侧不再内置 Sidecar。
 
@@ -16,14 +16,14 @@ integrations/antigravity-plugin/
 │   └── run-mcp.sh             # uniodeck-mcp 启动包装脚本（支持 --check-only 与通用台账探测）
 ├── skills/
 │   └── uniodeck/
-│       └── SKILL.md           # 12 工具低 Token 用法、双模运行档案与 LeaseGate 协作规程
+│       └── SKILL.md           # 13 工具低 Token 用法、双模运行档案与 LeaseGate 协作规程
 └── README.md
 ```
 
 ## 核心能力与安全隔离
 
 1. **极简低 Token MCP（`mcp_uniodeck_ctl_*`）**：
-   - 插件名 `uniodeck`（8 字符）+ 服务键 `ctl`（3 字符）形成 17 字符前缀 `mcp_uniodeck_ctl_`，12 个粗粒度工具全名均为 `23..32` 字符（严格满足宿主 `<= 64` 字符红线）。
+   - 插件名 `uniodeck`（8 字符）+ 服务键 `ctl`（3 字符）形成 17 字符前缀 `mcp_uniodeck_ctl_`，13 个粗粒度工具（含 `physical_snapshot`）全名均为 `23..34` 字符（严格满足宿主 `<= 64` 字符红线）。
    - 默认懒加载（未声明 `"eager": true`），不向模型上下文回传 Base64 图像或未截断原始日志。
 2. **双模运行与持锁按需自启（`offline-simulation-v2` vs `live-dev-v2`）**：
    - `offline-simulation-v2`（离线模拟档位）：保持纯内存模拟、`live_read=false`、禁止 `"*"` 设备枚举、要求显式 `caller_session_id`。

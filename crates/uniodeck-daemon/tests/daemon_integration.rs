@@ -3662,7 +3662,7 @@ async fn faultlogs_and_pstore_http_endpoints_enforce_auth_traversal_redaction_an
     assert!(content.contains("[REDACTED:EMAIL]"));
     assert!(content.contains("[REDACTED:HOME_USER]"));
     assert!(!content.contains("diag-user@example.com"));
-    assert!(!content.contains(concat!("/", "home", "/demo/")));
+    assert!(!content.contains("/home/demo/"));
 
     // 4. Strict filename validation rejects path traversal and shell metacharacters with 400.
     assert!(matches!(
