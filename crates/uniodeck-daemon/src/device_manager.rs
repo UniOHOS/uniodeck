@@ -4357,6 +4357,7 @@ impl DeviceManager {
                     None
                 };
 
+
                 let _ = caller_is_verified_human;
                 let fallback_plan = if let Some(p) = plan {
                     p
@@ -5473,6 +5474,7 @@ fn build_flash_lifecycle_response(
     })
 }
 
+
 /// Truncates a UTF-8 string safely on char boundaries to fit within `max_bytes`.
 #[must_use]
 pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
@@ -5611,6 +5613,7 @@ mod tests {
             .await;
         assert!(matches!(bad, Err(DeviceManagerError::InvalidArgument(_))));
     }
+
 
     #[tokio::test]
     async fn no_legacy_physical() {

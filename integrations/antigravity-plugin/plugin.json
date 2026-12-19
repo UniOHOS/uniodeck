@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "author": "Hi-Jiajun",
   "logo": "assets/logo.svg",
-  "repository": "https://github.com/UniOHOS/uniodeck",
+  "repository": "https://github.com/PaeoniaOS/uniodeck",
   "suggestedPrompts": [
     "使用 UnioDeck 检查当前纳管设备状态、能力清单与实时遥测数据。",
     "通过 UnioDeck 抓取最近 60 秒脱敏取证包，并汇总摘要与隐私遮蔽区间。",

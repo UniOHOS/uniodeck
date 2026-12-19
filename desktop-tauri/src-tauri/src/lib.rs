@@ -20,7 +20,7 @@ pub const DAEMON_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Grace period after sending SIGTERM to an owned `uniodeckd` child during desktop exit.
 /// Strictly exceeds daemon's parallel 3s agent cleanup deadline so cleanup finishes cleanly.
 const DAEMON_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
-const EXPECTED_IDENTIFIER: &str = "org.uniohos.uniodeck";
+const EXPECTED_IDENTIFIER: &str = "org.paeoniaos.uniodeck";
 const TOKEN_HEX_LEN: usize = 64;
 const MAX_DAEMON_JSON_BYTES: u64 = 64 * 1024;
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1562,7 +1562,7 @@ mod tests {
         let report = run_selftest().unwrap();
         assert!(report.ok);
         assert_eq!(report.product_name, "UnioDeck");
-        assert_eq!(report.identifier, "org.uniohos.uniodeck");
+        assert_eq!(report.identifier, "org.paeoniaos.uniodeck");
         assert!(report.daemon_contract_checks_passed);
         assert!(report.index_html_bytes > 0);
         assert!(report.verified_assets.iter().any(|a| a == "index.html"));
