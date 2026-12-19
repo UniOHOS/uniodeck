@@ -15,7 +15,7 @@ Offset  Size  Type     Field        Description
 ```
 
 Hard bounds:
-* `MAX_FRAME_PAYLOAD = 4 * 1024 * 1024` (4 MiB) for media channels (`CH_VIDEO_*`).
+* `MAX_FRAME_PAYLOAD = 4 * 1024 * 1024` (4 MiB) for media channels (`CH_VIDEO_*`, `CH_AUDIO`).
 * `MAX_CONTROL_PAYLOAD = 16 * 1024` (16 KiB) for `CH_CONTROL` (keeps C11 `nanopb` decoding strictly static with zero heap fragmentation).
 * Any frame with invalid `magic`, unsupported `version`, unknown `channel_id`, unknown `flags` bits, or `payload_len` exceeding its channel cap MUST be rejected immediately before allocation.
 
