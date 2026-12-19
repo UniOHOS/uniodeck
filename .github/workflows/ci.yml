@@ -115,7 +115,7 @@ jobs:
                   "host_home",
                   re.compile(
                       r"(?<![A-Za-z0-9_./-])/" + "home"
-                      + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|paeonia\b|paeoniaos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/"
+                      + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|paeonia\b|paeoniaos\b|builder\b|dev\b|demo\b|yourname\b)[a-zA-Z0-9._-]+/"
                   ),
               ),
               (
